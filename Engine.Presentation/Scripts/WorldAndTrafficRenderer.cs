@@ -479,6 +479,83 @@ public partial class WorldAndTrafficRenderer : Node3D
 		return MathF.Max(hc, MathF.Max(hl, hr));
 	}
 
+	/// <summary>
+	/// 与 BuildStaticRoadNetwork 逐段丝带完全同源的路面/人行道顶面高度采样，确保斜坡上人车绝不穿进路面下
+	/// </summary>
+	public static float SampleRoadEdgeSurfaceY(CityLayout layout, int edgeId, float progress, bool onSidewalk, float worldX, float worldZ)
+	{
+		float localTerrainY = layout.SampleTerrainHeight(worldX, worldZ);
+		var roads = layout.Roads;
+		if (edgeId < 0 || edgeId >= roads.Edges.Count)
+			return localTerrainY + 0.04f;
+
+		var e = roads.Edges[edgeId];
+		// 统一对齐到 BuildStaticRoadNetwork 绘制丝带时的无向边方向 (From < To)
+		bool reversed = e.FromNodeId > e.ToNodeId;
+		var na = roads.Nodes[reversed ? e.ToNodeId : e.FromNodeId];
+		var nb = roads.Nodes[reversed ? e.FromNodeId : e.ToNodeId];
+		float t = Math.Clamp(reversed ? (1f - progress) : progress, 0f, 1f);
+
+		float dx = nb.X - na.X;
+		float dz = nb.Z - na.Z;
+		float len2D = MathF.Sqrt(dx * dx + dz * dz);
+		if (len2D < 0.5f) return localTerrainY + 0.22f;
+
+		float rx = -(dz / len2D);
+		float rz = dx / len2D;
+		float halfSpan = e.RoadWidthMeters * 0.5f + e.SidewalkWidthMeters;
+
+		int segs = Math.Max(2, (int)MathF.Ceiling(len2D / 6.0f));
+		float segF = t * segs;
+		int k = Math.Clamp((int)MathF.Floor(segF), 0, segs - 1);
+		float frac = Math.Clamp(segF - k, 0f, 1f);
+
+		float t0 = (float)k / segs;
+		float t1 = (float)(k + 1) / segs;
+		float y0 = SampleCrossSectionMaxHeight(layout, na.X + dx * t0, na.Z + dz * t0, rx, rz, halfSpan) + 0.18f;
+		float y1 = SampleCrossSectionMaxHeight(layout, na.X + dx * t1, na.Z + dz * t1, rx, rz, halfSpan) + 0.18f;
+		float surfaceY = y0 + (y1 - y0) * frac;
+
+		if (onSidewalk && e.Type != RoadType.DirtTrack)
+			surfaceY += 0.09f;
+		else
+			surfaceY += 0.02f;
+
+		return MathF.Max(surfaceY, localTerrainY + 0.04f);
+	}
+
+	/// <summary>
+	/// 统一计算任意 NPC 脚底精准贴地/贴路高度（同时供人群渲染、选中光环、KOL 信标共用）
+	/// </summary>
+	public static float SampleNpcFootY(NPCAgent npc, CityLayout? layout, Core.Simulation.Spatial.NavigationGrid? navGrid)
+	{
+		if (layout == null) return 0f;
+
+		if (!npc.InSafeZone && npc.WalkEdgeId >= 0 && npc.WalkEdgeId < layout.Roads.Edges.Count)
+		{
+			return SampleRoadEdgeSurfaceY(layout, npc.WalkEdgeId, npc.WalkProgress, onSidewalk: true, npc.X, npc.Z);
+		}
+
+		float gy = layout.SampleTerrainHeight(npc.X, npc.Z);
+		if (navGrid != null)
+		{
+			byte cost = navGrid.BaseCost[navGrid.ToCellIndex(npc.X, npc.Z)];
+			if (cost is Core.Simulation.Spatial.NavigationGrid.CostSidewalk or Core.Simulation.Spatial.NavigationGrid.CostRoadway or Core.Simulation.Spatial.NavigationGrid.CostCrosswalk)
+			{
+				// 脱边横穿斜坡路口时取周围局部横截面最高点兜底，防止脚陷进路口圆盘下
+				float maxAround = gy;
+				const float r = 5.5f;
+				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X + r, npc.Z));
+				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X - r, npc.Z));
+				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z + r));
+				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z - r));
+				return maxAround + (cost == Core.Simulation.Spatial.NavigationGrid.CostSidewalk ? 0.28f : 0.21f);
+			}
+		}
+
+		return gy + 0.03f;
+	}
+
 	private static void AppendRibbonQuad(
 		SurfaceTool st,
 		float cx0, float y0, float cz0,
@@ -692,10 +769,10 @@ public partial class WorldAndTrafficRenderer : Node3D
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
 		{
 			var sel = engine.Agents[selectedNpcId];
-			float y = engine.Layout.SampleTerrainHeight(sel.X, sel.Z);
+			float y = SampleNpcFootY(sel, engine.Layout, engine.NavGrid);
 			float pulse = 1.0f + Mathf.Sin(_clock * 6f) * 0.15f;
 			_selectionRing.Visible = true;
-			_selectionRing.Position = new Vector3(sel.X, y + 0.35f, sel.Z);
+			_selectionRing.Position = new Vector3(sel.X, y + 0.14f, sel.Z);
 			_selectionRing.Scale = new Vector3(pulse, 1f, pulse);
 		}
 		else
@@ -794,9 +871,9 @@ public partial class WorldAndTrafficRenderer : Node3D
 			float pitch = -Mathf.Atan2(aheadY - behindY, 4.4f);
 
 			float abandonTwist = v.IsAbandoned ? 0.34f : 0f;
-			float groundY = layout.SampleTerrainHeight(v.X, v.Z);
-			// 对齐贴地丝带路面高度 (+0.20m)，车轮 100% 稳踩可见道路
-			float yPos = pool.IsCustom ? groundY + 0.20f : groundY + 0.92f;
+			// 与道路逐段横截面丝带顶面精准对齐，斜坡上车轮 100% 稳踩路面不穿模
+			float roadY = SampleRoadEdgeSurfaceY(layout, v.CurrentEdgeId, v.EdgeProgress, onSidewalk: false, v.X, v.Z);
+			float yPos = pool.IsCustom ? roadY : roadY + 0.72f;
 
 			var basis = Basis.FromEuler(new Vector3(pitch, yaw + abandonTwist, v.IsAbandoned ? 0.05f : 0f))
 							 .Scaled(pool.ScaleVec);
@@ -834,7 +911,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			var a = agents[i];
 			if (!a.IsAlive || !a.IsKol) continue;
 
-			float gy = layout.SampleTerrainHeight(a.X, a.Z);
+			float gy = SampleNpcFootY(a, layout, engine.NavGrid);
 			float hover = 3.8f + Mathf.Sin(_clock * 4.0f + i) * 0.45f;
 			float spin = _clock * 2.1f + i * 0.8f;
 

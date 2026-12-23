@@ -195,19 +195,6 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			SyncFallbackCharacters(agents, genes, layout, navGrid);
 	}
 
-	private static float ComputeFootElevation(float x, float z, CityLayout? layout, NavigationGrid? navGrid)
-	{
-		if (layout == null) return 0f;
-		float gy = layout.SampleTerrainHeight(x, z);
-		if (navGrid != null)
-		{
-			byte cost = navGrid.BaseCost[navGrid.ToCellIndex(x, z)];
-			if (cost == NavigationGrid.CostSidewalk) return gy + 0.27f;
-			if (cost is NavigationGrid.CostRoadway or NavigationGrid.CostCrosswalk) return gy + 0.19f;
-		}
-		return gy + 0.02f;
-	}
-
 	private void SyncKenneyCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid)
 	{
 		int count = Math.Min(agents.Count, MaxPopulation);
@@ -247,7 +234,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			float sW = gene.WidthScale * CharacterModelScale;
 			float sH = gene.HeightScale * CharacterModelScale;
 
-			float footY = ComputeFootElevation(npc.X, npc.Z, layout, navGrid);
+			float footY = WorldAndTrafficRenderer.SampleNpcFootY(npc, layout, navGrid);
 			var basis = Basis.FromEuler(new Vector3(pitchX, yaw, swayZ)).Scaled(new Vector3(sW, sH, sW));
 			var pos = new Vector3(npc.X, (npc.IsAlive || npc.IsZombie) ? footY + bobY : footY + 0.18f, npc.Z);
 			var xform = new Transform3D(basis, pos);
@@ -335,7 +322,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			if (npc.VehicleId != null && npc.IsAlive) continue;
 
 			var gene = genes[i];
-			float footY = ComputeFootElevation(npc.X, npc.Z, layout, navGrid);
+			float footY = WorldAndTrafficRenderer.SampleNpcFootY(npc, layout, navGrid);
 			float yaw = Mathf.Atan2(npc.HeadingX, npc.HeadingZ);
 			var basis = Basis.FromEuler(new Vector3(npc.IsAlive ? 0f : Mathf.Pi * 0.5f, yaw, 0f));
 			basis = basis.Scaled(new Vector3(gene.WidthScale, gene.HeightScale, gene.WidthScale));
