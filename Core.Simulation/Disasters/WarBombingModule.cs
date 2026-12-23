@@ -142,6 +142,66 @@ public sealed class WarBombingModule : IDisasterModule
                     }
                 }
             }
+
+            // 汽车目标大且载有易燃汽油，比行人更容易被炸毁殉爆（波及半径 1.35x）
+            float vehicleBlastR2 = blastR2 * 1.82f;
+            for (int vIdx = 0; vIdx < vehicles.Count; vIdx++)
+            {
+                var v = vehicles[vIdx];
+                if (v.IsDestroyed) continue;
+                float vd2 = (v.X - bx) * (v.X - bx) + (v.Z - bz) * (v.Z - bz);
+                if (vd2 > vehicleBlastR2) continue;
+
+                // 有油车辆受冲击波极易油箱殉爆，无油空车概率低很多
+                float detonateProb = v.Fuel > 4f ? 0.85f : 0.25f;
+                if (rng.NextDouble() < detonateProb)
+                {
+                    DetonateVehicleByBlast(v, grid, npcs, simHour, DeathCause.WarBombing, "所乘车辆遭炮火波及引发油箱剧烈殉爆！");
+                }
+            }
         }
+    }
+
+    private static void DetonateVehicleByBlast(
+        VehicleAgent v,
+        WorldGridState grid,
+        IReadOnlyList<NPCAgent> npcs,
+        float simHour,
+        DeathCause cause,
+        string memoryText)
+    {
+        v.IsDestroyed = true;
+        v.IsAbandoned = true;
+        v.Fuel = 0f;
+        v.CurrentSpeedMps = 0f;
+
+        int vCell = grid.ToCellIndex(v.X, v.Z);
+        grid.FireIntensity[vCell] = MathF.Max(grid.FireIntensity[vCell], 0.90f);
+        grid.SmokeDensity[vCell] = MathF.Min(1f, grid.SmokeDensity[vCell] + 0.65f);
+        grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, v.X, v.Z, grid.CellSize * 1.15f, 0.95f));
+
+        for (int pIdx = 0; pIdx < v.PassengerIds.Count; pIdx++)
+        {
+            int pid = v.PassengerIds[pIdx];
+            if (pid < 0 || pid >= npcs.Count) continue;
+            var p = npcs[pid];
+            p.VehicleId = null;
+            if (!p.IsAlive) continue;
+            p.Health -= 0.88f;
+            if (p.Health <= 0f)
+            {
+                p.Health = 0f;
+                p.CurrentAction = ActionType.Dead;
+                p.CauseOfDeath = cause;
+                p.PushMemory(simHour, memoryText, 1.0f);
+            }
+            else
+            {
+                p.WalkEdgeId = -1;
+                p.Panic = 1.0f;
+                p.PushMemory(simHour, "车辆油箱爆炸瞬间带伤跳车逃生！", 0.95f);
+            }
+        }
+        v.PassengerIds.Clear();
     }
 }

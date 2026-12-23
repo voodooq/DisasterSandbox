@@ -125,11 +125,11 @@ public sealed class AlienInvasionModule : IDisasterModule
             }
         }
 
-        ExecuteOrbitalBeam(grid, npcs, top1, simHour);
-        ExecuteOrbitalBeam(grid, npcs, top2, simHour);
+        ExecuteOrbitalBeam(grid, npcs, vehicles, top1, simHour);
+        ExecuteOrbitalBeam(grid, npcs, vehicles, top2, simHour);
     }
 
-    private void ExecuteOrbitalBeam(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, int targetCell, float simHour)
+    private void ExecuteOrbitalBeam(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, IReadOnlyList<VehicleAgent> vehicles, int targetCell, float simHour)
     {
         if (targetCell < 0) return;
         var (tx, tz) = grid.CellToWorldCenter(targetCell);
@@ -164,6 +164,46 @@ public sealed class AlienInvasionModule : IDisasterModule
                     n.PushMemory(simHour, n.InSafeZone ? "在扎堆的北山营地遭到外星轨道光束精准洗地遇难" : "处于高热源聚集区遭到外星轨道光束打击遇难", 1.0f);
                 }
             }
+        }
+
+        // 高热源载具在轨道光束打击下极易油箱殉爆（1.35x 波及范围）
+        float vehicleBlastR2 = blastR2 * 1.82f;
+        for (int vIdx = 0; vIdx < vehicles.Count; vIdx++)
+        {
+            var v = vehicles[vIdx];
+            if (v.IsDestroyed) continue;
+            float vd2 = (v.X - tx) * (v.X - tx) + (v.Z - tz) * (v.Z - tz);
+            if (vd2 > vehicleBlastR2) continue;
+
+            v.IsDestroyed = true;
+            v.IsAbandoned = true;
+            v.Fuel = 0f;
+            v.CurrentSpeedMps = 0f;
+            grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, v.X, v.Z, grid.CellSize * 1.15f, 0.95f));
+
+            for (int pIdx = 0; pIdx < v.PassengerIds.Count; pIdx++)
+            {
+                int pid = v.PassengerIds[pIdx];
+                if (pid < 0 || pid >= npcs.Count) continue;
+                var p = npcs[pid];
+                p.VehicleId = null;
+                if (!p.IsAlive) continue;
+                p.Health -= 0.92f;
+                if (p.Health <= 0f)
+                {
+                    p.Health = 0f;
+                    p.CurrentAction = ActionType.Dead;
+                    p.CauseOfDeath = DeathCause.AlienStrike;
+                    p.PushMemory(simHour, "所乘车辆被外星轨道光束引爆油箱遇难", 1.0f);
+                }
+                else
+                {
+                    p.WalkEdgeId = -1;
+                    p.Panic = 1.0f;
+                    p.PushMemory(simHour, "车辆遭轨道光束引爆瞬间带伤跳车！", 0.95f);
+                }
+            }
+            v.PassengerIds.Clear();
         }
     }
 }

@@ -209,4 +209,74 @@ public sealed class EndgameAndDiplomacyTests
         Assert.Equal(engine.Agents.Count, uniqueNames.Count);
         Assert.True(uniqueOccupations.Count >= 20, $"应涵盖至少 20 种细分职业，实际 {uniqueOccupations.Count}");
     }
+
+    [Fact]
+    public void Vehicle_ConsumesFuelAndForcesPassengersToWalkWhenEmpty()
+    {
+        var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 4242);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        var v = engine.Vehicles[0];
+        v.IsAbandoned = false;
+        v.IsDestroyed = false;
+        v.Fuel = 0.6f; // 极少余油，几秒内必然耗尽
+        var p = engine.Agents[5];
+        p.VehicleId = v.Id;
+        v.PassengerIds.Add(p.Id);
+
+        for (int i = 0; i < 16; i++)
+            engine.Step(dtSec: 0.5f);
+
+        Assert.True(v.OutOfFuel, "载具行驶耗尽汽油后应标记 OutOfFuel");
+        Assert.True(v.IsAbandoned, "没油抛锚后载具应停止行动");
+        Assert.Equal(0f, v.Fuel, precision: 3);
+        Assert.Null(p.VehicleId);
+        Assert.Empty(v.PassengerIds);
+    }
+
+    [Fact]
+    public void Vehicle_RamsAndKnocksBackZombiesAtHighSpeed()
+    {
+        var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 4343);
+        var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
+
+        var v = engine.Vehicles[0];
+        v.IsAbandoned = false;
+        v.IsDestroyed = false;
+        v.Fuel = v.MaxFuel;
+
+        // 将一名僵尸放到行驶车辆正前方 2m 处
+        var z = engine.Agents[10];
+        z.IsZombie = true;
+        z.X = v.X + v.HeadingX * 1.8f;
+        z.Z = v.Z + v.HeadingZ * 1.8f;
+
+        for (int i = 0; i < 4; i++)
+            engine.Step(dtSec: 0.25f);
+
+        Assert.True(v.ZombiesRammed >= 1, $"高速车辆应撞开前方拦路僵尸，实际撞击数: {v.ZombiesRammed}");
+    }
+
+    [Fact]
+    public void Pedestrian_LeavesRoadToFleeImmediateDanger()
+    {
+        var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 4444);
+        var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
+
+        var npc = engine.Agents[12];
+        npc.VehicleId = null;
+        npc.InSafeZone = false;
+        int origEdge = npc.WalkEdgeId;
+
+        // 在行人身旁 5m 处放一只近身僵尸，验证行人立刻脱离原道路灵活逃跑
+        var z = engine.Agents[20];
+        z.IsZombie = true;
+        z.X = npc.X + 4.5f;
+        z.Z = npc.Z;
+
+        engine.Step(dtSec: 0.25f);
+
+        Assert.True(origEdge >= 0);
+        Assert.Equal(-1, npc.WalkEdgeId);
+    }
 }

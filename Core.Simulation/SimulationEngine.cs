@@ -50,6 +50,7 @@ public sealed class SimulationEngine
     private readonly SpatialHashGrid _spatial;
     private readonly FlowField _evacFlowField;
     private readonly List<NPCAgent> _neighborBuf = new(64);
+    private readonly List<int> _aliveZombieIndices = new(64);
     private readonly List<int>[] _edgeVehicles;
     private readonly Stopwatch _tickSw = new();
     private double _totalTickMs;
@@ -248,6 +249,9 @@ public sealed class SimulationEngine
             var (vx, vz, dirX, dirZ) = Roads.SampleVehiclePose(edgeId, progress, laneSlot);
 
             var v = VehicleAgent.Create(i, type, vx, vz);
+            v.Fuel = v.MaxFuel * (v.HasPriorityRightOfWay
+                ? (0.55f + (float)_rng.NextDouble() * 0.40f)
+                : (0.38f + (float)_rng.NextDouble() * 0.57f));
             v.CurrentEdgeId = edgeId;
             v.PreviousNodeId = Roads.Edges[edgeId].FromNodeId;
             v.LaneSlot = laneSlot;
@@ -366,10 +370,14 @@ public sealed class SimulationEngine
             }
         }
 
-        // 4. 载具严格循路、靠右分道、平滑过弯与同车道跟车排队
+        // 4. 收集活体僵尸索引（供载具撞飞僵尸与行人近身跨路逃生复用），推进载具与行人
+        _aliveZombieIndices.Clear();
+        for (int i = 0; i < Agents.Count; i++)
+            if (Agents[i].IsZombie) _aliveZombieIndices.Add(i);
+
         StepVehicles(dtSec);
 
-        // 5. 行人沿人行道顺滑行进、零抽动速度/朝向阻尼与建筑防穿墙
+        // 5. 行人默认沿人行道顺滑行进，近身遇火/遇尸灵活跨路切线逃生
         StepAgents(dtSec);
 
         // 6. 灾难实体伤害结算
@@ -469,7 +477,7 @@ public sealed class SimulationEngine
                 var v = Vehicles[bucket[k]];
                 int laneKey = edge.Lanes >= 2 ? (v.LaneSlot & 1) : 0;
 
-                if (v.IsAbandoned)
+                if (v.IsAbandoned || v.IsDestroyed)
                 {
                     if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
                     else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
@@ -477,8 +485,23 @@ public sealed class SimulationEngine
                     continue;
                 }
 
+                // 汽车载有易燃汽油，进入高热火海极易触发油箱烤爆殉爆
+                float vFire = Grid.FireIntensity[Grid.ToCellIndex(v.X, v.Z)];
+                if (vFire > 0.42f && v.Fuel > 4f && _rng.NextDouble() < 0.18f * vFire * dtSec)
+                {
+                    DetonateVehicleByFire(v, edge);
+                    if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
+                    else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
+                    continue;
+                }
+
                 float bprSpeed = edge.ComputeActualSpeedMps(v.HasPriorityRightOfWay);
                 float maxSpeed = MathF.Min(v.FreeSpeedMps, bprSpeed);
+
+                // 若前方 14m 处突发烈火且尚未被彻底堵死，稍微放缓以在路口拐弯避火或冲过边缘
+                float probeFire = Grid.FireIntensity[Grid.ToCellIndex(v.X + v.HeadingX * 14f, v.Z + v.HeadingZ * 14f)];
+                if (probeFire > 0.55f && vFire < 0.25f)
+                    maxSpeed = MathF.Min(maxSpeed, 4.5f);
 
                 float frontProg = laneKey == 0 ? frontProg0 : frontProg1;
                 float frontSpeed = laneKey == 0 ? frontSpeed0 : frontSpeed1;
@@ -497,6 +520,24 @@ public sealed class SimulationEngine
 
                 v.CurrentSpeedMps = maxSpeed;
 
+                // 消耗汽油：行驶按距离耗油，堵车怠速微耗；一旦没油立即抛锚，全车人下车徒步！
+                float movedMeters = maxSpeed * dtSec;
+                v.Fuel = MathF.Max(0f, v.Fuel - (movedMeters * v.FuelBurnPerMeter + 0.08f * dtSec));
+                if (v.Fuel <= 0.001f)
+                {
+                    v.Fuel = 0f;
+                    v.OutOfFuel = true;
+                    v.IsAbandoned = true;
+                    v.CurrentSpeedMps = 0f;
+                    edge.Blockage = MathF.Min(0.95f, edge.Blockage + 0.06f);
+                    Roads.TotalAbandonedVehicles++;
+                    DisembarkAllPassengers(v, "车辆汽油耗尽熄火抛锚，被迫下车徒步逃生！");
+
+                    if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
+                    else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
+                    continue;
+                }
+
                 if (maxSpeed < 1.2f && v.Type == VehicleType.PrivateCar && v.IsEvacuating)
                 {
                     v.StuckSeconds += dtSec;
@@ -505,15 +546,7 @@ public sealed class SimulationEngine
                         v.IsAbandoned = true;
                         edge.Blockage = MathF.Min(0.95f, edge.Blockage + 0.08f);
                         Roads.TotalAbandonedVehicles++;
-                        foreach (int pid in v.PassengerIds)
-                        {
-                            var p = Agents[pid];
-                            p.VehicleId = null;
-                            p.WalkEdgeId = v.CurrentEdgeId;
-                            p.WalkProgress = v.EdgeProgress;
-                            p.PushMemory(ElapsedSimHours, "前方严重死锁，被迫弃车沿人行道徒步逃生", 0.85f);
-                        }
-                        v.PassengerIds.Clear();
+                        DisembarkAllPassengers(v, "前方严重死锁，被迫弃车沿人行道徒步逃生");
 
                         if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
                         else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
@@ -525,7 +558,7 @@ public sealed class SimulationEngine
                     v.StuckSeconds = MathF.Max(0f, v.StuckSeconds - dtSec * 0.6f);
                 }
 
-                float nextProg = v.EdgeProgress + (maxSpeed * dtSec) * invLen;
+                float nextProg = v.EdgeProgress + movedMeters * invLen;
                 if (gap < 1.5f && nextProg > frontProg - minGapProgress * 0.85f)
                     nextProg = MathF.Max(v.EdgeProgress, frontProg - minGapProgress * 0.85f);
 
@@ -555,12 +588,7 @@ public sealed class SimulationEngine
                         v.PassengerIds.Clear();
                     }
 
-                    int nextEdgeId = -1;
-                    if (v.IsEvacuating && !nb.IsSafeZoneExit)
-                        nextEdgeId = Roads.GetEvacuationNextEdge(arrivedNode, v.CanUseOffRoad);
-
-                    if (nextEdgeId < 0)
-                        nextEdgeId = Roads.PickCruiseNextEdge(arrivedNode, edge.FromNodeId, v.CanUseOffRoad, _rng);
+                    int nextEdgeId = SelectFireSafeVehicleEdge(v, arrivedNode, edge.FromNodeId, nb.IsSafeZoneExit);
 
                     if (nextEdgeId >= 0)
                     {
@@ -606,6 +634,10 @@ public sealed class SimulationEngine
                     v.HeadingZ = tDirZ;
                 }
 
+                // 高速行驶中的载具可直接撞开/撞飞拦路僵尸！
+                if (_aliveZombieIndices.Count > 0 && maxSpeed >= 3.0f)
+                    RamNearbyZombies(v, maxSpeed);
+
                 foreach (int pid in v.PassengerIds)
                 {
                     var p = Agents[pid];
@@ -616,6 +648,150 @@ public sealed class SimulationEngine
                     p.HeadingZ = v.HeadingZ;
                 }
             }
+        }
+    }
+
+    private void DisembarkAllPassengers(VehicleAgent v, string memoryNote)
+    {
+        for (int i = 0; i < v.PassengerIds.Count; i++)
+        {
+            int pid = v.PassengerIds[i];
+            if (pid < 0 || pid >= Agents.Count) continue;
+            var p = Agents[pid];
+            p.VehicleId = null;
+            p.WalkEdgeId = v.CurrentEdgeId;
+            p.WalkProgress = v.EdgeProgress;
+            p.PushMemory(ElapsedSimHours, memoryNote, 0.86f);
+        }
+        v.PassengerIds.Clear();
+    }
+
+    private void DetonateVehicleByFire(VehicleAgent v, RoadEdge edge)
+    {
+        v.IsDestroyed = true;
+        v.IsAbandoned = true;
+        v.Fuel = 0f;
+        v.CurrentSpeedMps = 0f;
+        edge.Blockage = MathF.Min(0.96f, edge.Blockage + 0.22f);
+        Roads.TotalAbandonedVehicles++;
+
+        int vCell = Grid.ToCellIndex(v.X, v.Z);
+        Grid.FireIntensity[vCell] = MathF.Max(Grid.FireIntensity[vCell], 0.95f);
+        Grid.SmokeDensity[vCell] = MathF.Min(1f, Grid.SmokeDensity[vCell] + 0.65f);
+        Grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, v.X, v.Z, Grid.CellSize * 1.1f, 0.92f));
+
+        for (int i = 0; i < v.PassengerIds.Count; i++)
+        {
+            int pid = v.PassengerIds[i];
+            if (pid < 0 || pid >= Agents.Count) continue;
+            var p = Agents[pid];
+            p.VehicleId = null;
+            if (!p.IsAlive) continue;
+            p.Health -= 0.85f;
+            if (p.Health <= 0f)
+            {
+                p.Health = 0f;
+                p.CurrentAction = ActionType.Dead;
+                p.CauseOfDeath = DeathCause.Fire;
+                p.PushMemory(ElapsedSimHours, "所乘车辆被大火烤爆油箱殉爆遇难！", 1.0f);
+            }
+            else
+            {
+                p.WalkEdgeId = -1;
+                p.Panic = 1.0f;
+                p.PushMemory(ElapsedSimHours, "车辆油箱遇火爆炸，带伤跳车逃生！", 0.95f);
+            }
+        }
+        v.PassengerIds.Clear();
+    }
+
+    private int SelectFireSafeVehicleEdge(VehicleAgent v, int arrivedNode, int prevNode, bool isSafeExit)
+    {
+        int preferred = -1;
+        if (v.IsEvacuating && !isSafeExit)
+            preferred = Roads.GetEvacuationNextEdge(arrivedNode, v.CanUseOffRoad);
+        if (preferred < 0)
+            preferred = Roads.PickCruiseNextEdge(arrivedNode, prevNode, v.CanUseOffRoad, _rng);
+
+        if (preferred >= 0 && SampleEdgeFire(preferred) <= 0.22f)
+            return preferred;
+
+        // 默认道路着火：主动绕开火焰，挑选火势最低的替代出边！
+        var outs = Roads.Nodes[arrivedNode].OutgoingEdgeIds;
+        int safest = preferred;
+        float lowestFire = preferred >= 0 ? SampleEdgeFire(preferred) : float.MaxValue;
+        for (int i = 0; i < outs.Count; i++)
+        {
+            int candId = outs[i];
+            var ce = Roads.Edges[candId];
+            if (ce.IsOffRoadOnly && !v.CanUseOffRoad) continue;
+            if (ce.Integrity <= 0.05f || ce.Blockage >= 0.90f) continue;
+            if (ce.ToNodeId == prevNode && outs.Count > 1) continue;
+
+            float f = SampleEdgeFire(candId);
+            if (f < lowestFire - 0.05f)
+            {
+                lowestFire = f;
+                safest = candId;
+            }
+        }
+        return safest;
+    }
+
+    private float SampleEdgeFire(int edgeId)
+    {
+        var e = Roads.Edges[edgeId];
+        var na = Roads.Nodes[e.FromNodeId];
+        var nb = Roads.Nodes[e.ToNodeId];
+        float fMid = Grid.FireIntensity[Grid.ToCellIndex((na.X + nb.X) * 0.5f, (na.Z + nb.Z) * 0.5f)];
+        float fEnd = Grid.FireIntensity[Grid.ToCellIndex(nb.X, nb.Z)];
+        return MathF.Max(fMid, fEnd);
+    }
+
+    private void RamNearbyZombies(VehicleAgent v, float speedMps)
+    {
+        const float hitR2 = 3.8f * 3.8f;
+        float half = Config.MapSizeMeters * 0.48f;
+        bool rammedAny = false;
+
+        for (int zi = 0; zi < _aliveZombieIndices.Count; zi++)
+        {
+            var z = Agents[_aliveZombieIndices[zi]];
+            if (!z.IsZombie) continue;
+            float dx = z.X - v.X;
+            float dz = z.Z - v.Z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 > hitR2) continue;
+
+            // 将拦路僵尸沿车头侧前方狠狠撞飞 6~9 米，高速直接碾压消灭！
+            float sideSign = (dx * -v.HeadingZ + dz * v.HeadingX) >= 0f ? 1f : -1f;
+            float knockDist = 6.0f + MathF.Min(4.0f, speedMps * 0.25f);
+            float pushX = v.HeadingX * 0.55f + (-v.HeadingZ * sideSign) * 0.83f;
+            float pushZ = v.HeadingZ * 0.55f + (v.HeadingX * sideSign) * 0.83f;
+
+            float nx = Math.Clamp(z.X + pushX * knockDist, -half, half);
+            float nz = Math.Clamp(z.Z + pushZ * knockDist, -half, half);
+            (z.X, z.Z) = Layout.PushOutOfBuildings(nx, nz, radius: 0.7f);
+
+            if (speedMps >= 7.5f)
+            {
+                z.IsZombie = false;
+                z.Health = 0f;
+                z.CurrentAction = ActionType.Dead;
+                z.CauseOfDeath = DeathCause.ChaosTrample;
+                z.PushMemory(ElapsedSimHours, "拦路时被高速冲锋的逃生车辆直接撞飞消灭", 1.0f);
+            }
+
+            v.ZombiesRammed++;
+            v.Fuel = MathF.Max(0f, v.Fuel - 0.8f);
+            rammedAny = true;
+        }
+
+        if (rammedAny && v.PassengerIds.Count > 0)
+        {
+            var driver = Agents[v.PassengerIds[0]];
+            if (driver.IsAlive && (v.ZombiesRammed == 1 || v.ZombiesRammed % 5 == 0))
+                driver.PushMemory(ElapsedSimHours, $"驾车高速撞开拦路尸群强行突围（累计撞飞 {v.ZombiesRammed} 只）！", 0.85f);
         }
     }
 
@@ -637,13 +813,13 @@ public sealed class SimulationEngine
             panicSum += npc.Panic;
             if (npc.CurrentAction == ActionType.LootSupplies) looters++;
 
-            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内）
+            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内，仅限有油正常车辆）
             if (!npc.InSafeZone && npc.VehicleId == null && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
             {
                 for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
                 {
                     var v = Vehicles[vIdx];
-                    if (v.IsAbandoned || v.PassengerIds.Count >= v.Capacity) continue;
+                    if (v.IsAbandoned || v.IsDestroyed || v.OutOfFuel || v.Fuel <= 3f || v.PassengerIds.Count >= v.Capacity) continue;
                     float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
                     if (d2 < 324f)
                     {
@@ -669,19 +845,22 @@ public sealed class SimulationEngine
 
                 float desiredVx = 0f, desiredVz = 0f;
                 float localFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X, npc.Z)];
+                float aheadFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X + npc.HeadingX * 10f, npc.Z + npc.HeadingZ * 10f)];
+                bool zombieClose = TryGetNearestZombieEscape(npc.X, npc.Z, out float zEscX, out float zEscZ);
+                bool immediateDanger = localFire > 0.16f || aheadFire > 0.24f || zombieClose;
 
-                if (npc.CurrentAction == ActionType.FortifyShelter && localFire <= 0.20f)
+                if (npc.CurrentAction == ActionType.FortifyShelter && !immediateDanger)
                 {
-                    // 原地加固掩体，安静驻留不抽动（但脚下起火必须立刻逃生）
+                    // 原地加固掩体，安静驻留不抽动（但近身起火或尸群逼近必须立刻破门逃生）
                     desiredVx = 0f;
                     desiredVz = 0f;
                 }
-                else if (localFire > 0.20f)
+                else if (immediateDanger)
                 {
-                    // 无论身处城区还是北山安全区，脚下突发起火/飞火必须立即逃离火海！
+                    // 行人灵活优势：一旦危险（火焰/尸群）就在身边，果断脱离当前道路跨空地狂奔切往另一条安全道路！
+                    float fleeSpeed = MathF.Max(speedMps, 4.45f);
                     if (npc.InSafeZone)
                     {
-                        // 在安全区遭遇飞火烧山：就地向周边火势最低的方向紧急转移，不站桩等死
                         float bestX = npc.X, bestZ = npc.Z, lowestF = localFire;
                         for (int dir = 0; dir < 8; dir++)
                         {
@@ -693,20 +872,30 @@ public sealed class SimulationEngine
                         }
                         float edx = bestX - npc.X, edz = bestZ - npc.Z;
                         float ed = MathF.Sqrt(edx * edx + edz * edz);
-                        if (ed > 1f)
+                        float fx = ed > 1f ? edx / ed : 0f;
+                        float fz = ed > 1f ? edz / ed : 0f;
+                        if (zombieClose) { fx += zEscX * 1.4f; fz += zEscZ * 1.4f; }
+                        float fl = MathF.Sqrt(fx * fx + fz * fz);
+                        if (fl > 0.01f)
                         {
-                            desiredVx = (edx / ed) * 4.4f;
-                            desiredVz = (edz / ed) * 4.4f;
-                            npc.TargetX = bestX;
-                            npc.TargetZ = bestZ;
+                            desiredVx = (fx / fl) * fleeSpeed;
+                            desiredVz = (fz / fl) * fleeSpeed;
+                            npc.TargetX = Math.Clamp(npc.X + (fx / fl) * 35f, -half * 0.92f, half * 0.92f);
+                            npc.TargetZ = Math.Clamp(npc.Z + (fz / fl) * 35f, -half * 0.92f, safeZoneZ + 8f);
                         }
                     }
                     else
                     {
                         var (fx, fz) = _evacFlowField.SampleDirection(npc.X, npc.Z);
-                        desiredVx = fx * speedMps;
-                        desiredVz = fz * speedMps;
-                        npc.WalkEdgeId = -1; // 逃出火区后再重新吸附到安全街道人行道
+                        if (zombieClose) { fx = fx * 0.45f + zEscX * 1.1f; fz = fz * 0.45f + zEscZ * 1.1f; }
+                        float fl = MathF.Sqrt(fx * fx + fz * fz);
+                        if (fl > 0.01f)
+                        {
+                            desiredVx = (fx / fl) * fleeSpeed;
+                            desiredVz = (fz / fl) * fleeSpeed;
+                        }
+                        // 主动脱离原道路，脱险后自动就近切入另一条安全道路的人行道
+                        npc.WalkEdgeId = -1;
                     }
                 }
                 else if (npc.InSafeZone)
@@ -724,10 +913,10 @@ public sealed class SimulationEngine
                 }
                 else
                 {
-                    // 正常及有序撤离模式：严格沿真实道路右侧人行道行进（零穿楼、天然顺着弯曲道路与盘山公路行走！）
+                    // 默认秩序模式：严格沿真实道路右侧人行道行进；刚从危险跨路脱险时优先吸附至附近无火道路
                     if (npc.WalkEdgeId < 0 || npc.WalkEdgeId >= Roads.Edges.Count)
                     {
-                        npc.WalkEdgeId = Roads.FindNearestEdgeId(npc.X, npc.Z, allowOffRoad: true);
+                        npc.WalkEdgeId = FindSafeNearestWalkEdge(npc.X, npc.Z);
                         npc.WalkProgress = 0.25f;
                     }
 
@@ -853,6 +1042,60 @@ public sealed class SimulationEngine
 
         float avgPanic = alive > 0 ? panicSum / alive : 0f;
         SocialChaosLevel = Math.Clamp(avgPanic * 0.65f + (looters / MathF.Max(1f, alive)) * 1.4f, 0f, 1f);
+    }
+
+    private bool TryGetNearestZombieEscape(float x, float z, out float escX, out float escZ)
+    {
+        escX = 0f;
+        escZ = 0f;
+        if (_aliveZombieIndices.Count == 0) return false;
+
+        const float threatR2 = 16f * 16f;
+        float nearestD2 = threatR2;
+        float rx = 0f, rz = 0f;
+
+        for (int i = 0; i < _aliveZombieIndices.Count; i++)
+        {
+            var zom = Agents[_aliveZombieIndices[i]];
+            if (!zom.IsZombie) continue;
+            float dx = x - zom.X;
+            float dz = z - zom.Z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < nearestD2 && d2 > 0.01f)
+            {
+                nearestD2 = d2;
+                rx = dx;
+                rz = dz;
+            }
+        }
+
+        if (nearestD2 >= threatR2) return false;
+        float d = MathF.Sqrt(nearestD2);
+        escX = rx / d;
+        escZ = rz / d;
+        return true;
+    }
+
+    private int FindSafeNearestWalkEdge(float x, float z)
+    {
+        int bestSafe = -1;
+        float bestSafeD2 = float.MaxValue;
+        for (int i = 0; i < Roads.Edges.Count; i++)
+        {
+            if (SampleEdgeFire(i) > 0.22f) continue;
+            var e = Roads.Edges[i];
+            var na = Roads.Nodes[e.FromNodeId];
+            var nb = Roads.Nodes[e.ToNodeId];
+            float mx = (na.X + nb.X) * 0.5f;
+            float mz = (na.Z + nb.Z) * 0.5f;
+            float d2 = (mx - x) * (mx - x) + (mz - z) * (mz - z);
+            if (d2 < bestSafeD2)
+            {
+                bestSafeD2 = d2;
+                bestSafe = i;
+            }
+        }
+        return bestSafe >= 0 ? bestSafe : Roads.FindNearestEdgeId(x, z, allowOffRoad: true);
     }
 
     private int SelectNextWalkEdge(NPCAgent npc, int currentNode, int prevNode)

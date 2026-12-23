@@ -1145,8 +1145,23 @@ public partial class MainSandboxController : Node3D
 			}
 
 			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";
+			string vehicleLine = string.Empty;
+			if (n.VehicleId is int vid && vid >= 0 && vid < _engine.Vehicles.Count)
+			{
+				var v = _engine.Vehicles[vid];
+				string vType = v.Type switch
+				{
+					VehicleType.EvacuationBus   => "疏散大巴",
+					VehicleType.EmergencyRescue => "救援车",
+					VehicleType.OffRoad         => "越野车",
+					_                           => "私家车"
+				};
+				string ramNote = v.ZombiesRammed > 0 ? $" | 💥撞尸:{v.ZombiesRammed}" : "";
+				vehicleLine = $"🚗 乘车中: {vType} | 汽油:{v.FuelRatio * 100:F0}% | 车速:{v.CurrentSpeedMps:F1}m/s{ramNote}\n";
+			}
 			_lblNpcDetail.Text =
 				$"{n.Name} · {n.Occupation} | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
+				vehicleLine +
 				$"{kolStatus}\n" +
 				$"动作: {(n.IsAlive ? n.CurrentAction.ToString() : $"遇难({SurvivalReport.GetDeathCauseLabel(n.CauseOfDeath)})")} | 血:{n.Health * 100:F0}% 信:{n.DisasterConfidence * 100:F0}% 恐:{n.Panic * 100:F0}%\n" +
 				$"{llmBlock}\n" +

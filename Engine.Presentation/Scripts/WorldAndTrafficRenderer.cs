@@ -870,24 +870,27 @@ public partial class WorldAndTrafficRenderer : Node3D
 			float behindY = layout.SampleTerrainHeight(v.X - v.HeadingX * 2.2f, v.Z - v.HeadingZ * 2.2f);
 			float pitch = -Mathf.Atan2(aheadY - behindY, 4.4f);
 
-			float abandonTwist = v.IsAbandoned ? 0.34f : 0f;
+			float abandonTwist = v.IsDestroyed ? 0.65f : (v.IsAbandoned ? 0.34f : 0f);
+			float rollTilt = v.IsDestroyed ? 0.28f : (v.IsAbandoned ? 0.05f : 0f);
 			// 与道路逐段横截面丝带顶面精准对齐，斜坡上车轮 100% 稳踩路面不穿模
 			float roadY = SampleRoadEdgeSurfaceY(layout, v.CurrentEdgeId, v.EdgeProgress, onSidewalk: false, v.X, v.Z);
 			float yPos = pool.IsCustom ? roadY : roadY + 0.72f;
 
-			var basis = Basis.FromEuler(new Vector3(pitch, yaw + abandonTwist, v.IsAbandoned ? 0.05f : 0f))
+			var basis = Basis.FromEuler(new Vector3(pitch, yaw + abandonTwist, rollTilt))
 							 .Scaled(pool.ScaleVec);
 			mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(v.X, yPos, v.Z)));
 
 			if (!pool.IsCustom)
 			{
-				Color col = v.IsAbandoned ? new Color(0.32f, 0.35f, 0.40f) : v.Type switch
-				{
-					VehicleType.EvacuationBus   => new Color(0.22f, 0.74f, 0.97f),
-					VehicleType.EmergencyRescue => new Color(0.95f, 0.22f, 0.22f),
-					VehicleType.OffRoad         => new Color(0.32f, 0.78f, 0.42f),
-					_                           => new Color(0.92f, 0.78f, 0.28f)
-				};
+				Color col = v.IsDestroyed
+					? new Color(0.10f, 0.10f, 0.12f)
+					: (v.IsAbandoned ? new Color(0.32f, 0.35f, 0.40f) : v.Type switch
+					{
+						VehicleType.EvacuationBus   => new Color(0.22f, 0.74f, 0.97f),
+						VehicleType.EmergencyRescue => new Color(0.95f, 0.22f, 0.22f),
+						VehicleType.OffRoad         => new Color(0.32f, 0.78f, 0.42f),
+						_                           => new Color(0.92f, 0.78f, 0.28f)
+					});
 				mm.SetInstanceColor(idx, col);
 			}
 

@@ -37,6 +37,13 @@ public sealed class VehicleAgent
     public float TurnStartDirZ { get; set; } = -1f;
 
     public bool IsAbandoned { get; set; }
+    public bool OutOfFuel { get; set; }
+    public bool IsDestroyed { get; set; }
+    public float MaxFuel { get; init; } = 100f;
+    public float Fuel { get; set; } = 100f;
+    public float FuelBurnPerMeter { get; init; } = 0.065f;
+    public float FuelRatio => MaxFuel > 0f ? Math.Clamp(Fuel / MaxFuel, 0f, 1f) : 0f;
+    public int ZombiesRammed { get; set; }
     public float StuckSeconds { get; set; }
     public List<int> PassengerIds { get; } = new();
 
@@ -46,24 +53,28 @@ public sealed class VehicleAgent
         {
             Id = id, Type = type, Capacity = 40, FreeSpeedMps = 13f,
             RoadLoadEquivalent = 2.2f, CanUseOffRoad = false, HasPriorityRightOfWay = true,
+            MaxFuel = 180f, Fuel = 180f, FuelBurnPerMeter = 0.062f,
             X = x, Z = z
         },
         VehicleType.EmergencyRescue => new VehicleAgent
         {
             Id = id, Type = type, Capacity = 4, FreeSpeedMps = 18f,
             RoadLoadEquivalent = 1.5f, CanUseOffRoad = false, HasPriorityRightOfWay = true,
+            MaxFuel = 160f, Fuel = 160f, FuelBurnPerMeter = 0.060f,
             X = x, Z = z
         },
         VehicleType.OffRoad => new VehicleAgent
         {
             Id = id, Type = type, Capacity = 4, FreeSpeedMps = 15f,
             RoadLoadEquivalent = 1.1f, CanUseOffRoad = true, HasPriorityRightOfWay = false,
+            MaxFuel = 125f, Fuel = 125f, FuelBurnPerMeter = 0.070f,
             X = x, Z = z
         },
         _ => new VehicleAgent
         {
             Id = id, Type = VehicleType.PrivateCar, Capacity = 4, FreeSpeedMps = 16f,
             RoadLoadEquivalent = 1.0f, CanUseOffRoad = false, HasPriorityRightOfWay = false,
+            MaxFuel = 100f, Fuel = 100f, FuelBurnPerMeter = 0.065f,
             X = x, Z = z
         }
     };
