@@ -171,6 +171,7 @@ public sealed class SimulationEngine
         if (cityEdges.Count == 0)
             for (int i = 0; i < Roads.Edges.Count; i++) cityEdges.Add(i);
 
+        var usedNames = new HashSet<string>(cfg.PopulationCount);
         for (int i = 0; i < cfg.PopulationCount; i++)
         {
             var role = i < 10 ? AgentRole.CommunityLeader
@@ -178,6 +179,8 @@ public sealed class SimulationEngine
                 : i % 17 == 0 ? AgentRole.Police
                 : i % 19 == 0 ? AgentRole.Engineer
                 : AgentRole.Civilian;
+
+            var (npcName, occupation) = NpcIdentityGenerator.Generate(_rng, role, usedNames);
 
             int edgeId = role == AgentRole.Doctor && _rng.NextDouble() < 0.50
                 ? Roads.FindNearestEdgeId(Layout.HospitalPoint.X, Layout.HospitalPoint.Z, allowOffRoad: false)
@@ -191,8 +194,9 @@ public sealed class SimulationEngine
             list.Add(new NPCAgent
             {
                 Id = i,
-                Name = $"NPC-{i:D4}",
+                Name = npcName,
                 Role = role,
+                Occupation = occupation,
                 X = sx, Z = sz, HomeX = sx, HomeZ = sz, TargetX = sx, TargetZ = sz,
                 HeadingX = dirX, HeadingZ = dirZ,
                 WalkEdgeId = edgeId,

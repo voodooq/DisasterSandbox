@@ -187,4 +187,26 @@ public sealed class EndgameAndDiplomacyTests
         Assert.NotEmpty(report.TopFactions);
         Assert.Contains("人类文明幸存", report.FormatConsoleSummary());
     }
+
+    [Fact]
+    public void NpcIdentity_GeneratesUniqueChineseNamesAndRichOccupations()
+    {
+        var cfg = WorldScaleConfig.FromPreset(WorldPreset.MediumCity, seed: 4821);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        var uniqueNames = new HashSet<string>();
+        var uniqueOccupations = new HashSet<string>();
+        foreach (var a in engine.Agents)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(a.Name));
+            Assert.DoesNotContain("NPC-", a.Name);
+            Assert.False(string.IsNullOrWhiteSpace(a.Occupation));
+            uniqueNames.Add(a.Name);
+            uniqueOccupations.Add(a.Occupation);
+        }
+
+        // 1,000 人全部拥有唯一中文姓名且涵盖至少 20 种真实社会职业
+        Assert.Equal(engine.Agents.Count, uniqueNames.Count);
+        Assert.True(uniqueOccupations.Count >= 20, $"应涵盖至少 20 种细分职业，实际 {uniqueOccupations.Count}");
+    }
 }

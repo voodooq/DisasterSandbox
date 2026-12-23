@@ -163,11 +163,13 @@ public sealed class DualTrackLLMClient : IDisposable
                 {
                     id = n.Id,
                     name = n.Name,
+                    occupation = n.Occupation,
                     role = n.Role.ToString(),
                     isKol = n.IsKol,
                     ideology = n.IsKol ? n.Ideology.ToString() : "None",
                     manifesto = n.IsKol ? n.KolManifesto : string.Empty,
                     followers = n.FollowerCount,
+                    suppliesDays = MathF.Round(n.SuppliesDays, 1),
                     action = n.CurrentAction.ToString(),
                     panic = MathF.Round(n.Panic, 2),
                     belief = MathF.Round(n.DisasterConfidence, 2),
@@ -178,15 +180,15 @@ public sealed class DualTrackLLMClient : IDisposable
             var payload = new
             {
                 model = ep.Model,
-                temperature = 0.45,
-                max_tokens = 380, // Token 成本护栏：4~6人精简JSON严格控制在低Token开销
+                temperature = 0.50,
+                max_tokens = 420, // Token 成本护栏：4~6人精简JSON严格控制在低Token开销
                 response_format = new { type = "json_object" },
                 messages = new object[]
                 {
                     new
                     {
                         role = "system",
-                        content = "你是灾难沙盒NPC大脑。若isKol=true必须紧扣ideology与manifesto发表煽动号召。仅输出JSON:{\"decisions\":[{\"id\":0,\"speech\":\"<=18字中文喊话\",\"monologue\":\"<=28字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0}]}"
+                        content = "你是灾难沙盒NPC大脑。必须严格贴合每位NPC的occupation职业口吻、专业视角与处境发言(如医生关心伤员防护、外卖骑手熟悉小路拥堵、超市老板盘算物资囤货、自媒体博主爱拍热点带节奏、交警疏导交通、退休大爷凭阅历评判)；若isKol=true须紧扣ideology与manifesto煽动号召。仅输出JSON:{\"decisions\":[{\"id\":0,\"speech\":\"<=20字中文喊话\",\"monologue\":\"<=30字内心独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0}]}"
                     },
                     new
                     {

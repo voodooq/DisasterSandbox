@@ -51,8 +51,9 @@ public partial class MainSandboxController : Node3D
 	private Label _lblTopStats = null!;
 	private Label _lblLlmStats = null!;
 	private Label _lblKolHeader = null!;
-	private readonly Button[] _kolRankButtons = new Button[5];
-	private readonly int[] _kolRankNpcIds = new int[5];
+	private const int MaxKolRankSlots = 32;
+	private readonly Button[] _kolRankButtons = new Button[MaxKolRankSlots];
+	private readonly int[] _kolRankNpcIds = new int[MaxKolRankSlots];
 	private Label _lblNpcDetail = null!;
 	private OptionButton _optDisaster = null!;
 	private OptionButton _optScale = null!;
@@ -119,6 +120,17 @@ public partial class MainSandboxController : Node3D
 		_llmScheduler?.Dispose();
 	}
 
+	public override void _Input(InputEvent @event)
+	{
+		// 终局弹窗打开时支持按 ESC 一键关闭
+		if (_endgameBackdrop != null && _endgameBackdrop.Visible
+			&& @event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
+		{
+			_endgameBackdrop.Visible = false;
+			GetViewport().SetInputAsHandled();
+		}
+	}
+
 	public override void _Process(double delta)
 	{
 		float dt = Mathf.Min((float)delta, 0.05f);
@@ -170,7 +182,7 @@ public partial class MainSandboxController : Node3D
 		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
 		_bubblePool.ShowBubble(
 			evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
-			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount);
+			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount, evt.Occupation);
 		if (evt.NpcId == _selectedNpcId)
 			RefreshHudText();
 	}
@@ -551,13 +563,23 @@ public partial class MainSandboxController : Node3D
 		focusRow.AddChild(btnRandNpc);
 		rightBox.AddChild(focusRow);
 
-		_lblKolHeader = new Label { Text = "=== 全城 KOL 势力榜 ===" };
+		_lblKolHeader = new Label { Text = "=== 全城 KOL 势力榜 (可滚轮滚动) ===" };
 		_lblKolHeader.AddThemeFontSizeOverride("font_size", 13);
 		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.88f, 0.54f));
 		rightBox.AddChild(_lblKolHeader);
 
-		var kolListBox = new VBoxContainer();
+		// 可滚动 KOL 排行榜容器：支持展示全城全部活跃 KOL（12+ 人顺滑滚轮翻阅，点击即定位）
+		var kolScroll = new ScrollContainer
+		{
+			CustomMinimumSize = new Vector2(356, 172),
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		rightBox.AddChild(kolScroll);
+
+		var kolListBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		kolListBox.AddThemeConstantOverride("separation", 3);
+		kolScroll.AddChild(kolListBox);
+
 		for (int i = 0; i < _kolRankButtons.Length; i++)
 		{
 			int slotIndex = i;
@@ -567,14 +589,14 @@ public partial class MainSandboxController : Node3D
 				Visible = false,
 				Alignment = HorizontalAlignment.Left,
 				ClipText = true,
-				CustomMinimumSize = new Vector2(352, 26)
+				SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+				CustomMinimumSize = new Vector2(336, 26)
 			};
 			btn.AddThemeFontSizeOverride("font_size", 13);
 			btn.Pressed += () => FocusNpcById(_kolRankNpcIds[slotIndex], triggerLlm: true);
 			_kolRankButtons[slotIndex] = btn;
 			kolListBox.AddChild(btn);
 		}
-		rightBox.AddChild(kolListBox);
 
 		_lblNpcDetail = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(352, 0) };
 		_lblNpcDetail.AddThemeFontSizeOverride("font_size", 13);
@@ -709,38 +731,62 @@ public partial class MainSandboxController : Node3D
 			Color = new Color(0.02f, 0.03f, 0.06f, 0.68f),
 			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f
 		};
+		// 点击弹窗外的暗色空白区域也可快捷关闭总结
+		_endgameBackdrop.GuiInput += @event =>
+		{
+			if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+				_endgameBackdrop.Visible = false;
+		};
 		canvas.AddChild(_endgameBackdrop);
 
+		// 使用纯视口百分比锚定 + ClipContents，彻底杜绝内容把窗口撑出屏幕底部导致无法关闭或无法滚动
 		_endgamePanel = new PanelContainer
 		{
 			Theme = hudTheme,
-			AnchorLeft = 0.5f, AnchorRight = 0.5f,
-			AnchorTop = 0.5f, AnchorBottom = 0.5f,
-			OffsetLeft = -460f, OffsetRight = 460f,
-			OffsetTop = -335f, OffsetBottom = 335f
+			ClipContents = true,
+			AnchorLeft = 0.07f, AnchorRight = 0.93f,
+			AnchorTop = 0.04f, AnchorBottom = 0.96f,
+			OffsetLeft = 0f, OffsetRight = 0f,
+			OffsetTop = 0f, OffsetBottom = 0f
 		};
 		_endgamePanelStyle = new StyleBoxFlat
 		{
-			BgColor = new Color(0.05f, 0.08f, 0.14f, 0.96f),
+			BgColor = new Color(0.05f, 0.08f, 0.14f, 0.97f),
 			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
 			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
 			BorderColor = new Color(0.95f, 0.78f, 0.34f, 0.90f),
 			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
-			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 16, ContentMarginBottom = 16
+			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 14, ContentMarginBottom = 14
 		};
 		_endgamePanel.AddThemeStyleboxOverride("panel", _endgamePanelStyle);
 		_endgameBackdrop.AddChild(_endgamePanel);
 
-		var rootBox = new VBoxContainer();
-		rootBox.AddThemeConstantOverride("separation", 10);
+		var rootBox = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		rootBox.AddThemeConstantOverride("separation", 8);
 		_endgamePanel.AddChild(rootBox);
+
+		// 1. 顶部固定标题栏（含右上角常驻关闭按钮，绝不被挤出视口）
+		var headerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		headerRow.AddThemeConstantOverride("separation", 10);
+		rootBox.AddChild(headerRow);
+
+		var headerSpacerLeft = new Control { CustomMinimumSize = new Vector2(72, 0) };
+		headerRow.AddChild(headerSpacerLeft);
+
+		var titleBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		titleBox.AddThemeConstantOverride("separation", 4);
+		headerRow.AddChild(titleBox);
 
 		_lblEndgameTitle = new Label
 		{
 			HorizontalAlignment = HorizontalAlignment.Center
 		};
-		_lblEndgameTitle.AddThemeFontSizeOverride("font_size", 24);
-		rootBox.AddChild(_lblEndgameTitle);
+		_lblEndgameTitle.AddThemeFontSizeOverride("font_size", 22);
+		titleBox.AddChild(_lblEndgameTitle);
 
 		_lblEndgameSubtitle = new Label
 		{
@@ -749,20 +795,42 @@ public partial class MainSandboxController : Node3D
 		};
 		_lblEndgameSubtitle.AddThemeFontSizeOverride("font_size", 14);
 		_lblEndgameSubtitle.AddThemeColorOverride("font_color", new Color(0.78f, 0.88f, 0.98f));
-		rootBox.AddChild(_lblEndgameSubtitle);
+		titleBox.AddChild(_lblEndgameSubtitle);
+
+		var btnCloseTop = new Button
+		{
+			Text = "✖ 关闭",
+			CustomMinimumSize = new Vector2(76, 34),
+			SizeFlagsVertical = Control.SizeFlags.ShrinkBegin
+		};
+		btnCloseTop.AddThemeColorOverride("font_color", new Color(1.0f, 0.65f, 0.62f));
+		btnCloseTop.Pressed += () => _endgameBackdrop.Visible = false;
+		headerRow.AddChild(btnCloseTop);
 
 		rootBox.AddChild(new HSeparator());
 
-		// 中部左右双栏：左侧综合与死因统计，右侧 KOL 势力最终胜负排行
-		var midRow = new HBoxContainer();
-		midRow.AddThemeConstantOverride("separation", 18);
-		rootBox.AddChild(midRow);
+		// 2. 中部统一整页可滚动区域（滚轮向下即可顺滑浏览全部死因统计、全部 KOL 势力与幸存者名录！）
+		var bodyScroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		rootBox.AddChild(bodyScroll);
+
+		var bodyVBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		bodyVBox.AddThemeConstantOverride("separation", 10);
+		bodyScroll.AddChild(bodyVBox);
+
+		var midRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		midRow.AddThemeConstantOverride("separation", 20);
+		bodyVBox.AddChild(midRow);
 
 		_lblEndgameStatsLeft = new Label
 		{
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			CustomMinimumSize = new Vector2(410, 175)
+			SizeFlagsVertical = Control.SizeFlags.ShrinkBegin
 		};
 		_lblEndgameStatsLeft.AddThemeFontSizeOverride("font_size", 13);
 		midRow.AddChild(_lblEndgameStatsLeft);
@@ -771,33 +839,29 @@ public partial class MainSandboxController : Node3D
 		{
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			CustomMinimumSize = new Vector2(430, 175)
+			SizeFlagsVertical = Control.SizeFlags.ShrinkBegin
 		};
 		_lblEndgameFactionsRight.AddThemeFontSizeOverride("font_size", 13);
 		_lblEndgameFactionsRight.AddThemeColorOverride("font_color", new Color(0.98f, 0.92f, 0.72f));
 		midRow.AddChild(_lblEndgameFactionsRight);
 
-		rootBox.AddChild(new HSeparator());
+		bodyVBox.AddChild(new HSeparator());
 
 		_lblEndgameListHeader = new Label { Text = "👥 幸存者名录" };
 		_lblEndgameListHeader.AddThemeFontSizeOverride("font_size", 15);
 		_lblEndgameListHeader.AddThemeColorOverride("font_color", new Color(0.58f, 0.94f, 0.78f));
-		rootBox.AddChild(_lblEndgameListHeader);
-
-		var scroll = new ScrollContainer
-		{
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
-			CustomMinimumSize = new Vector2(860, 225)
-		};
-		rootBox.AddChild(scroll);
+		bodyVBox.AddChild(_lblEndgameListHeader);
 
 		_endgameListBox = new VBoxContainer
 		{
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		_endgameListBox.AddThemeConstantOverride("separation", 4);
-		scroll.AddChild(_endgameListBox);
+		bodyVBox.AddChild(_endgameListBox);
 
+		rootBox.AddChild(new HSeparator());
+
+		// 3. 底部固定操作栏（永远锁定在弹窗最下方，绝不被挤出屏幕）
 		var footerRow = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
 		footerRow.AddThemeConstantOverride("separation", 16);
 		rootBox.AddChild(footerRow);
@@ -812,8 +876,8 @@ public partial class MainSandboxController : Node3D
 
 		var btnInspectWorld = new Button
 		{
-			Text = "🔍 关闭总结查看灾后世界",
-			CustomMinimumSize = new Vector2(220, 36)
+			Text = "🔍 关闭总结查看灾后世界 (ESC)",
+			CustomMinimumSize = new Vector2(240, 36)
 		};
 		btnInspectWorld.Pressed += () => _endgameBackdrop.Visible = false;
 		footerRow.AddChild(btnInspectWorld);
@@ -874,15 +938,15 @@ public partial class MainSandboxController : Node3D
 		}
 		else
 		{
-			int showFactions = Math.Min(7, report.TopFactions.Count);
+			int showFactions = Math.Min(12, report.TopFactions.Count);
 			for (int i = 0; i < showFactions; i++)
 			{
 				var f = report.TopFactions[i];
 				string rank = (i == 0 && !disasterWon && (f.IsAlive || f.SurvivingFollowers > 0)) ? "🏆胜出" : $"#{i + 1}";
 				string roleMark = f.IsPlayerAppointed ? "★玩家册封 " : "";
 				string status = f.IsAlive ? "领袖存活" : "领袖阵亡";
-				string ally = f.AlliedKolId.HasValue ? $" 🤝盟友#{f.AlliedKolId.Value:D4}" : "";
-				rightSb.AppendLine($"{rank} {roleMark}{f.Name}[{KolSystem.GetIdeologyName(f.Ideology)}] ({status})");
+				string ally = !string.IsNullOrEmpty(f.AlliedKolName) ? $" 🤝盟友:{f.AlliedKolName}" : "";
+				rightSb.AppendLine($"{rank} {roleMark}{f.Name}({f.Occupation})[{KolSystem.GetIdeologyName(f.Ideology)}] ({status})");
 				rightSb.AppendLine($"    存活信徒: {f.SurvivingFollowers}人 | 剩余公粮: {f.RemainingSupplies:F0} | 陷害:{f.SabotageCount} 被算计:{f.BetrayedCount}{ally}");
 			}
 		}
@@ -906,12 +970,13 @@ public partial class MainSandboxController : Node3D
 				var p = report.SurvivorProfiles[i];
 				int npcId = p.Id;
 				string loc = p.InSafeZone ? "📍北山安全区" : "🏙️城区/野外";
-				string roleTag = p.IsKol ? "👑KOL" : p.Role.ToString();
+				string roleTag = p.IsKol ? $"👑KOL·{p.Occupation}" : p.Occupation;
 				var itemBtn = new Button
 				{
 					Alignment = HorizontalAlignment.Left,
 					ClipText = true,
-					CustomMinimumSize = new Vector2(830, 28),
+					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+					CustomMinimumSize = new Vector2(0, 28),
 					Text = $" #{i + 1,-3} {p.Name} [{roleTag}] · {p.FactionLabel} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
 				};
 				itemBtn.AddThemeFontSizeOverride("font_size", 13);
@@ -938,8 +1003,9 @@ public partial class MainSandboxController : Node3D
 				{
 					Alignment = HorizontalAlignment.Left,
 					ClipText = true,
-					CustomMinimumSize = new Vector2(830, 28),
-					Text = $" ☠️ {p.Name} [{(p.IsKol ? "KOL" : p.Role.ToString())}] · {p.FactionLabel} | 死因:{SurvivalReport.GetDeathCauseLabel(p.CauseOfDeath)} | 临终:{p.LastMemory}"
+					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+					CustomMinimumSize = new Vector2(0, 28),
+					Text = $" ☠️ {p.Name} [{(p.IsKol ? $"KOL·{p.Occupation}" : p.Occupation)}] · {p.FactionLabel} | 死因:{SurvivalReport.GetDeathCauseLabel(p.CauseOfDeath)} | 临终:{p.LastMemory}"
 				};
 				itemBtn.AddThemeFontSizeOverride("font_size", 13);
 				itemBtn.AddThemeColorOverride("font_color", new Color(0.95f, 0.72f, 0.72f));
@@ -1012,7 +1078,7 @@ public partial class MainSandboxController : Node3D
 				string badge = k.IsPlayerAppointedKol ? "👑" : $"#{i + 1}";
 				string supplyTag = k.FactionSupplies < 3.0f ? "⚠️缺粮" : $"粮{k.FactionSupplies:F0}";
 				string allyTag = k.AlliedKolId.HasValue ? " 🤝" : "";
-				btn.Text = $" {badge} {k.Name}[{KolSystem.GetIdeologyName(k.Ideology)}] {k.FollowerCount}人·{supplyTag}{allyTag}";
+				btn.Text = $" {badge} {k.Name}({k.Occupation})[{KolSystem.GetIdeologyName(k.Ideology)}] {k.FollowerCount}人·{supplyTag}{allyTag}";
 				Color txtCol = k.IsPlayerAppointedKol
 					? new Color(0.90f, 0.68f, 1.0f)
 					: k.Ideology switch
@@ -1080,7 +1146,7 @@ public partial class MainSandboxController : Node3D
 
 			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";
 			_lblNpcDetail.Text =
-				$"{n.Name} ({n.Role}) | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
+				$"{n.Name} · {n.Occupation} | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
 				$"{kolStatus}\n" +
 				$"动作: {(n.IsAlive ? n.CurrentAction.ToString() : $"遇难({SurvivalReport.GetDeathCauseLabel(n.CauseOfDeath)})")} | 血:{n.Health * 100:F0}% 信:{n.DisasterConfidence * 100:F0}% 恐:{n.Panic * 100:F0}%\n" +
 				$"{llmBlock}\n" +

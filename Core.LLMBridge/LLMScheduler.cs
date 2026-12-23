@@ -23,7 +23,8 @@ public sealed record SpeechEventArgs(
     bool IsKol = false,
     bool IsPlayerAppointedKol = false,
     KolIdeology Ideology = KolIdeology.None,
-    int FollowerCount = 0
+    int FollowerCount = 0,
+    string Occupation = "市民"
 );
 
 /// <summary>
@@ -164,11 +165,13 @@ public sealed class LLMScheduler : IDisposable
                 Id = src.Id,
                 Name = src.Name,
                 Role = src.Role,
+                Occupation = src.Occupation,
                 IsKol = src.IsKol,
                 IsPlayerAppointedKol = src.IsPlayerAppointedKol,
                 Ideology = src.Ideology,
                 KolManifesto = src.KolManifesto,
                 FollowerCount = src.FollowerCount,
+                SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
                 DisasterConfidence = src.DisasterConfidence,
@@ -280,7 +283,8 @@ public sealed class LLMScheduler : IDisposable
                     npc.IsKol,
                     npc.IsPlayerAppointedKol,
                     npc.Ideology,
-                    npc.FollowerCount));
+                    npc.FollowerCount,
+                    npc.Occupation));
             }
         }
     }
@@ -385,8 +389,8 @@ public sealed class LLMScheduler : IDisposable
         }
         else if (npc.Role == AgentRole.CommunityLeader)
         {
-            speech = $"大家别抢道！按人行道往北山营地有序撤离！";
-            monologue = $"面对{disasterName}，如果主干道死锁就完了，我得尽量稳住周边街坊。";
+            speech = $"街坊们别挤！我是{npc.Occupation}，按人行道有序往北山撤！";
+            monologue = $"作为{npc.Occupation}面对{disasterName}，如果主干道死锁就完了，我得尽量稳住大家。";
             goal = "组织社区撤离";
             biases[ActionType.HelpOthers] = 0.35f;
             biases[ActionType.Evacuate] = 0.30f;
@@ -394,8 +398,8 @@ public sealed class LLMScheduler : IDisposable
         }
         else if (npc.Role == AgentRole.Doctor)
         {
-            speech = "戴好口罩保持距离，伤员跟紧医疗队往北走！";
-            monologue = "医院附近人流太密，必须一边预警一边向安全高地转移。";
+            speech = $"戴好口罩别扎堆！伤员跟紧我这名{npc.Occupation}往北转移！";
+            monologue = $"医院急诊快超负荷了，必须一边提醒防护一边把人带往高地。";
             goal = "医疗预警撤离";
             biases[ActionType.HelpOthers] = 0.30f;
             biases[ActionType.Evacuate] = 0.25f;
@@ -403,24 +407,44 @@ public sealed class LLMScheduler : IDisposable
         }
         else if (npc.Role == AgentRole.Police)
         {
-            speech = "前方道路即将管制，请立刻向北山通道疏散！";
-            monologue = "车流压力正在逼近临界点，再不疏散出城高速就要彻底瘫痪。";
+            speech = $"{npc.Occupation}现场指挥：前方即将管制，立刻走北山通道！";
+            monologue = "车流压力逼近临界点，再不果断疏导整条出城动脉就会瘫痪。";
             goal = "交通疏导";
             biases[ActionType.HelpOthers] = 0.28f;
             biases[ActionType.Evacuate] = 0.22f;
             broadcastConf = 0.90f;
         }
+        else if (npc.Role == AgentRole.Engineer)
+        {
+            speech = $"听{npc.Occupation}一句：别躲玻璃幕墙下，找开阔地或加固承重墙！";
+            monologue = $"面对{disasterName}，水电和建筑结构随时可能失效，必须按工程常识自保。";
+            goal = "工程避险";
+            biases[ActionType.FortifyShelter] = 0.25f;
+            biases[ActionType.Evacuate] = 0.22f;
+            broadcastConf = 0.80f;
+        }
         else if (npc.Traits.Skepticism > 0.65f && npc.DisasterConfidence < 0.50f)
         {
-            speech = "别自己吓自己了，网上全是谣言，该上班上班。";
-            monologue = "每次警报都是雷声大雨点小，现在跟着挤高速才是最蠢的。";
+            speech = npc.Occupation switch
+            {
+                "自媒体博主" => "家人们我就在现场直播！根本没网上传得那么夸张，全是博眼球！",
+                "退休大爷"   => "我活了七十年啥风浪没见过？年轻人少听网上瞎忽悠！",
+                "财经记者"   => "消息源根本没核实，盲目踩踏撤离比灾害本身还危险！",
+                _            => "别自己吓自己了，网上全是谣言，该干嘛干嘛吧。"
+            };
+            monologue = $"作为{npc.Occupation}，我觉得每次警报都是雷声大雨点小，现在跟着挤高速才蠢。";
             goal = "观望日常";
             biases[ActionType.LiveNormally] = 0.28f;
             broadcastConf = 0.15f;
         }
         else if (npc.Traits.Altruism < 0.28f && npc.Panic > 0.45f)
         {
-            speech = "谁也别挡路！超市物资先抢到手再说！";
+            speech = npc.Occupation switch
+            {
+                "超市老板" => "货架是我自己的！谁也别想白拿，全部给我封仓锁门！",
+                "货车司机" => "老子有车有劲，先装满整车干粮和水再说，挡路别怪我！",
+                _          => "谁也别挡路！超市物资先抢到手才活得下去！"
+            };
             monologue = "等秩序彻底崩盘就晚了，我必须先替自己囤够活命的东西。";
             goal = "抢囤物资";
             biases[ActionType.LootSupplies] = 0.32f;
@@ -429,16 +453,32 @@ public sealed class LLMScheduler : IDisposable
         }
         else if (npc.DisasterConfidence >= 0.45f || npc.Traits.RiskAversion > 0.60f)
         {
-            speech = $"情况不对劲！趁高速还没堵死赶紧往北山走！";
-            monologue = $"听到{disasterName}的消息心里发毛，宁可白跑一趟也绝不留城里赌命。";
+            speech = npc.Occupation switch
+            {
+                "外卖骑手"   => "我刚跑完主干道全红了！大家跟我抄小路往北山走！",
+                "网约车司机" => "外环已经开始大面积堵死，别开车了赶紧步行北撤！",
+                "户外领队"   => "北山有水源和开阔坡地，背好水和干粮跟我上山！",
+                "自媒体博主" => "兄弟们真的出大事了！快点扩散，趁现在赶紧撤离城区！",
+                "高中教师"   => "同学们和家长保持冷静，排好队靠人行道向北撤离！",
+                "退伍军人"   => "情况已经恶化！别回头，保持体力迅速向高地转移！",
+                _            => "情况不对劲！趁高速还没彻底堵死赶紧往北山走！"
+            };
+            monologue = $"我是{npc.Occupation}，亲眼见到{disasterName}的征兆心里发毛，绝不留城里赌命。";
             goal = "提前北撤";
             biases[ActionType.Evacuate] = 0.40f;
             broadcastConf = 0.78f;
         }
         else
         {
-            speech = "街上气氛有点怪，先去超市买点水和干粮吧。";
-            monologue = "还不确定会不会真爆发，但家里多备几天口粮总归安心。";
+            speech = npc.Occupation switch
+            {
+                "超市老板" => "来店里抢矿泉水和泡面的人暴增，我得先给自己留足底货！",
+                "药店老板" => "口罩和消炎药全卖空了，看来真得早做准备！",
+                "程序员"   => "看热搜和实时路况数据曲线不对劲，先囤够一周压缩饼干再说。",
+                "餐馆老板" => "今天不营业了，先把后厨的米面粮油全部打包带走！",
+                _          => "街上气氛有点怪，先去超市买点水和干粮备着吧。"
+            };
+            monologue = $"以我{npc.Occupation}的直觉，不管真假先多备几天口粮总归安心。";
             goal = "谨慎囤货";
             biases[ActionType.HoardSupplies] = 0.30f;
             broadcastConf = 0.52f;

@@ -86,6 +86,10 @@ public sealed class NPCAgent
     public int Id { get; init; }
     public string Name { get; init; } = string.Empty;
     public AgentRole Role { get; init; }
+    /// <summary>
+    /// 细粒度中文社会职业身份（如“急诊科医生”“外卖骑手”“自媒体博主”“超市老板”）
+    /// </summary>
+    public string Occupation { get; init; } = "市民";
 
     public float X { get; set; }
     public float Z { get; set; }

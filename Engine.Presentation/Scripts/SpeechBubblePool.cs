@@ -118,7 +118,8 @@ public partial class SpeechBubblePool : Control
 		bool isKol = false,
 		bool isPlayerKol = false,
 		KolIdeology ideology = KolIdeology.None,
-		int followerCount = 0)
+		int followerCount = 0,
+		string occupation = "")
 	{
 		if (string.IsNullOrWhiteSpace(speech)) return;
 
@@ -160,10 +161,21 @@ public partial class SpeechBubblePool : Control
 		string headerTag;
 		Color border;
 
+		string occLabel = string.IsNullOrWhiteSpace(occupation)
+			? (role switch
+			{
+				AgentRole.CommunityLeader => "社区领袖",
+				AgentRole.Doctor          => "医生",
+				AgentRole.Police          => "警员",
+				AgentRole.Engineer        => "工程师",
+				_                         => "市民"
+			})
+			: occupation;
+
 		if (isKol)
 		{
 			string prefix = isPlayerKol ? "👑玩家KOL" : "👑KOL";
-			headerTag = $"{npcName} · {prefix}[{KolSystem.GetIdeologyName(ideology)} · {followerCount}追随]";
+			headerTag = $"{npcName}({occLabel}) · {prefix}[{KolSystem.GetIdeologyName(ideology)} · {followerCount}人]";
 			border = isPlayerKol
 				? new Color(0.82f, 0.35f, 1.0f, 0.98f)
 				: ideology switch
@@ -177,15 +189,15 @@ public partial class SpeechBubblePool : Control
 		}
 		else
 		{
-			string roleTag = role switch
+			string roleIcon = role switch
 			{
-				AgentRole.CommunityLeader => "★社区领袖",
-				AgentRole.Doctor          => "✚医生",
-				AgentRole.Police          => "★警员",
-				AgentRole.Engineer        => "⚙工程师",
-				_                         => "市民"
+				AgentRole.CommunityLeader => "★",
+				AgentRole.Doctor          => "✚",
+				AgentRole.Police          => "★",
+				AgentRole.Engineer        => "⚙",
+				_                         => ""
 			};
-			headerTag = $"{npcName} · {roleTag}";
+			headerTag = $"{npcName} · {roleIcon}{occLabel}";
 			border = isPlayerFocused
 				? new Color(0.20f, 0.92f, 1.0f, 0.95f)
 				: role switch

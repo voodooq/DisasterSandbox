@@ -11,6 +11,7 @@ namespace Core.Simulation.Analytics;
 public readonly record struct KolFactionSummary(
     int KolId,
     string Name,
+    string Occupation,
     KolIdeology Ideology,
     bool IsPlayerAppointed,
     bool IsAlive,
@@ -18,7 +19,8 @@ public readonly record struct KolFactionSummary(
     float RemainingSupplies,
     int SabotageCount,
     int BetrayedCount,
-    int? AlliedKolId);
+    int? AlliedKolId,
+    string? AlliedKolName);
 
 /// <summary>
 /// 终局幸存者（或代表性遇难者）名录档案
@@ -27,6 +29,7 @@ public readonly record struct SurvivorProfile(
     int Id,
     string Name,
     AgentRole Role,
+    string Occupation,
     bool IsKol,
     KolIdeology Ideology,
     string FactionLabel,
@@ -97,8 +100,8 @@ public sealed class SurvivalReport
                 var f = TopFactions[i];
                 string crown = i == 0 && (f.IsAlive || f.SurvivingFollowers > 0) ? "🏆胜出" : $"#{i + 1}";
                 string aliveTag = f.IsAlive ? "领袖存活" : "领袖已故";
-                string allyTag = f.AlliedKolId.HasValue ? $" | 盟友NPC-{f.AlliedKolId.Value:D4}" : "";
-                sb.AppendLine($"  {crown} {f.Name} [{KolSystem.GetIdeologyName(f.Ideology)}] ({aliveTag}) | 存活信徒:{f.SurvivingFollowers} | 余粮:{f.RemainingSupplies:F0} | 陷害:{f.SabotageCount}{allyTag}");
+                string allyTag = !string.IsNullOrEmpty(f.AlliedKolName) ? $" | 盟友:{f.AlliedKolName}" : "";
+                sb.AppendLine($"  {crown} {f.Name}({f.Occupation}) [{KolSystem.GetIdeologyName(f.Ideology)}] ({aliveTag}) | 存活信徒:{f.SurvivingFollowers} | 余粮:{f.RemainingSupplies:F0} | 陷害:{f.SabotageCount}{allyTag}");
             }
         }
 
@@ -171,9 +174,11 @@ public static class SurvivalReportGenerator
             var n = npcs[i];
             if (!n.IsKol) continue;
             survivingFollowersByKol.TryGetValue(n.Id, out int liveFollowers);
+            string? allyName = n.AlliedKolId is int aid && aid >= 0 && aid < npcs.Count ? npcs[aid].Name : null;
             factions.Add(new KolFactionSummary(
                 n.Id,
                 n.Name,
+                n.Occupation,
                 n.Ideology,
                 n.IsPlayerAppointedKol,
                 n.IsAlive,
@@ -181,7 +186,8 @@ public static class SurvivalReportGenerator
                 n.FactionSupplies,
                 n.SabotageCount,
                 n.BetrayedCount,
-                n.AlliedKolId));
+                n.AlliedKolId,
+                allyName));
         }
 
         factions.Sort(static (a, b) =>
@@ -217,7 +223,7 @@ public static class SurvivalReportGenerator
 
             string lastMem = n.Memories.Count > 0 ? n.Memories[0].Summary : "历经灾难挣扎求生";
             var profile = new SurvivorProfile(
-                n.Id, n.Name, n.Role, n.IsKol, ideology, factionLabel,
+                n.Id, n.Name, n.Role, n.Occupation, n.IsKol, ideology, factionLabel,
                 n.Health, n.SuppliesDays, n.InSafeZone, n.CauseOfDeath, lastMem);
 
             if (n.IsAlive)
