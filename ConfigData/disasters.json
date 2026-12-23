@@ -1,0 +1,19 @@
+{
+  "disasters": [
+    {
+      "id": "wildfire",
+      "name": "城市特大火灾",
+      "defaultCountdownHours": 24,
+      "windX": -0.92,
+      "windZ": -0.39,
+      "roadVisibilityPenalty": 0.55
+    },
+    {
+      "id": "plague",
+      "name": "未知致命瘟疫",
+      "defaultCountdownHours": 48,
+      "initialExposedCount": 8,
+      "quarantineExitBlockage": 0.55
+    }
+  ]
+}

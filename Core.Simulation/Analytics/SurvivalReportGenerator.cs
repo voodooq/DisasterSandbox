@@ -1,0 +1,281 @@
+using System.Text;
+using Core.Simulation.Agents;
+using Core.Simulation.BeliefSystem;
+using Core.Simulation.Traffic;
+
+namespace Core.Simulation.Analytics;
+
+/// <summary>
+/// 终局 KOL 势力结算条目
+/// </summary>
+public readonly record struct KolFactionSummary(
+    int KolId,
+    string Name,
+    KolIdeology Ideology,
+    bool IsPlayerAppointed,
+    bool IsAlive,
+    int SurvivingFollowers,
+    float RemainingSupplies,
+    int SabotageCount,
+    int BetrayedCount,
+    int? AlliedKolId);
+
+/// <summary>
+/// 终局幸存者（或代表性遇难者）名录档案
+/// </summary>
+public readonly record struct SurvivorProfile(
+    int Id,
+    string Name,
+    AgentRole Role,
+    bool IsKol,
+    KolIdeology Ideology,
+    string FactionLabel,
+    float Health,
+    float SuppliesDays,
+    bool InSafeZone,
+    DeathCause CauseOfDeath,
+    string LastMemory);
+
+public sealed class SurvivalReport
+{
+    public int Seed { get; init; }
+    public SimulationEndState EndState { get; init; }
+    public string DisasterSummary { get; init; } = string.Empty;
+    public float ElapsedSimHours { get; init; }
+    public int TotalPopulation { get; init; }
+    public int Survivors { get; init; }
+    public float SurvivalRatePercent => TotalPopulation > 0 ? (Survivors * 100f / TotalPopulation) : 0f;
+    public int SafeZoneSurvivors { get; init; }
+    public Dictionary<DeathCause, int> DeathsByCause { get; init; } = new();
+    public Dictionary<string, (int Survivors, int Total)> TraitGroupSurvival { get; init; } = new();
+    public float PeakRoadDeadlockPercent { get; init; }
+    public int AbandonedVehicles { get; init; }
+    public double AvgTickMilliseconds { get; init; }
+
+    public int TotalAlliances { get; init; }
+    public int TotalSabotages { get; init; }
+    public int TotalStarvationDefections { get; init; }
+    public List<KolFactionSummary> TopFactions { get; init; } = new();
+    public List<SurvivorProfile> SurvivorProfiles { get; init; } = new();
+    public List<SurvivorProfile> FinalCasualties { get; init; } = new();
+
+    public static string GetDeathCauseLabel(DeathCause cause) => cause switch
+    {
+        DeathCause.Fire          => "大火焚烧/飞火",
+        DeathCause.Plague        => "致命瘟疫",
+        DeathCause.ChaosTrample  => "恐慌踩踏",
+        DeathCause.ZombieBite    => "丧尸围城/尸变",
+        DeathCause.AlienStrike   => "外星轨道洗地",
+        DeathCause.WarBombing    => "战争轰炸/流弹",
+        DeathCause.Starvation    => "断粮饿死",
+        _                        => "其他"
+    };
+
+    public string FormatConsoleSummary()
+    {
+        string verdict = EndState switch
+        {
+            SimulationEndState.DisasterVictory  => "【终局：灾难一方获胜 — 人类社会全员覆灭】",
+            SimulationEndState.SurvivorsVictory => "【终局：人类文明幸存 — 熬过灾难考验】",
+            _                                   => "【阶段快照（尚未终局）】"
+        };
+
+        var sb = new StringBuilder();
+        sb.AppendLine("================ 灾后社会存活复盘报告 ================");
+        sb.AppendLine(verdict);
+        sb.AppendLine($"灾难组合: {DisasterSummary} | 世界种子: #{Seed} | 历时: {ElapsedSimHours:F1}h");
+        sb.AppendLine($"总人口: {TotalPopulation} | 存活: {Survivors} ({SurvivalRatePercent:F1}%) | 安全区存活: {SafeZoneSurvivors}");
+        sb.AppendLine($"性能压测: 平均单步模拟耗时 {AvgTickMilliseconds:F3} ms");
+        sb.AppendLine($"道路压力: 峰值死锁路段占比 {PeakRoadDeadlockPercent:F1}% | 全城弃车数: {AbandonedVehicles} 辆");
+        sb.AppendLine($"阵营博弈: 结盟 {TotalAlliances} 次 | 互相陷害 {TotalSabotages} 次 | 断粮叛逃 {TotalStarvationDefections} 人次");
+
+        if (TopFactions.Count > 0)
+        {
+            sb.AppendLine("--- 最终 KOL 势力排行 ---");
+            for (int i = 0; i < Math.Min(5, TopFactions.Count); i++)
+            {
+                var f = TopFactions[i];
+                string crown = i == 0 && (f.IsAlive || f.SurvivingFollowers > 0) ? "🏆胜出" : $"#{i + 1}";
+                string aliveTag = f.IsAlive ? "领袖存活" : "领袖已故";
+                string allyTag = f.AlliedKolId.HasValue ? $" | 盟友NPC-{f.AlliedKolId.Value:D4}" : "";
+                sb.AppendLine($"  {crown} {f.Name} [{KolSystem.GetIdeologyName(f.Ideology)}] ({aliveTag}) | 存活信徒:{f.SurvivingFollowers} | 余粮:{f.RemainingSupplies:F0} | 陷害:{f.SabotageCount}{allyTag}");
+            }
+        }
+
+        sb.AppendLine("--- 死因归因 ---");
+        foreach (var kv in DeathsByCause)
+            if (kv.Key != DeathCause.None && kv.Value > 0)
+                sb.AppendLine($"  {GetDeathCauseLabel(kv.Key)} ({kv.Key}): {kv.Value} 人");
+
+        sb.AppendLine("--- 性格象限存活率对比 ---");
+        foreach (var kv in TraitGroupSurvival)
+        {
+            float pct = kv.Value.Total > 0 ? kv.Value.Survivors * 100f / kv.Value.Total : 0f;
+            sb.AppendLine($"  {kv.Key,-18}: {pct,5:F1}% ({kv.Value.Survivors}/{kv.Value.Total})");
+        }
+        sb.AppendLine("======================================================");
+        return sb.ToString();
+    }
+}
+
+public static class SurvivalReportGenerator
+{
+    public static SurvivalReport Build(
+        int seed,
+        IReadOnlyList<NPCAgent> npcs,
+        RoadGraph roadGraph,
+        double avgTickMs)
+    {
+        return Build(seed, SimulationEndState.Running, "未知灾难", 0f, npcs, roadGraph, kols: null, avgTickMs);
+    }
+
+    public static SurvivalReport Build(
+        int seed,
+        SimulationEndState endState,
+        string disasterSummary,
+        float elapsedSimHours,
+        IReadOnlyList<NPCAgent> npcs,
+        RoadGraph roadGraph,
+        KolSystem? kols,
+        double avgTickMs)
+    {
+        int survivors = 0, safeZone = 0;
+        var deaths = new Dictionary<DeathCause, int>();
+        foreach (DeathCause c in Enum.GetValues<DeathCause>()) deaths[c] = 0;
+
+        // 统计每个 KOL 的存活信徒数
+        var survivingFollowersByKol = new Dictionary<int, int>();
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            var n = npcs[i];
+            if (n.IsAlive)
+            {
+                survivors++;
+                if (n.InSafeZone) safeZone++;
+                if (!n.IsKol && n.FollowingKolId is int kid)
+                {
+                    survivingFollowersByKol.TryGetValue(kid, out int cur);
+                    survivingFollowersByKol[kid] = cur + 1;
+                }
+            }
+            else
+            {
+                deaths[n.CauseOfDeath]++;
+            }
+        }
+
+        // 汇总 KOL 势力最终战绩（按存活势力和总存活成员降序）
+        var factions = new List<KolFactionSummary>();
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            var n = npcs[i];
+            if (!n.IsKol) continue;
+            survivingFollowersByKol.TryGetValue(n.Id, out int liveFollowers);
+            factions.Add(new KolFactionSummary(
+                n.Id,
+                n.Name,
+                n.Ideology,
+                n.IsPlayerAppointedKol,
+                n.IsAlive,
+                liveFollowers,
+                n.FactionSupplies,
+                n.SabotageCount,
+                n.BetrayedCount,
+                n.AlliedKolId));
+        }
+
+        factions.Sort(static (a, b) =>
+        {
+            int scoreA = (a.IsAlive ? 1000 : 0) + a.SurvivingFollowers * 10 + (int)a.RemainingSupplies;
+            int scoreB = (b.IsAlive ? 1000 : 0) + b.SurvivingFollowers * 10 + (int)b.RemainingSupplies;
+            int cmp = scoreB.CompareTo(scoreA);
+            return cmp != 0 ? cmp : a.KolId.CompareTo(b.KolId);
+        });
+
+        // 构建幸存者名录（KOL 优先 -> 安全区优先 -> 健康与余粮排序）
+        var survivorProfiles = new List<SurvivorProfile>(survivors);
+        var casualtyProfiles = new List<SurvivorProfile>(24);
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            var n = npcs[i];
+            string factionLabel;
+            KolIdeology ideology = KolIdeology.None;
+            if (n.IsKol)
+            {
+                ideology = n.Ideology;
+                factionLabel = $"👑领袖·{KolSystem.GetIdeologyName(n.Ideology)}";
+            }
+            else if (n.FollowingKolId is int kid && kid >= 0 && kid < npcs.Count)
+            {
+                ideology = npcs[kid].Ideology;
+                factionLabel = $"{npcs[kid].Name}({KolSystem.GetIdeologyName(ideology)})";
+            }
+            else
+            {
+                factionLabel = "独立幸存者";
+            }
+
+            string lastMem = n.Memories.Count > 0 ? n.Memories[0].Summary : "历经灾难挣扎求生";
+            var profile = new SurvivorProfile(
+                n.Id, n.Name, n.Role, n.IsKol, ideology, factionLabel,
+                n.Health, n.SuppliesDays, n.InSafeZone, n.CauseOfDeath, lastMem);
+
+            if (n.IsAlive)
+                survivorProfiles.Add(profile);
+            else if (casualtyProfiles.Count < 24 && (n.IsKol || n.Role != AgentRole.Civilian || n.Memories.Count > 1))
+                casualtyProfiles.Add(profile);
+        }
+
+        survivorProfiles.Sort(static (a, b) =>
+        {
+            int k = b.IsKol.CompareTo(a.IsKol);
+            if (k != 0) return k;
+            int s = b.InSafeZone.CompareTo(a.InSafeZone);
+            if (s != 0) return s;
+            int h = b.Health.CompareTo(a.Health);
+            return h != 0 ? h : b.SuppliesDays.CompareTo(a.SuppliesDays);
+        });
+
+        var traitGroups = new Dictionary<string, (int, int)>
+        {
+            ["高风险厌恶(提前撤离)"] = CountGroup(npcs, n => n.Traits.RiskAversion > 0.65f),
+            ["高怀疑论者(观望不信)"] = CountGroup(npcs, n => n.Traits.Skepticism > 0.65f),
+            ["高利他性格(互助协作)"] = CountGroup(npcs, n => n.Traits.Altruism > 0.65f),
+            ["极度利己派(囤积掠夺)"] = CountGroup(npcs, n => n.Traits.Altruism < 0.30f)
+        };
+
+        return new SurvivalReport
+        {
+            Seed = seed,
+            EndState = endState,
+            DisasterSummary = disasterSummary,
+            ElapsedSimHours = elapsedSimHours,
+            TotalPopulation = npcs.Count,
+            Survivors = survivors,
+            SafeZoneSurvivors = safeZone,
+            DeathsByCause = deaths,
+            TraitGroupSurvival = traitGroups,
+            PeakRoadDeadlockPercent = roadGraph.PeakDeadlockShare * 100f,
+            AbandonedVehicles = roadGraph.TotalAbandonedVehicles,
+            AvgTickMilliseconds = avgTickMs,
+            TotalAlliances = kols?.TotalAlliancesFormed ?? 0,
+            TotalSabotages = kols?.TotalSabotagesExecuted ?? 0,
+            TotalStarvationDefections = kols?.TotalStarvationDefections ?? 0,
+            TopFactions = factions,
+            SurvivorProfiles = survivorProfiles,
+            FinalCasualties = casualtyProfiles
+        };
+    }
+
+    private static (int Survivors, int Total) CountGroup(IReadOnlyList<NPCAgent> npcs, Func<NPCAgent, bool> pred)
+    {
+        int s = 0, t = 0;
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            if (!pred(npcs[i])) continue;
+            t++;
+            if (npcs[i].IsAlive) s++;
+        }
+        return (s, t);
+    }
+}

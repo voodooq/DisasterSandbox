@@ -1,0 +1,1090 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using Core.LLMBridge;
+using Core.Simulation;
+using Core.Simulation.Agents;
+using Core.Simulation.Analytics;
+using Core.Simulation.BeliefSystem;
+using Core.Simulation.Config;
+using Core.Simulation.Disasters;
+using Engine.Presentation.Camera;
+using Engine.Presentation.Crowd;
+using Engine.Presentation.UI;
+using Engine.Presentation.World;
+using Godot;
+
+namespace Engine.Presentation;
+
+/// <summary>
+/// Godot 4 主沙盒编排器：
+/// - 驱动纯 C# Core.Simulation 与 Core.LLMBridge（TriggerGate + 双轨异步大模型）
+/// - 同步千人拟人渲染、贴地道路与车流、15 槽位屏幕空间喊话气泡对象池
+/// - 构建内嵌控制 HUD 与 NPC 实时透视面板（展示 AI 内心独白与策略偏置）
+/// </summary>
+public partial class MainSandboxController : Node3D
+{
+	private GodCameraController _camera = null!;
+	private WorldAndTrafficRenderer _worldRenderer = null!;
+	private CrowdMultiMeshRenderer _crowdRenderer = null!;
+	private SpeechBubblePool _bubblePool = null!;
+
+	private SimulationEngine _engine = null!;
+	private LLMScheduler _llmScheduler = null!;
+	private AppearanceGene[] _genes = Array.Empty<AppearanceGene>();
+	private string _activeDisasterTitle = "城市特大火灾";
+
+	private bool _paused;
+	private float _speedMultiplier = 1.0f;
+	private int _selectedNpcId = 0;
+	private float _uiRefreshAccum;
+	private float _simAccum;
+	private bool _endgameShown;
+
+	// 顶部突发黑天鹅与外交权谋快讯队列
+	private readonly Queue<NewsAlertEvent> _newsQueue = new();
+	private NewsAlertEvent? _activeNews;
+	private float _newsTimerSec;
+
+	// 内嵌 HUD 控件引用
+	private Label _lblTopStats = null!;
+	private Label _lblLlmStats = null!;
+	private Label _lblKolHeader = null!;
+	private readonly Button[] _kolRankButtons = new Button[5];
+	private readonly int[] _kolRankNpcIds = new int[5];
+	private Label _lblNpcDetail = null!;
+	private OptionButton _optDisaster = null!;
+	private OptionButton _optScale = null!;
+	private OptionButton _optLlmTrack = null!;
+	private OptionButton _optKolIdeology = null!;
+	private LineEdit _inputKolManifesto = null!;
+	private float _uiScaleFactor = 1.0f;
+	private Button _btnPause = null!;
+	private Button _btnSpeed = null!;
+	private Button _btnUiScale = null!;
+	private Button _btnShowEndgame = null!;
+
+	// 突发快讯横幅控件
+	private PanelContainer _newsBannerPanel = null!;
+	private StyleBoxFlat _newsBannerStyle = null!;
+	private Label _lblNewsBanner = null!;
+	private Button _btnNewsLocate = null!;
+
+	// 终局总结大屏弹窗控件
+	private ColorRect _endgameBackdrop = null!;
+	private PanelContainer _endgamePanel = null!;
+	private StyleBoxFlat _endgamePanelStyle = null!;
+	private Label _lblEndgameTitle = null!;
+	private Label _lblEndgameSubtitle = null!;
+	private Label _lblEndgameStatsLeft = null!;
+	private Label _lblEndgameFactionsRight = null!;
+	private Label _lblEndgameListHeader = null!;
+	private VBoxContainer _endgameListBox = null!;
+
+	public override void _Ready()
+	{
+		_camera = GetNode<GodCameraController>("GodCamera");
+		_worldRenderer = GetNode<WorldAndTrafficRenderer>("WorldAndTraffic");
+		_crowdRenderer = GetNode<CrowdMultiMeshRenderer>("CrowdRenderer");
+		_camera.OnGroundClicked += HandleGroundClick;
+
+		EnableAtmosphericGlow();
+
+		_llmScheduler = new LLMScheduler();
+		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
+
+		BuildOverlayHud();
+		StartNewSimulation(WorldPreset.MediumCity, disasterIdx: 0);
+	}
+
+	/// <summary>
+	/// 开启柔和 HDR 辉光（Glow/Bloom），让火焰炽芯、爆炸闪光、火星与外星轨道光柱呈现电影级光晕，普通建筑不发糊
+	/// </summary>
+	private void EnableAtmosphericGlow()
+	{
+		var worldEnv = GetNodeOrNull<WorldEnvironment>("WorldEnvironment");
+		if (worldEnv?.Environment == null) return;
+		var env = worldEnv.Environment;
+		env.GlowEnabled = true;
+		env.GlowIntensity = 0.75f;
+		env.GlowStrength = 0.90f;
+		env.GlowBloom = 0.18f;
+		env.GlowHdrThreshold = 1.05f;
+		env.GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Additive;
+	}
+
+	public override void _ExitTree()
+	{
+		_llmScheduler?.Dispose();
+	}
+
+	public override void _Process(double delta)
+	{
+		float dt = Mathf.Min((float)delta, 0.05f);
+
+		if (!_paused && !_engine.IsCompleted)
+		{
+			_simAccum += dt * _speedMultiplier;
+			const float fixedStep = 1f / 20f;
+			int maxSubSteps = 24;
+			while (_simAccum >= fixedStep && maxSubSteps-- > 0 && !_engine.IsCompleted)
+			{
+				_engine.Step(fixedStep, simHoursPerSec: SimulationEngine.DefaultSimHoursPerSec);
+				_simAccum -= fixedStep;
+			}
+		}
+
+		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯
+		UpdateNewsBanner(dt);
+
+		// 检测到终局状态（全员覆灭灾难获胜 / 时间走完人类幸存）：自动弹出终局总结画面
+		if (_engine.IsCompleted && !_endgameShown)
+		{
+			_endgameShown = true;
+			_paused = true;
+			_btnPause.Text = "继续";
+			_btnShowEndgame.Visible = true;
+			RefreshHudText();
+			OpenEndgameSummary();
+		}
+
+		// 异步 LLM 调度每帧非阻塞推进（耗时 < 0.05ms）
+		if (!_paused && !_engine.IsCompleted)
+			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
+
+		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid);
+		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt);
+		_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
+
+		_uiRefreshAccum += dt;
+		if (_uiRefreshAccum >= 0.2f)
+		{
+			_uiRefreshAccum = 0f;
+			RefreshHudText();
+		}
+	}
+
+	private void HandleNpcSpeech(SpeechEventArgs evt)
+	{
+		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
+		_bubblePool.ShowBubble(
+			evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
+			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount);
+		if (evt.NpcId == _selectedNpcId)
+			RefreshHudText();
+	}
+
+	private void StartNewSimulation(WorldPreset preset, int disasterIdx)
+	{
+		int seed = Random.Shared.Next(1000, 9999);
+		var cfg = WorldScaleConfig.FromPreset(preset, seed);
+
+		IDisasterModule[] modules = disasterIdx switch
+		{
+			1 => new IDisasterModule[] { new PlagueDisasterModule() },
+			2 => new IDisasterModule[] { new ZombieDisasterModule() },
+			3 => new IDisasterModule[] { new AlienInvasionModule() },
+			4 => new IDisasterModule[] { new WarBombingModule() },
+			5 => new IDisasterModule[] { new FireDisasterModule(), new PlagueDisasterModule() },
+			_ => new IDisasterModule[] { new FireDisasterModule() }
+		};
+		_activeDisasterTitle = string.Join(" + ", modules.Select(m => m.Name));
+
+		_engine = new SimulationEngine(cfg, modules);
+		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
+		_selectedNpcId = 0;
+		_endgameShown = false;
+		_paused = false;
+		_simAccum = 0f;
+		_btnPause.Text = "暂停";
+		_btnShowEndgame.Visible = false;
+		_endgameBackdrop.Visible = false;
+		_newsQueue.Clear();
+		_activeNews = null;
+		_newsTimerSec = 0f;
+		_newsBannerPanel.Visible = false;
+
+		_bubblePool.ClearAll();
+		_llmScheduler.ResetForNewSimulation(_engine);
+		ApplySelectedLlmTrack(_optLlmTrack.Selected);
+
+		_worldRenderer.RebuildStaticWorld(_engine);
+		_camera.ResetView(cfg.MapSizeMeters);
+
+		// 开局主动唤醒社区领袖（NPC #0）率先发声
+		_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "开局焦点领袖", forceBypassCooldown: true);
+		RefreshHudText();
+	}
+
+	private void ApplySelectedLlmTrack(int idx)
+	{
+		switch (idx)
+		{
+			case 0:
+				_llmScheduler.Mode = LLMRunMode.CloudApi;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.5-flash-lite", timeoutMs: 8000));
+				break;
+			case 1:
+				_llmScheduler.Mode = LLMRunMode.CloudApi;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.1-flash-lite", timeoutMs: 8000));
+				break;
+			case 2:
+				_llmScheduler.Mode = LLMRunMode.CloudApi;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-4-hydrogen", timeoutMs: 10000));
+				break;
+			case 3:
+				_llmScheduler.Mode = LLMRunMode.LocalOllama;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.LocalHighFreq, LLMTrackEndpoint.CreateLocalOllama(model: "qwen2.5:3b"));
+				break;
+			default:
+				_llmScheduler.Mode = LLMRunMode.DemoMock;
+				break;
+		}
+	}
+
+	private void HandleGroundClick(Vector3 worldPos)
+	{
+		int bestId = -1;
+		float bestD2 = 400f; // 20m 拾取半径
+		var agents = _engine.Agents;
+		for (int i = 0; i < agents.Count; i++)
+		{
+			float dx = agents[i].X - worldPos.X;
+			float dz = agents[i].Z - worldPos.Z;
+			float d2 = dx * dx + dz * dz;
+			if (d2 < bestD2)
+			{
+				bestD2 = d2;
+				bestId = i;
+			}
+		}
+
+		if (bestId >= 0)
+		{
+			_selectedNpcId = bestId;
+			// 玩家左键点击任意 NPC：以 P0 最高优先级立即入队触发实时 AI 思考与喊话！
+			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家左键点击透视", forceBypassCooldown: true);
+			RefreshHudText();
+		}
+	}
+
+	private void BuildOverlayHud()
+	{
+		var canvas = new CanvasLayer { Name = "SandboxHUD" };
+		AddChild(canvas);
+
+		// 底层先挂载 15 槽位屏幕空间喊话气泡对象池（保证在面板下方且不拦截点击）
+		_bubblePool = new SpeechBubblePool { Name = "SpeechBubblePool" };
+		canvas.AddChild(_bubblePool);
+
+		// 统一高分屏清晰字体主题（配合 project.godot canvas_items 矢量高清缩放，全屏清晰锐利）
+		var hudTheme = new Theme { DefaultFontSize = 14 };
+
+		// 顶部状态栏（使用 PanelContainer 自动包紧，绝不溢框）
+		var topPanel = CreateAutoPanel(new Vector2(12, 10), hudTheme);
+		canvas.AddChild(topPanel);
+		var topRow = new HBoxContainer();
+		topRow.AddThemeConstantOverride("separation", 10);
+		topPanel.AddChild(topRow);
+
+		_lblTopStats = new Label { Text = "初始化中..." };
+		_lblTopStats.AddThemeFontSizeOverride("font_size", 14);
+		topRow.AddChild(_lblTopStats);
+
+		_btnPause = new Button { Text = "暂停" };
+		_btnPause.Pressed += () =>
+		{
+			_paused = !_paused;
+			_btnPause.Text = _paused ? "继续" : "暂停";
+		};
+		topRow.AddChild(_btnPause);
+
+		_btnSpeed = new Button { Text = "1x" };
+		_btnSpeed.Pressed += () =>
+		{
+			_speedMultiplier = _speedMultiplier < 1.5f ? 2f
+				: (_speedMultiplier < 4f ? 5f
+				: (_speedMultiplier < 10f ? 12f
+				: (_speedMultiplier < 20f ? 24f : 1f)));
+			_btnSpeed.Text = $"{_speedMultiplier:0}x";
+		};
+		topRow.AddChild(_btnSpeed);
+
+		var btnRestart = new Button { Text = "新局" };
+		btnRestart.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		topRow.AddChild(btnRestart);
+
+		_btnUiScale = new Button { Text = "字号:标准" };
+		_btnUiScale.Pressed += () =>
+		{
+			_uiScaleFactor = _uiScaleFactor < 1.1f ? 1.25f : (_uiScaleFactor < 1.4f ? 1.5f : 1.0f);
+			GetWindow().ContentScaleFactor = _uiScaleFactor;
+			_btnUiScale.Text = _uiScaleFactor < 1.1f ? "字号:标准" : (_uiScaleFactor < 1.4f ? "字号:大" : "字号:特大");
+		};
+		topRow.AddChild(_btnUiScale);
+
+		_btnShowEndgame = new Button { Text = "📊 终局总结", Visible = false };
+		_btnShowEndgame.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.40f));
+		_btnShowEndgame.Pressed += OpenEndgameSummary;
+		topRow.AddChild(_btnShowEndgame);
+
+		// 顶部中央突发黑天鹅/外交权谋快讯横幅（不遮挡地图，带一键飞镜头定位按钮）
+		BuildNewsBanner(canvas, hudTheme);
+
+		// 左侧控制、上帝干预、意见领袖(KOL)册封与双轨省钱 LLM 面板（自适应包紧，零溢框裁切）
+		var leftPanel = CreateAutoPanel(new Vector2(12, 62), hudTheme);
+		leftPanel.CustomMinimumSize = new Vector2(305, 0);
+		canvas.AddChild(leftPanel);
+		var leftBox = new VBoxContainer { CustomMinimumSize = new Vector2(285, 0) };
+		leftBox.AddThemeConstantOverride("separation", 5);
+		leftPanel.AddChild(leftBox);
+
+		leftBox.AddChild(new Label { Text = "灾难与规模设置" });
+		_optDisaster = new OptionButton { ClipText = true };
+		_optDisaster.AddItem("城市特大火灾");
+		_optDisaster.AddItem("未知致命瘟疫");
+		_optDisaster.AddItem("僵尸潮爆发");
+		_optDisaster.AddItem("外星人入侵");
+		_optDisaster.AddItem("战争城区轰炸");
+		_optDisaster.AddItem("复合: 火灾 + 瘟疫");
+		leftBox.AddChild(_optDisaster);
+
+		_optScale = new OptionButton { ClipText = true };
+		_optScale.AddItem("小型城镇 (350人)");
+		_optScale.AddItem("中型都市 (1000人)");
+		_optScale.AddItem("大型都会 (3000人)");
+		_optScale.Selected = 1;
+		leftBox.AddChild(_optScale);
+
+		var btnApply = new Button { Text = "应用配置并开新局" };
+		btnApply.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		leftBox.AddChild(btnApply);
+
+		leftBox.AddChild(new Label { Text = "上帝干预与特效" });
+		var godRow1 = new HBoxContainer();
+		godRow1.AddThemeConstantOverride("separation", 6);
+		var btnWarn = new Button { Text = "📢 官方预警", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnWarn.Pressed += () =>
+		{
+			_engine.BroadcastIntervention(InfoSourceType.OfficialBroadcast, 0.92f, "收到政府紧急撤离广播");
+			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
+		};
+		godRow1.AddChild(btnWarn);
+
+		var btnRumor = new Button { Text = "🗣️ 投放谣言", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnRumor.Pressed += () =>
+		{
+			foreach (var n in _engine.Agents)
+			{
+				BeliefPropagator.ApplyMessage(n, InfoSourceType.SocialChat, 0.95f, _engine.ElapsedSimHours, 0.7f);
+				n.Panic = Math.Clamp(n.Panic + 0.25f * n.Traits.Conformity, 0f, 1f);
+			}
+			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
+		};
+		godRow1.AddChild(btnRumor);
+		leftBox.AddChild(godRow1);
+
+		var godRow2 = new HBoxContainer();
+		godRow2.AddThemeConstantOverride("separation", 6);
+		var btnRings = new Button { Text = "👁️ 状态光环", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnRings.Pressed += () => _crowdRenderer.ShowTacticalRings = !_crowdRenderer.ShowTacticalRings;
+		godRow2.AddChild(btnRings);
+
+		var btnHeatmap = new Button { Text = "🛣️ 路况热力", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnHeatmap.Pressed += () => _worldRenderer.ShowFullRoadHeatmap = !_worldRenderer.ShowFullRoadHeatmap;
+		godRow2.AddChild(btnHeatmap);
+		leftBox.AddChild(godRow2);
+
+		var vfxRow = new HBoxContainer();
+		vfxRow.AddThemeConstantOverride("separation", 6);
+		var btnTestBomb = new Button { Text = "💥 引爆/引火", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnTestBomb.Pressed += () =>
+		{
+			_worldRenderer.TriggerManualExplosion(_engine, _camera.FocusTarget.X, _camera.FocusTarget.Z, orbitalBeam: false);
+		};
+		vfxRow.AddChild(btnTestBomb);
+
+		var btnTestBeam = new Button { Text = "⚡ 轨道光束", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnTestBeam.Pressed += () =>
+		{
+			_worldRenderer.TriggerManualExplosion(_engine, _camera.FocusTarget.X, _camera.FocusTarget.Z, orbitalBeam: true);
+		};
+		vfxRow.AddChild(btnTestBeam);
+		leftBox.AddChild(vfxRow);
+
+		// 意见领袖（KOL）思想操控专区：册封任意 NPC 按用户思想号召全城
+		leftBox.AddChild(new Label { Text = "👑 意见领袖 (KOL) 思想册封" });
+		_optKolIdeology = new OptionButton { ClipText = true };
+		_optKolIdeology.AddItem("秩序撤离派 (号召有序北撤)");
+		_optKolIdeology.AddItem("囤货固守派 (抢囤后固守家园)");
+		_optKolIdeology.AddItem("否认辟谣派 (宣称谣言照常生活)");
+		_optKolIdeology.AddItem("末日掠夺派 (煽动暴徒洗劫物资)");
+		leftBox.AddChild(_optKolIdeology);
+
+		_inputKolManifesto = new LineEdit
+		{
+			PlaceholderText = "输入自定义思想/口号(可留空)"
+		};
+		leftBox.AddChild(_inputKolManifesto);
+
+		var kolBtnRow = new HBoxContainer();
+		kolBtnRow.AddThemeConstantOverride("separation", 6);
+		var btnAppointKol = new Button { Text = "👑 册封选中为KOL", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnAppointKol.Pressed += () =>
+		{
+			var ideology = (KolIdeology)(_optKolIdeology.Selected + 1);
+			if (_engine.AppointPlayerKol(_selectedNpcId, ideology, _inputKolManifesto.Text))
+			{
+				_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家册封自定义KOL", forceBypassCooldown: true);
+				RefreshHudText();
+			}
+		};
+		kolBtnRow.AddChild(btnAppointKol);
+
+		var btnEmergeKol = new Button { Text = "⚡ 涌现KOL" };
+		btnEmergeKol.Pressed += () =>
+		{
+			var emerged = _engine.ForceEmergeKol();
+			if (emerged != null)
+			{
+				_selectedNpcId = emerged.Id;
+				float sy = _engine.Layout.SampleTerrainHeight(emerged.X, emerged.Z);
+				_camera.FocusTarget = new Vector3(emerged.X, sy, emerged.Z);
+				_camera.Distance = Mathf.Min(_camera.Distance, 65f);
+				_camera.UpdateTransform();
+				RefreshHudText();
+			}
+		};
+		kolBtnRow.AddChild(btnEmergeKol);
+		leftBox.AddChild(kolBtnRow);
+
+		// 双轨大模型控制专区（默认最省钱极速档）
+		leftBox.AddChild(new Label { Text = "双轨 LLM 决策大脑 (省钱优先)" });
+		_optLlmTrack = new OptionButton { ClipText = true };
+		_optLlmTrack.AddItem("云端 Gemini 3.5 Flash-Lite (最省钱)");
+		_optLlmTrack.AddItem("云端 Gemini 3.1 Flash-Lite (超低价)");
+		_optLlmTrack.AddItem("云端 Gemini 4 Hydrogen (均衡)");
+		_optLlmTrack.AddItem("本地 Ollama (qwen2.5:3b · 0成本)");
+		_optLlmTrack.AddItem("离线演示台词 (Mock · 0成本)");
+
+		bool hasCloudKey = !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("LLM_CLOUD_API_KEY"))
+						   || !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
+		_optLlmTrack.Selected = hasCloudKey ? 0 : 3;
+		_optLlmTrack.ItemSelected += idx =>
+		{
+			ApplySelectedLlmTrack((int)idx);
+			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "切换AI轨道测试", forceBypassCooldown: true);
+			RefreshHudText();
+		};
+		leftBox.AddChild(_optLlmTrack);
+
+		var btnSpeakNow = new Button { Text = "💬 触发选中与领袖发言" };
+		btnSpeakNow.Pressed += () =>
+		{
+			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "手动触发焦点发言", forceBypassCooldown: true);
+			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
+			RefreshHudText();
+		};
+		leftBox.AddChild(btnSpeakNow);
+
+		_lblLlmStats = new Label
+		{
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			CustomMinimumSize = new Vector2(280, 36)
+		};
+		_lblLlmStats.AddThemeFontSizeOverride("font_size", 12);
+		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.68f, 0.88f, 1.0f));
+		leftBox.AddChild(_lblLlmStats);
+
+		// 右侧 KOL 势力榜 + NPC 透视面板（右上角自适应锚定 + PanelContainer 自动贴合内容不溢框）
+		var rightPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
+		rightPanel.AnchorLeft = 1f;
+		rightPanel.AnchorRight = 1f;
+		rightPanel.OffsetLeft = -392f;
+		rightPanel.OffsetRight = -12f;
+		rightPanel.OffsetTop = 10f;
+		rightPanel.CustomMinimumSize = new Vector2(380, 0);
+		canvas.AddChild(rightPanel);
+		var rightBox = new VBoxContainer { CustomMinimumSize = new Vector2(356, 0) };
+		rightBox.AddThemeConstantOverride("separation", 6);
+		rightPanel.AddChild(rightBox);
+
+		var focusRow = new HBoxContainer();
+		focusRow.AddThemeConstantOverride("separation", 6);
+		var btnFocusLeader = new Button { Text = "👑 聚焦头号KOL", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnFocusLeader.Pressed += () =>
+		{
+			var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: 1);
+			var target = topKols.Count > 0
+				? topKols[0]
+				: _engine.Agents.FirstOrDefault(a => a.IsAlive && a.Role == AgentRole.CommunityLeader);
+			if (target != null)
+			{
+				_selectedNpcId = target.Id;
+				float sy = _engine.Layout.SampleTerrainHeight(target.X, target.Z);
+				_camera.FocusTarget = new Vector3(target.X, sy, target.Z);
+				_camera.Distance = Mathf.Min(_camera.Distance, 58f);
+				_camera.UpdateTransform();
+				_llmScheduler.RequestPlayerFocusedNpc(target.Id, "聚焦头号KOL", forceBypassCooldown: true);
+				RefreshHudText();
+			}
+		};
+		focusRow.AddChild(btnFocusLeader);
+
+		var btnRandNpc = new Button { Text = "🎲 随机聚焦NPC", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		btnRandNpc.Pressed += () =>
+		{
+			var alive = _engine.Agents.Where(a => a.IsAlive).ToList();
+			if (alive.Count > 0)
+			{
+				_selectedNpcId = alive[Random.Shared.Next(alive.Count)].Id;
+				var sel = _engine.Agents[_selectedNpcId];
+				float sy = _engine.Layout.SampleTerrainHeight(sel.X, sel.Z);
+				_camera.FocusTarget = new Vector3(sel.X, sy, sel.Z);
+				_camera.Distance = Mathf.Min(_camera.Distance, 38f);
+				_camera.UpdateTransform();
+				_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "随机聚焦透视", forceBypassCooldown: true);
+				RefreshHudText();
+			}
+		};
+		focusRow.AddChild(btnRandNpc);
+		rightBox.AddChild(focusRow);
+
+		_lblKolHeader = new Label { Text = "=== 全城 KOL 势力榜 ===" };
+		_lblKolHeader.AddThemeFontSizeOverride("font_size", 13);
+		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.88f, 0.54f));
+		rightBox.AddChild(_lblKolHeader);
+
+		var kolListBox = new VBoxContainer();
+		kolListBox.AddThemeConstantOverride("separation", 3);
+		for (int i = 0; i < _kolRankButtons.Length; i++)
+		{
+			int slotIndex = i;
+			_kolRankNpcIds[slotIndex] = -1;
+			var btn = new Button
+			{
+				Visible = false,
+				Alignment = HorizontalAlignment.Left,
+				ClipText = true,
+				CustomMinimumSize = new Vector2(352, 26)
+			};
+			btn.AddThemeFontSizeOverride("font_size", 13);
+			btn.Pressed += () => FocusNpcById(_kolRankNpcIds[slotIndex], triggerLlm: true);
+			_kolRankButtons[slotIndex] = btn;
+			kolListBox.AddChild(btn);
+		}
+		rightBox.AddChild(kolListBox);
+
+		_lblNpcDetail = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(352, 0) };
+		_lblNpcDetail.AddThemeFontSizeOverride("font_size", 13);
+		rightBox.AddChild(_lblNpcDetail);
+
+		// 顶层构建终局总结大屏弹窗（覆盖在所有 HUD 之上，初始隐藏）
+		BuildEndgameOverlay(canvas, hudTheme);
+	}
+
+	private void BuildNewsBanner(CanvasLayer canvas, Theme hudTheme)
+	{
+		_newsBannerPanel = new PanelContainer
+		{
+			Theme = hudTheme,
+			Visible = false,
+			AnchorLeft = 0.5f,
+			AnchorRight = 0.5f,
+			OffsetLeft = -310f,
+			OffsetRight = 310f,
+			OffsetTop = 60f
+		};
+		_newsBannerStyle = new StyleBoxFlat
+		{
+			BgColor = new Color(0.16f, 0.08f, 0.08f, 0.92f),
+			CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
+			CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+			BorderColor = new Color(1.0f, 0.45f, 0.35f, 0.85f),
+			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
+			ContentMarginLeft = 14, ContentMarginRight = 12, ContentMarginTop = 8, ContentMarginBottom = 8
+		};
+		_newsBannerPanel.AddThemeStyleboxOverride("panel", _newsBannerStyle);
+		canvas.AddChild(_newsBannerPanel);
+
+		var row = new HBoxContainer();
+		row.AddThemeConstantOverride("separation", 10);
+		_newsBannerPanel.AddChild(row);
+
+		_lblNewsBanner = new Label
+		{
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(490, 0)
+		};
+		_lblNewsBanner.AddThemeFontSizeOverride("font_size", 14);
+		row.AddChild(_lblNewsBanner);
+
+		_btnNewsLocate = new Button { Text = "📍定位" };
+		_btnNewsLocate.Pressed += () =>
+		{
+			if (_activeNews is NewsAlertEvent evt)
+			{
+				float sy = _engine.Layout.SampleTerrainHeight(evt.WorldX, evt.WorldZ);
+				_camera.FocusTarget = new Vector3(evt.WorldX, sy, evt.WorldZ);
+				_camera.Distance = Mathf.Min(_camera.Distance, 95f);
+				_camera.UpdateTransform();
+			}
+		};
+		row.AddChild(_btnNewsLocate);
+	}
+
+	private void UpdateNewsBanner(float dt)
+	{
+		if (_engine?.Grid.PendingNewsAlerts.Count > 0)
+		{
+			var alerts = _engine.Grid.PendingNewsAlerts;
+			for (int i = 0; i < alerts.Count; i++)
+			{
+				var a = alerts[i];
+				// 紧急黑天鹅事件直接插队立刻显示
+				if (a.Severity == NewsAlertSeverity.Critical)
+				{
+					ShowNewsAlertNow(a);
+				}
+				else if (_newsQueue.Count < 8)
+				{
+					_newsQueue.Enqueue(a);
+				}
+			}
+			alerts.Clear();
+		}
+
+		if (_newsTimerSec > 0f)
+		{
+			_newsTimerSec -= dt;
+			if (_newsTimerSec <= 0.8f)
+				_newsBannerPanel.Modulate = new Color(1f, 1f, 1f, Mathf.Clamp(_newsTimerSec / 0.8f, 0f, 1f));
+			else
+				_newsBannerPanel.Modulate = Colors.White;
+
+			if (_newsTimerSec <= 0f)
+				_newsBannerPanel.Visible = false;
+		}
+
+		if (_newsTimerSec <= 0f && _newsQueue.Count > 0)
+			ShowNewsAlertNow(_newsQueue.Dequeue());
+	}
+
+	private void ShowNewsAlertNow(NewsAlertEvent evt)
+	{
+		_activeNews = evt;
+		_newsTimerSec = evt.Severity == NewsAlertSeverity.Critical ? 6.5f : 4.8f;
+		_lblNewsBanner.Text = evt.Headline;
+
+		switch (evt.Severity)
+		{
+			case NewsAlertSeverity.Critical:
+				_newsBannerStyle.BgColor = new Color(0.28f, 0.05f, 0.07f, 0.95f);
+				_newsBannerStyle.BorderColor = new Color(1.0f, 0.30f, 0.28f, 0.95f);
+				_lblNewsBanner.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.78f));
+				break;
+			case NewsAlertSeverity.Warning:
+				_newsBannerStyle.BgColor = new Color(0.22f, 0.14f, 0.04f, 0.94f);
+				_newsBannerStyle.BorderColor = new Color(1.0f, 0.72f, 0.24f, 0.92f);
+				_lblNewsBanner.AddThemeColorOverride("font_color", new Color(1.0f, 0.94f, 0.72f));
+				break;
+			default:
+				_newsBannerStyle.BgColor = new Color(0.05f, 0.16f, 0.24f, 0.93f);
+				_newsBannerStyle.BorderColor = new Color(0.32f, 0.84f, 1.0f, 0.88f);
+				_lblNewsBanner.AddThemeColorOverride("font_color", new Color(0.84f, 0.97f, 1.0f));
+				break;
+		}
+
+		_newsBannerPanel.Modulate = Colors.White;
+		_newsBannerPanel.Visible = true;
+	}
+
+	private void BuildEndgameOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_endgameBackdrop = new ColorRect
+		{
+			Visible = false,
+			Color = new Color(0.02f, 0.03f, 0.06f, 0.68f),
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f
+		};
+		canvas.AddChild(_endgameBackdrop);
+
+		_endgamePanel = new PanelContainer
+		{
+			Theme = hudTheme,
+			AnchorLeft = 0.5f, AnchorRight = 0.5f,
+			AnchorTop = 0.5f, AnchorBottom = 0.5f,
+			OffsetLeft = -460f, OffsetRight = 460f,
+			OffsetTop = -335f, OffsetBottom = 335f
+		};
+		_endgamePanelStyle = new StyleBoxFlat
+		{
+			BgColor = new Color(0.05f, 0.08f, 0.14f, 0.96f),
+			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
+			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
+			BorderColor = new Color(0.95f, 0.78f, 0.34f, 0.90f),
+			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
+			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 16, ContentMarginBottom = 16
+		};
+		_endgamePanel.AddThemeStyleboxOverride("panel", _endgamePanelStyle);
+		_endgameBackdrop.AddChild(_endgamePanel);
+
+		var rootBox = new VBoxContainer();
+		rootBox.AddThemeConstantOverride("separation", 10);
+		_endgamePanel.AddChild(rootBox);
+
+		_lblEndgameTitle = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center
+		};
+		_lblEndgameTitle.AddThemeFontSizeOverride("font_size", 24);
+		rootBox.AddChild(_lblEndgameTitle);
+
+		_lblEndgameSubtitle = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblEndgameSubtitle.AddThemeFontSizeOverride("font_size", 14);
+		_lblEndgameSubtitle.AddThemeColorOverride("font_color", new Color(0.78f, 0.88f, 0.98f));
+		rootBox.AddChild(_lblEndgameSubtitle);
+
+		rootBox.AddChild(new HSeparator());
+
+		// 中部左右双栏：左侧综合与死因统计，右侧 KOL 势力最终胜负排行
+		var midRow = new HBoxContainer();
+		midRow.AddThemeConstantOverride("separation", 18);
+		rootBox.AddChild(midRow);
+
+		_lblEndgameStatsLeft = new Label
+		{
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(410, 175)
+		};
+		_lblEndgameStatsLeft.AddThemeFontSizeOverride("font_size", 13);
+		midRow.AddChild(_lblEndgameStatsLeft);
+
+		_lblEndgameFactionsRight = new Label
+		{
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(430, 175)
+		};
+		_lblEndgameFactionsRight.AddThemeFontSizeOverride("font_size", 13);
+		_lblEndgameFactionsRight.AddThemeColorOverride("font_color", new Color(0.98f, 0.92f, 0.72f));
+		midRow.AddChild(_lblEndgameFactionsRight);
+
+		rootBox.AddChild(new HSeparator());
+
+		_lblEndgameListHeader = new Label { Text = "👥 幸存者名录" };
+		_lblEndgameListHeader.AddThemeFontSizeOverride("font_size", 15);
+		_lblEndgameListHeader.AddThemeColorOverride("font_color", new Color(0.58f, 0.94f, 0.78f));
+		rootBox.AddChild(_lblEndgameListHeader);
+
+		var scroll = new ScrollContainer
+		{
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(860, 225)
+		};
+		rootBox.AddChild(scroll);
+
+		_endgameListBox = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_endgameListBox.AddThemeConstantOverride("separation", 4);
+		scroll.AddChild(_endgameListBox);
+
+		var footerRow = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+		footerRow.AddThemeConstantOverride("separation", 16);
+		rootBox.AddChild(footerRow);
+
+		var btnPlayAgain = new Button
+		{
+			Text = "🔄 再来一局（随机新种子）",
+			CustomMinimumSize = new Vector2(230, 36)
+		};
+		btnPlayAgain.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		footerRow.AddChild(btnPlayAgain);
+
+		var btnInspectWorld = new Button
+		{
+			Text = "🔍 关闭总结查看灾后世界",
+			CustomMinimumSize = new Vector2(220, 36)
+		};
+		btnInspectWorld.Pressed += () => _endgameBackdrop.Visible = false;
+		footerRow.AddChild(btnInspectWorld);
+	}
+
+	private void OpenEndgameSummary()
+	{
+		if (_engine == null) return;
+		var report = _engine.GenerateReport();
+		bool disasterWon = report.EndState == SimulationEndState.DisasterVictory || report.Survivors == 0;
+
+		if (disasterWon)
+		{
+			_endgamePanelStyle.BorderColor = new Color(1.0f, 0.28f, 0.26f, 0.95f);
+			_lblEndgameTitle.Text = "☠️ 灾难一方获胜 — 人类社会彻底覆灭";
+			_lblEndgameTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.42f, 0.40f));
+			_lblEndgameSubtitle.Text = $"灾难组合：{report.DisasterSummary} | 世界种子 #{report.Seed} | 全城在 {report.ElapsedSimHours:F1} 模拟小时内无一生还";
+		}
+		else
+		{
+			_endgamePanelStyle.BorderColor = new Color(0.98f, 0.80f, 0.30f, 0.95f);
+			_lblEndgameTitle.Text = "🏆 人类文明幸存 — 终局复盘与幸存者名录";
+			_lblEndgameTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.42f));
+			string winnerText = report.TopFactions.Count > 0 && (report.TopFactions[0].IsAlive || report.TopFactions[0].SurvivingFollowers > 0)
+				? $" | 胜出势力：{report.TopFactions[0].Name}[{KolSystem.GetIdeologyName(report.TopFactions[0].Ideology)}]"
+				: "";
+			_lblEndgameSubtitle.Text = $"灾难：{report.DisasterSummary} | 种子 #{report.Seed} | 存活 {report.Survivors}/{report.TotalPopulation} ({report.SurvivalRatePercent:F1}%) | 历时 {report.ElapsedSimHours:F1}h{winnerText}";
+		}
+
+		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 性格存活对比
+		var leftSb = new StringBuilder();
+		leftSb.AppendLine($"【宏观与死因归因】安全区存活: {report.SafeZoneSurvivors}人 | 峰值死锁路: {report.PeakRoadDeadlockPercent:F1}% | 弃车: {report.AbandonedVehicles}辆");
+		leftSb.AppendLine($"【权谋与物资】结盟: {report.TotalAlliances}次 | 互相陷害: {report.TotalSabotages}次 | 断粮叛逃: {report.TotalStarvationDefections}人次");
+		leftSb.AppendLine("— 遇难死因统计 —");
+		bool anyDeath = false;
+		foreach (var kv in report.DeathsByCause)
+		{
+			if (kv.Key == DeathCause.None || kv.Value <= 0) continue;
+			anyDeath = true;
+			leftSb.AppendLine($"  • {SurvivalReport.GetDeathCauseLabel(kv.Key)}: {kv.Value} 人");
+		}
+		if (!anyDeath) leftSb.AppendLine("  • 奇迹零伤亡！");
+
+		leftSb.AppendLine("— 性格象限存活率 —");
+		foreach (var kv in report.TraitGroupSurvival)
+		{
+			float pct = kv.Value.Total > 0 ? kv.Value.Survivors * 100f / kv.Value.Total : 0f;
+			leftSb.AppendLine($"  • {kv.Key}: {pct:F1}% ({kv.Value.Survivors}/{kv.Value.Total})");
+		}
+		_lblEndgameStatsLeft.Text = leftSb.ToString().TrimEnd();
+
+		// 右侧：KOL 势力最终胜负排行
+		var rightSb = new StringBuilder();
+		rightSb.AppendLine("【最终 KOL 势力胜负榜（以存活人数与余粮排序）】");
+		if (report.TopFactions.Count == 0)
+		{
+			rightSb.AppendLine("  本局未形成有效 KOL 势力。");
+		}
+		else
+		{
+			int showFactions = Math.Min(7, report.TopFactions.Count);
+			for (int i = 0; i < showFactions; i++)
+			{
+				var f = report.TopFactions[i];
+				string rank = (i == 0 && !disasterWon && (f.IsAlive || f.SurvivingFollowers > 0)) ? "🏆胜出" : $"#{i + 1}";
+				string roleMark = f.IsPlayerAppointed ? "★玩家册封 " : "";
+				string status = f.IsAlive ? "领袖存活" : "领袖阵亡";
+				string ally = f.AlliedKolId.HasValue ? $" 🤝盟友#{f.AlliedKolId.Value:D4}" : "";
+				rightSb.AppendLine($"{rank} {roleMark}{f.Name}[{KolSystem.GetIdeologyName(f.Ideology)}] ({status})");
+				rightSb.AppendLine($"    存活信徒: {f.SurvivingFollowers}人 | 剩余公粮: {f.RemainingSupplies:F0} | 陷害:{f.SabotageCount} 被算计:{f.BetrayedCount}{ally}");
+			}
+		}
+		_lblEndgameFactionsRight.Text = rightSb.ToString().TrimEnd();
+
+		// 清空并重建可滚动幸存者（或遇难者遗言）列表
+		foreach (Node child in _endgameListBox.GetChildren())
+			child.QueueFree();
+
+		if (report.SurvivorProfiles.Count > 0)
+		{
+			int maxDisplay = Math.Min(150, report.SurvivorProfiles.Count);
+			string moreNote = report.SurvivorProfiles.Count > maxDisplay
+				? $"（共 {report.SurvivorProfiles.Count} 名幸存者，展示前 {maxDisplay} 名 · 点击任意条目飞镜头定位）"
+				: $"（共 {report.SurvivorProfiles.Count} 名幸存者 · 点击任意条目飞镜头定位）";
+			_lblEndgameListHeader.Text = $"👥 幸存者名录 {moreNote}";
+			_lblEndgameListHeader.AddThemeColorOverride("font_color", new Color(0.56f, 0.95f, 0.76f));
+
+			for (int i = 0; i < maxDisplay; i++)
+			{
+				var p = report.SurvivorProfiles[i];
+				int npcId = p.Id;
+				string loc = p.InSafeZone ? "📍北山安全区" : "🏙️城区/野外";
+				string roleTag = p.IsKol ? "👑KOL" : p.Role.ToString();
+				var itemBtn = new Button
+				{
+					Alignment = HorizontalAlignment.Left,
+					ClipText = true,
+					CustomMinimumSize = new Vector2(830, 28),
+					Text = $" #{i + 1,-3} {p.Name} [{roleTag}] · {p.FactionLabel} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
+				};
+				itemBtn.AddThemeFontSizeOverride("font_size", 13);
+				if (p.IsKol)
+					itemBtn.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.45f));
+				itemBtn.Pressed += () =>
+				{
+					_endgameBackdrop.Visible = false;
+					FocusNpcById(npcId, triggerLlm: false);
+				};
+				_endgameListBox.AddChild(itemBtn);
+			}
+		}
+		else
+		{
+			_lblEndgameListHeader.Text = "🕯️ 无人生还 — 最终代表性遇难者临终回顾（点击可定位遇难地点）";
+			_lblEndgameListHeader.AddThemeColorOverride("font_color", new Color(1.0f, 0.56f, 0.54f));
+
+			for (int i = 0; i < report.FinalCasualties.Count; i++)
+			{
+				var p = report.FinalCasualties[i];
+				int npcId = p.Id;
+				var itemBtn = new Button
+				{
+					Alignment = HorizontalAlignment.Left,
+					ClipText = true,
+					CustomMinimumSize = new Vector2(830, 28),
+					Text = $" ☠️ {p.Name} [{(p.IsKol ? "KOL" : p.Role.ToString())}] · {p.FactionLabel} | 死因:{SurvivalReport.GetDeathCauseLabel(p.CauseOfDeath)} | 临终:{p.LastMemory}"
+				};
+				itemBtn.AddThemeFontSizeOverride("font_size", 13);
+				itemBtn.AddThemeColorOverride("font_color", new Color(0.95f, 0.72f, 0.72f));
+				itemBtn.Pressed += () =>
+				{
+					_endgameBackdrop.Visible = false;
+					FocusNpcById(npcId, triggerLlm: false);
+				};
+				_endgameListBox.AddChild(itemBtn);
+			}
+		}
+
+		_endgameBackdrop.Visible = true;
+	}
+
+	private void FocusNpcById(int npcId, bool triggerLlm)
+	{
+		if (npcId < 0 || npcId >= _engine.Agents.Count) return;
+		var target = _engine.Agents[npcId];
+		_selectedNpcId = target.Id;
+		float sy = _engine.Layout.SampleTerrainHeight(target.X, target.Z);
+		_camera.FocusTarget = new Vector3(target.X, sy, target.Z);
+		_camera.Distance = Mathf.Min(_camera.Distance, 52f);
+		_camera.UpdateTransform();
+		if (triggerLlm && target.IsAlive)
+			_llmScheduler.RequestPlayerFocusedNpc(target.Id, "排行榜点击定位KOL", forceBypassCooldown: true);
+		RefreshHudText();
+	}
+
+	private static PanelContainer CreateAutoPanel(Vector2 pos, Theme theme)
+	{
+		var panel = new PanelContainer { Position = pos, Theme = theme };
+		var style = new StyleBoxFlat
+		{
+			BgColor = new Color(0.06f, 0.09f, 0.16f, 0.88f),
+			CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
+			CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+			BorderColor = new Color(0.45f, 0.58f, 0.75f, 0.38f),
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = 10, ContentMarginRight = 10, ContentMarginTop = 8, ContentMarginBottom = 8
+		};
+		panel.AddThemeStyleboxOverride("panel", style);
+		return panel;
+	}
+
+	private void RefreshHudText()
+	{
+		if (_engine == null) return;
+		int alive = _engine.Agents.Count(a => a.IsAlive);
+		int deadlocked = _engine.Roads.Edges.Count(e => e.IsDeadlocked);
+		string tStr = _engine.RemainingCountdownHours >= 0
+			? $"T-{_engine.RemainingCountdownHours:F1}h"
+			: $"T+{MathF.Abs(_engine.RemainingCountdownHours):F1}h";
+
+		_lblTopStats.Text = $"种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 混乱 {_engine.SocialChaosLevel * 100:F0}% | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
+
+		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
+		int totalKols = _engine.Agents.Count(a => a.IsAlive && a.IsKol);
+		int totalFollowers = _engine.Agents.Count(a => a.IsAlive && a.FollowingKolId != null);
+		_lblKolHeader.Text = $"=== KOL势力榜 (活:{totalKols} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 害:{_engine.Kols.TotalSabotagesExecuted}) ===";
+
+		for (int i = 0; i < _kolRankButtons.Length; i++)
+		{
+			var btn = _kolRankButtons[i];
+			if (i < topKols.Count)
+			{
+				var k = topKols[i];
+				_kolRankNpcIds[i] = k.Id;
+				string badge = k.IsPlayerAppointedKol ? "👑" : $"#{i + 1}";
+				string supplyTag = k.FactionSupplies < 3.0f ? "⚠️缺粮" : $"粮{k.FactionSupplies:F0}";
+				string allyTag = k.AlliedKolId.HasValue ? " 🤝" : "";
+				btn.Text = $" {badge} {k.Name}[{KolSystem.GetIdeologyName(k.Ideology)}] {k.FollowerCount}人·{supplyTag}{allyTag}";
+				Color txtCol = k.IsPlayerAppointedKol
+					? new Color(0.90f, 0.68f, 1.0f)
+					: k.Ideology switch
+					{
+						KolIdeology.OrderlyEvacuation => new Color(0.55f, 0.90f, 1.0f),
+						KolIdeology.FortifyAndHoard   => new Color(1.0f, 0.84f, 0.45f),
+						KolIdeology.Denialist         => new Color(0.92f, 0.95f, 1.0f),
+						KolIdeology.AnarchistLooter   => new Color(1.0f, 0.52f, 0.56f),
+						_                             => Colors.White
+					};
+				btn.AddThemeColorOverride("font_color", txtCol);
+				btn.Visible = true;
+			}
+			else
+			{
+				_kolRankNpcIds[i] = -1;
+				btn.Visible = false;
+			}
+		}
+
+		if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
+		{
+			var n = _engine.Agents[_selectedNpcId];
+			string mem = n.Memories.Count > 0
+				? string.Join("\n", n.Memories.Take(3).Select(m => $"• [{m.SimHour:F1}h] {m.Summary}"))
+				: "• 暂无重大记忆";
+
+			string kolStatus;
+			if (n.IsKol)
+			{
+				string allyStr = n.AlliedKolId is int aid && aid >= 0 && aid < _engine.Agents.Count
+					? _engine.Agents[aid].Name
+					: "无";
+				kolStatus =
+					$"👑 {(n.IsPlayerAppointedKol ? "玩家册封KOL" : "自然涌现KOL")} [{KolSystem.GetIdeologyName(n.Ideology)}] 追随:{n.FollowerCount}人\n" +
+					$"公粮:{n.FactionSupplies:F1} | 盟友:{allyStr} | 陷害:{n.SabotageCount} 被算计:{n.BetrayedCount}\n" +
+					$"宣言: {n.KolManifesto}";
+			}
+			else if (n.FollowingKolId is int kid && kid >= 0 && kid < _engine.Agents.Count)
+			{
+				kolStatus = $"追随 KOL: {_engine.Agents[kid].Name} [{KolSystem.GetIdeologyName(_engine.Agents[kid].Ideology)}] (忠诚:{n.Allegiance * 100:F0}%)";
+			}
+			else
+			{
+				kolStatus = "阵营: 独立自由市民（可点左侧册封为KOL）";
+			}
+
+			string llmBlock;
+			var dir = n.ActiveDirective;
+			if (dir != null && _engine.ElapsedSimHours <= dir.ActiveUntilHour)
+			{
+				string biasText = dir.ActionBiases.Count > 0
+					? string.Join(", ", dir.ActionBiases.Select(kv => $"{kv.Key}:{kv.Value:+0.00;-0.00}"))
+					: "无偏置(Utility AI自主)";
+				llmBlock =
+					$"--- AI 实时决策 (有效期至 {dir.ActiveUntilHour:F1}h) ---\n" +
+					$"喊话: 「{(string.IsNullOrEmpty(dir.SpeechBubble) ? "沉默观察" : dir.SpeechBubble)}」\n" +
+					$"独白: {(string.IsNullOrEmpty(dir.InnerMonologue) ? "暂无" : dir.InnerMonologue)}\n" +
+					$"偏置: {biasText}";
+			}
+			else
+			{
+				llmBlock = "--- AI 实时决策 ---\n等待大模型响应或处于 Utility AI 自主兜底模式";
+			}
+
+			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";
+			_lblNpcDetail.Text =
+				$"{n.Name} ({n.Role}) | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
+				$"{kolStatus}\n" +
+				$"动作: {(n.IsAlive ? n.CurrentAction.ToString() : $"遇难({SurvivalReport.GetDeathCauseLabel(n.CauseOfDeath)})")} | 血:{n.Health * 100:F0}% 信:{n.DisasterConfidence * 100:F0}% 恐:{n.Panic * 100:F0}%\n" +
+				$"{llmBlock}\n" +
+				$"--- 近期记忆 ---\n{mem}";
+		}
+	}
+}

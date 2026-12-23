@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  如果使用官方绿色压缩版 Godot 4 (.NET)，请将本文件复制为 nuget.config，
+  并把 GodotLocal 指向你本机解压后的 GodotSharp/Tools/nupkgs 目录。
+-->
+<configuration>
+  <packageSources>
+    <add key="GodotLocal" value="/path/to/Godot_v4.8-stable_mono/GodotSharp/Tools/nupkgs" />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+  </packageSources>
+</configuration>

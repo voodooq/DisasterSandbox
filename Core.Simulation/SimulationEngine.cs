@@ -1,0 +1,955 @@
+using System.Diagnostics;
+using Core.Simulation.Agents;
+using Core.Simulation.Analytics;
+using Core.Simulation.BeliefSystem;
+using Core.Simulation.Config;
+using Core.Simulation.Disasters;
+using Core.Simulation.Spatial;
+using Core.Simulation.Traffic;
+using Core.Simulation.UtilityAI;
+using Core.Simulation.World;
+
+namespace Core.Simulation;
+
+/// <summary>
+/// 沙盒单局终局状态：进行中 / 灾难一方获胜（全员覆灭）/ 人类幸存（时间走完仍有活口）
+/// </summary>
+public enum SimulationEndState
+{
+    Running = 0,
+    DisasterVictory = 1,
+    SurvivorsVictory = 2
+}
+
+public sealed class SimulationEngine
+{
+    /// <summary>
+    /// 默认游戏时间流逝比率：1 模拟小时 = 15 真实物理秒（使真实 m/s 步行与车速完美契合 24h 倒计时）
+    /// </summary>
+    public const float DefaultSimHoursPerSec = 1f / 15f;
+
+    public WorldScaleConfig Config { get; }
+    public CityLayout Layout { get; }
+    public NavigationGrid NavGrid { get; }
+    public WorldGridState Grid { get; }
+    public RoadGraph Roads { get; }
+    public KolSystem Kols { get; }
+    public List<NPCAgent> Agents { get; }
+    public List<AppearanceGene> AppearanceGenes { get; }
+    public List<VehicleAgent> Vehicles { get; }
+    public List<IDisasterModule> Disasters { get; } = new();
+
+    public float RemainingCountdownHours { get; private set; }
+    public float ElapsedSimHours { get; private set; }
+    public float SocialChaosLevel { get; private set; }
+    public int AliveCount { get; private set; }
+    public SimulationEndState EndState { get; private set; } = SimulationEndState.Running;
+    public bool IsCompleted => EndState != SimulationEndState.Running;
+
+    private readonly Random _rng;
+    private readonly SpatialHashGrid _spatial;
+    private readonly FlowField _evacFlowField;
+    private readonly List<NPCAgent> _neighborBuf = new(64);
+    private readonly List<int>[] _edgeVehicles;
+    private readonly Stopwatch _tickSw = new();
+    private double _totalTickMs;
+    private long _tickCount;
+    private int _aiSliceCursor;
+    private float _flowFieldTimerSec;
+    private float _roadRouteTimerSec;
+    private int _lastFireCellCount;
+
+    public SimulationEngine(WorldScaleConfig config, params IDisasterModule[] disasters)
+    {
+        Config = config;
+        _rng = new Random(config.Seed);
+        Layout = CityLayout.Build(config);
+        Roads = Layout.Roads;
+        NavGrid = new NavigationGrid(Layout, config.NavigationResolution);
+        Grid = new WorldGridState(config, _rng);
+        _spatial = new SpatialHashGrid(config.SpatialBucketSize);
+
+        _evacFlowField = new FlowField(NavGrid.Resolution, config.MapSizeMeters);
+        _evacFlowField.BakeToGoals(Layout.SafeZoneCamps, NavGrid, hazardGrid: null);
+
+        _edgeVehicles = new List<int>[Roads.Edges.Count];
+        for (int i = 0; i < _edgeVehicles.Length; i++)
+            _edgeVehicles[i] = new List<int>(8);
+
+        RemainingCountdownHours = config.CountdownHours;
+
+        Disasters.AddRange(disasters);
+        Kols = new KolSystem(config);
+        Agents = SpawnAgents(config);
+        AliveCount = Agents.Count;
+        AppearanceGenes = GenerateAppearanceGenes(config.Seed, Agents);
+        Vehicles = SpawnVehicles(config);
+
+        // 开局自然初始化 3 名立场鲜明的早期意见领袖（秩序撤离派 + 否认辟谣派 + 囤货固守派），制造多方拉拢与外交博弈
+        SeedInitialKols();
+    }
+
+    private void SeedInitialKols()
+    {
+        if (Agents.Count == 0) return;
+
+        // 首位社区领袖成为初期秩序撤离派 KOL
+        Kols.PromoteToKol(Agents[0], KolIdeology.OrderlyEvacuation, null, ElapsedSimHours, isPlayerAppointed: false);
+
+        // 寻找一位高怀疑论市民作为早期否认辟谣派草根 KOL
+        for (int i = 10; i < Agents.Count; i++)
+        {
+            if (!Agents[i].IsKol && Agents[i].Traits.Skepticism >= 0.72f && Agents[i].Traits.Conformity <= 0.48f)
+            {
+                Kols.PromoteToKol(Agents[i], KolIdeology.Denialist, null, ElapsedSimHours, isPlayerAppointed: false);
+                break;
+            }
+        }
+
+        // 寻找一位独立务实派市民/工程师作为早期囤货固守派 KOL，促成多派系物资博弈与结盟/陷害
+        for (int i = 15; i < Agents.Count; i++)
+        {
+            if (!Agents[i].IsKol && Agents[i].Traits.Conformity <= 0.42f && Agents[i].Traits.RiskAversion >= 0.45f)
+            {
+                Kols.PromoteToKol(Agents[i], KolIdeology.FortifyAndHoard, null, ElapsedSimHours, isPlayerAppointed: false);
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 玩家册封任意指定 NPC 为意见领袖 KOL，并赋予其按玩家思想执行的行动路线与自定义口号
+    /// </summary>
+    public bool AppointPlayerKol(int npcId, KolIdeology ideology, string customManifesto)
+    {
+        if (npcId < 0 || npcId >= Agents.Count) return false;
+        return Kols.PromoteToKol(Agents[npcId], ideology, customManifesto, ElapsedSimHours, isPlayerAppointed: true);
+    }
+
+    /// <summary>
+    /// 立即强制从人群中自然涌现一名新草根 KOL
+    /// </summary>
+    public NPCAgent? ForceEmergeKol() =>
+        Kols.ForceEmergeOneKol(Agents, _spatial, SocialChaosLevel, ElapsedSimHours, _rng);
+
+    private static List<AppearanceGene> GenerateAppearanceGenes(int worldSeed, IReadOnlyList<NPCAgent> agents)
+    {
+        var appearanceRng = new Random(worldSeed ^ 0x5A3C19);
+        var genes = new List<AppearanceGene>(agents.Count);
+        for (int i = 0; i < agents.Count; i++)
+            genes.Add(AppearanceGene.Generate(appearanceRng, agents[i].Role));
+        return genes;
+    }
+
+    public void BroadcastIntervention(InfoSourceType sourceType, float claimedConfidence, string memoryNote)
+    {
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var npc = Agents[i];
+            if (!npc.IsAlive) continue;
+            BeliefPropagator.ApplyMessage(npc, sourceType, claimedConfidence, ElapsedSimHours, relationTrust: 0.55f);
+            if (!string.IsNullOrEmpty(memoryNote))
+                npc.PushMemory(ElapsedSimHours, memoryNote, 0.75f);
+        }
+    }
+
+    private List<NPCAgent> SpawnAgents(WorldScaleConfig cfg)
+    {
+        var list = new List<NPCAgent>(cfg.PopulationCount);
+
+        // 筛选城区与郊区带人行道的铺装道路作为居民初始街道
+        var cityEdges = new List<int>(Roads.Edges.Count);
+        for (int i = 0; i < Roads.Edges.Count; i++)
+        {
+            var e = Roads.Edges[i];
+            if (e.Type == RoadType.DirtTrack) continue;
+            var na = Roads.Nodes[e.FromNodeId];
+            var nb = Roads.Nodes[e.ToNodeId];
+            if (na.Z < Layout.WildernessStartZ + 6f || nb.Z < Layout.WildernessStartZ + 6f) continue;
+            cityEdges.Add(e.Id);
+        }
+        if (cityEdges.Count == 0)
+            for (int i = 0; i < Roads.Edges.Count; i++) cityEdges.Add(i);
+
+        for (int i = 0; i < cfg.PopulationCount; i++)
+        {
+            var role = i < 10 ? AgentRole.CommunityLeader
+                : i % 15 == 0 ? AgentRole.Doctor
+                : i % 17 == 0 ? AgentRole.Police
+                : i % 19 == 0 ? AgentRole.Engineer
+                : AgentRole.Civilian;
+
+            int edgeId = role == AgentRole.Doctor && _rng.NextDouble() < 0.50
+                ? Roads.FindNearestEdgeId(Layout.HospitalPoint.X, Layout.HospitalPoint.Z, allowOffRoad: false)
+                : cityEdges[_rng.Next(cityEdges.Count)];
+
+            float progress = 0.08f + (float)_rng.NextDouble() * 0.84f;
+            float lateral = (float)(_rng.NextDouble() * 2 - 1) * 0.85f;
+            var (sx, sz, dirX, dirZ) = Roads.SampleSidewalkPose(edgeId, progress, lateral);
+            (sx, sz) = Layout.PushOutOfBuildings(sx, sz, radius: 0.75f);
+
+            list.Add(new NPCAgent
+            {
+                Id = i,
+                Name = $"NPC-{i:D4}",
+                Role = role,
+                X = sx, Z = sz, HomeX = sx, HomeZ = sz, TargetX = sx, TargetZ = sz,
+                HeadingX = dirX, HeadingZ = dirZ,
+                WalkEdgeId = edgeId,
+                WalkPrevNodeId = Roads.Edges[edgeId].FromNodeId,
+                WalkProgress = progress,
+                WalkLateralOffset = lateral,
+                DisasterConfidence = role is AgentRole.Police or AgentRole.Engineer ? 0.22f : 0.08f,
+                SuppliesDays = 1.5f + (float)_rng.NextDouble() * 4.5f,
+                Traits = new AgentTraits
+                {
+                    RiskAversion = (float)_rng.NextDouble(),
+                    Conformity = (float)_rng.NextDouble(),
+                    Altruism = role is AgentRole.Doctor or AgentRole.CommunityLeader ? 0.6f + (float)_rng.NextDouble() * 0.4f : (float)_rng.NextDouble(),
+                    AuthorityTrust = (float)_rng.NextDouble(),
+                    Skepticism = (float)_rng.NextDouble(),
+                    Resilience = 0.2f + (float)_rng.NextDouble() * 0.8f
+                }
+            });
+        }
+        return list;
+    }
+
+    private List<VehicleAgent> SpawnVehicles(WorldScaleConfig cfg)
+    {
+        var list = new List<VehicleAgent>(cfg.VehicleCount);
+
+        var pavedUrbanEdges = new List<int>(Roads.Edges.Count);
+        for (int i = 0; i < Roads.Edges.Count; i++)
+        {
+            var e = Roads.Edges[i];
+            if (e.IsOffRoadOnly) continue;
+            var na = Roads.Nodes[e.FromNodeId];
+            if (na.IsSafeZoneExit) continue;
+            pavedUrbanEdges.Add(e.Id);
+        }
+        if (pavedUrbanEdges.Count == 0)
+            for (int i = 0; i < Roads.Edges.Count; i++) pavedUrbanEdges.Add(i);
+
+        for (int i = 0; i < cfg.VehicleCount; i++)
+        {
+            var type = i % 25 == 0 ? VehicleType.EvacuationBus
+                : i % 20 == 0 ? VehicleType.EmergencyRescue
+                : i % 12 == 0 ? VehicleType.OffRoad
+                : VehicleType.PrivateCar;
+
+            int edgeId = pavedUrbanEdges[_rng.Next(pavedUrbanEdges.Count)];
+            float progress = 0.12f + (float)_rng.NextDouble() * 0.76f;
+            int laneSlot = i & 1;
+            var (vx, vz, dirX, dirZ) = Roads.SampleVehiclePose(edgeId, progress, laneSlot);
+
+            var v = VehicleAgent.Create(i, type, vx, vz);
+            v.CurrentEdgeId = edgeId;
+            v.PreviousNodeId = Roads.Edges[edgeId].FromNodeId;
+            v.LaneSlot = laneSlot;
+            v.EdgeProgress = progress;
+            v.HeadingX = dirX;
+            v.HeadingZ = dirZ;
+            v.TurnBlend = 1f;
+            list.Add(v);
+        }
+        return list;
+    }
+
+    public void Step(float dtSec, float simHoursPerSec = DefaultSimHoursPerSec)
+    {
+        if (IsCompleted) return;
+
+        _tickSw.Restart();
+
+        float dtHours = dtSec * simHoursPerSec;
+        ElapsedSimHours += dtHours;
+        RemainingCountdownHours -= dtHours;
+
+        // 防止无头压测模式无人消费 VFX 与快讯队列导致无限增长
+        if (Grid.PendingVfxEvents.Count > 48)
+            Grid.PendingVfxEvents.RemoveRange(0, Grid.PendingVfxEvents.Count - 24);
+        if (Grid.PendingNewsAlerts.Count > 48)
+            Grid.PendingNewsAlerts.RemoveRange(0, Grid.PendingNewsAlerts.Count - 24);
+
+        // 1. 灾难前兆、引爆与网格扩散
+        foreach (var d in Disasters)
+        {
+            if (RemainingCountdownHours > 0f)
+                d.OnPrecursorTick(Grid, Agents, RemainingCountdownHours, ElapsedSimHours);
+            else if (!d.IsActive)
+                d.OnIgnite(Grid, Agents, ElapsedSimHours);
+
+            d.OnGridTick(Grid, dtSec);
+        }
+
+        // 限频重算 128×128 避火流场（每 3 秒且火势格变化时才重算）
+        _flowFieldTimerSec += dtSec;
+        if (RemainingCountdownHours <= 0f && _flowFieldTimerSec >= 3.0f)
+        {
+            _flowFieldTimerSec = 0f;
+            int fireCells = CountActiveFireCells();
+            if (fireCells != _lastFireCellCount)
+            {
+                _lastFireCellCount = fireCells;
+                _evacFlowField.BakeToGoals(Layout.SafeZoneCamps, NavGrid, Grid);
+            }
+        }
+
+        // 2. 重建空间哈希、KOL 差异化拉拢/物资消耗与外交权谋、以及道路负荷重置
+        _spatial.Rebuild(Agents);
+        Kols.Step(Agents, _spatial, Grid, SocialChaosLevel, ElapsedSimHours, dtSec, dtHours, _rng);
+        Roads.ResetStepLoads();
+
+        foreach (var d in Disasters)
+            d.OnRoadImpact(Grid, Roads, dtSec);
+
+        // 限频重算道路撤离最短路
+        _roadRouteTimerSec += dtSec;
+        if (_roadRouteTimerSec >= 4.0f)
+        {
+            _roadRouteTimerSec = 0f;
+            Roads.RebuildEvacuationRouting();
+        }
+
+        // 3. 分帧切片执行信念传播与 Utility AI（每步更新 1/10 人口）
+        int sliceCount = 10;
+        int sliceSize = Math.Max(1, (Agents.Count + sliceCount - 1) / sliceCount);
+        int start = (_aiSliceCursor % sliceCount) * sliceSize;
+        int end = Math.Min(Agents.Count, start + sliceSize);
+        _aiSliceCursor++;
+
+        for (int i = start; i < end; i++)
+        {
+            var npc = Agents[i];
+            if (!npc.IsAlive) continue;
+
+            _spatial.QueryRadius(npc, 40f, _neighborBuf);
+            BeliefPropagator.UpdatePanic(npc, _neighborBuf, RemainingCountdownHours, dtSec * sliceCount * 0.35f);
+
+            if (_neighborBuf.Count > 0 && _rng.NextDouble() < 0.40)
+            {
+                var peer = _neighborBuf[_rng.Next(_neighborBuf.Count)];
+                float trust = peer.Role is AgentRole.CommunityLeader or AgentRole.Doctor or AgentRole.Police ? 0.72f : 0.40f;
+                BeliefPropagator.ApplyMessage(npc, InfoSourceType.SocialChat, peer.DisasterConfidence, ElapsedSimHours, trust);
+            }
+
+            npc.ActionLockTimer -= dtSec * sliceCount;
+            if (npc.ActionLockTimer <= 0f)
+            {
+                float hazard = Grid.SampleHazardAt(npc.X, npc.Z);
+                KolIdeology activeIdeology = KolIdeology.None;
+                float ideologyWeight = 0f;
+
+                if (npc.IsKol)
+                {
+                    activeIdeology = npc.Ideology;
+                    ideologyWeight = 1.0f;
+                }
+                else if (npc.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count && Agents[kid].IsAlive && Agents[kid].IsKol)
+                {
+                    activeIdeology = Agents[kid].Ideology;
+                    ideologyWeight = npc.Allegiance;
+                }
+
+                var nextAction = UtilityEvaluator.Evaluate(npc, hazard, SocialChaosLevel, ElapsedSimHours, activeIdeology, ideologyWeight);
+                if (nextAction != npc.CurrentAction)
+                {
+                    npc.CurrentAction = nextAction;
+                    npc.ActionLockTimer = 6f;
+                    OnNpcActionChanged(npc);
+                }
+            }
+        }
+
+        // 4. 载具严格循路、靠右分道、平滑过弯与同车道跟车排队
+        StepVehicles(dtSec);
+
+        // 5. 行人沿人行道顺滑行进、零抽动速度/朝向阻尼与建筑防穿墙
+        StepAgents(dtSec);
+
+        // 6. 灾难实体伤害结算
+        foreach (var d in Disasters)
+            d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
+
+        EnforceZombieBuildingCollision();
+        Roads.SampleMetrics();
+
+        // 7. 双终局实时判定：全员死亡 -> 灾难一方立刻获胜；倒计时与灾后周期结束仍有活口 -> 人类幸存
+        int aliveNow = 0;
+        for (int i = 0; i < Agents.Count; i++)
+            if (Agents[i].IsAlive) aliveNow++;
+        AliveCount = aliveNow;
+
+        if (aliveNow == 0)
+        {
+            EndState = SimulationEndState.DisasterVictory;
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                NewsAlertSeverity.Critical,
+                "☠️ 终局判定：全城幸存者归零，灾难一方获得最终胜利！",
+                0f, 0f));
+        }
+        else if (RemainingCountdownHours <= -Config.PostDisasterHours)
+        {
+            EndState = SimulationEndState.SurvivorsVictory;
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                NewsAlertSeverity.Info,
+                $"🏆 终局判定：灾后求生阶段结束，共有 {aliveNow} 名人类成功活到了最后！",
+                0f, Layout.SafeZoneZ));
+        }
+
+        _tickSw.Stop();
+        _totalTickMs += _tickSw.Elapsed.TotalMilliseconds;
+        _tickCount++;
+    }
+
+    private int CountActiveFireCells()
+    {
+        int count = 0;
+        var fire = Grid.FireIntensity;
+        for (int i = 0; i < fire.Length; i++)
+            if (fire[i] > 0.15f) count++;
+        return count;
+    }
+
+    private void StepVehicles(float dtSec)
+    {
+        for (int e = 0; e < _edgeVehicles.Length; e++)
+            _edgeVehicles[e].Clear();
+
+        bool cityWideEvac = RemainingCountdownHours <= 4.0f || SocialChaosLevel > 0.25f;
+
+        for (int i = 0; i < Vehicles.Count; i++)
+        {
+            var v = Vehicles[i];
+            if (v.CurrentEdgeId < 0 || v.CurrentEdgeId >= _edgeVehicles.Length) continue;
+            _edgeVehicles[v.CurrentEdgeId].Add(i);
+
+            if (!v.IsAbandoned)
+            {
+                Roads.Edges[v.CurrentEdgeId].CurrentLoad += v.RoadLoadEquivalent;
+                if (!v.IsEvacuating && (v.PassengerIds.Count > 0 || cityWideEvac))
+                    v.IsEvacuating = true;
+            }
+        }
+
+        for (int eId = 0; eId < _edgeVehicles.Length; eId++)
+        {
+            var bucket = _edgeVehicles[eId];
+            int count = bucket.Count;
+            if (count == 0) continue;
+
+            // 原地插入排序（零 GC）：EdgeProgress 大的前车在前
+            for (int a = 1; a < count; a++)
+            {
+                int keyIdx = bucket[a];
+                float keyProg = Vehicles[keyIdx].EdgeProgress;
+                int b = a - 1;
+                while (b >= 0 && Vehicles[bucket[b]].EdgeProgress < keyProg)
+                {
+                    bucket[b + 1] = bucket[b];
+                    b--;
+                }
+                bucket[b + 1] = keyIdx;
+            }
+
+            var edge = Roads.Edges[eId];
+            float invLen = 1f / MathF.Max(1f, edge.LengthMeters);
+            float minGapProgress = 7.2f * invLen;
+
+            float frontProg0 = 2f, frontProg1 = 2f;
+            float frontSpeed0 = 99f, frontSpeed1 = 99f;
+
+            for (int k = 0; k < count; k++)
+            {
+                var v = Vehicles[bucket[k]];
+                int laneKey = edge.Lanes >= 2 ? (v.LaneSlot & 1) : 0;
+
+                if (v.IsAbandoned)
+                {
+                    if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
+                    else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
+                    v.CurrentSpeedMps = 0f;
+                    continue;
+                }
+
+                float bprSpeed = edge.ComputeActualSpeedMps(v.HasPriorityRightOfWay);
+                float maxSpeed = MathF.Min(v.FreeSpeedMps, bprSpeed);
+
+                float frontProg = laneKey == 0 ? frontProg0 : frontProg1;
+                float frontSpeed = laneKey == 0 ? frontSpeed0 : frontSpeed1;
+                float gap = frontProg - v.EdgeProgress;
+
+                if (gap < minGapProgress)
+                {
+                    maxSpeed = MathF.Min(maxSpeed, frontSpeed * 0.5f);
+                    if (gap < minGapProgress * 0.65f) maxSpeed = 0f;
+                }
+                else if (gap < minGapProgress * 2.2f)
+                {
+                    float t = (gap - minGapProgress) / (minGapProgress * 1.2f);
+                    maxSpeed = MathF.Min(maxSpeed, frontSpeed + (maxSpeed - frontSpeed) * t);
+                }
+
+                v.CurrentSpeedMps = maxSpeed;
+
+                if (maxSpeed < 1.2f && v.Type == VehicleType.PrivateCar && v.IsEvacuating)
+                {
+                    v.StuckSeconds += dtSec;
+                    if (v.StuckSeconds > 32f)
+                    {
+                        v.IsAbandoned = true;
+                        edge.Blockage = MathF.Min(0.95f, edge.Blockage + 0.08f);
+                        Roads.TotalAbandonedVehicles++;
+                        foreach (int pid in v.PassengerIds)
+                        {
+                            var p = Agents[pid];
+                            p.VehicleId = null;
+                            p.WalkEdgeId = v.CurrentEdgeId;
+                            p.WalkProgress = v.EdgeProgress;
+                            p.PushMemory(ElapsedSimHours, "前方严重死锁，被迫弃车沿人行道徒步逃生", 0.85f);
+                        }
+                        v.PassengerIds.Clear();
+
+                        if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
+                        else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
+                        continue;
+                    }
+                }
+                else
+                {
+                    v.StuckSeconds = MathF.Max(0f, v.StuckSeconds - dtSec * 0.6f);
+                }
+
+                float nextProg = v.EdgeProgress + (maxSpeed * dtSec) * invLen;
+                if (gap < 1.5f && nextProg > frontProg - minGapProgress * 0.85f)
+                    nextProg = MathF.Max(v.EdgeProgress, frontProg - minGapProgress * 0.85f);
+
+                v.EdgeProgress = nextProg;
+
+                if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = maxSpeed; }
+                else { frontProg1 = v.EdgeProgress; frontSpeed1 = maxSpeed; }
+
+                if (v.EdgeProgress >= 1f)
+                {
+                    int arrivedNode = edge.ToNodeId;
+                    var nb = Roads.Nodes[arrivedNode];
+
+                    if (nb.IsSafeZoneExit && v.PassengerIds.Count > 0)
+                    {
+                        foreach (int pid in v.PassengerIds)
+                        {
+                            var p = Agents[pid];
+                            p.VehicleId = null;
+                            p.X = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 10f;
+                            p.Z = nb.Z - 4f - (float)_rng.NextDouble() * 10f;
+                            p.TargetX = p.X;
+                            p.TargetZ = p.Z;
+                            p.InSafeZone = true;
+                            p.PushMemory(ElapsedSimHours, "乘车顺利穿越出城主干道抵达北山安全区", 0.9f);
+                        }
+                        v.PassengerIds.Clear();
+                    }
+
+                    int nextEdgeId = -1;
+                    if (v.IsEvacuating && !nb.IsSafeZoneExit)
+                        nextEdgeId = Roads.GetEvacuationNextEdge(arrivedNode, v.CanUseOffRoad);
+
+                    if (nextEdgeId < 0)
+                        nextEdgeId = Roads.PickCruiseNextEdge(arrivedNode, edge.FromNodeId, v.CanUseOffRoad, _rng);
+
+                    if (nextEdgeId >= 0)
+                    {
+                        // 记录转弯起点，用于路口丝滑过弯插值
+                        v.TurnStartX = v.X;
+                        v.TurnStartZ = v.Z;
+                        v.TurnStartDirX = v.HeadingX;
+                        v.TurnStartDirZ = v.HeadingZ;
+                        v.TurnBlend = 0f;
+
+                        v.PreviousNodeId = arrivedNode;
+                        v.CurrentEdgeId = nextEdgeId;
+                        v.EdgeProgress = 0.01f;
+                    }
+                    else
+                    {
+                        v.EdgeProgress = 0.98f;
+                    }
+                }
+
+                var (tx, tz, tDirX, tDirZ) = Roads.SampleVehiclePose(v.CurrentEdgeId, v.EdgeProgress, v.LaneSlot);
+
+                // 路口/弯道平滑过渡（在进入新路段前 ~0.6 秒内平滑融入目标车道与切线朝向）
+                if (v.TurnBlend < 1f)
+                {
+                    float blendSpeed = MathF.Max(1.6f, maxSpeed * 0.14f);
+                    v.TurnBlend = MathF.Min(1f, v.TurnBlend + dtSec * blendSpeed);
+                    float s = v.TurnBlend * v.TurnBlend * (3f - 2f * v.TurnBlend);
+
+                    v.X = v.TurnStartX + (tx - v.TurnStartX) * s;
+                    v.Z = v.TurnStartZ + (tz - v.TurnStartZ) * s;
+
+                    float hx = v.TurnStartDirX + (tDirX - v.TurnStartDirX) * s;
+                    float hz = v.TurnStartDirZ + (tDirZ - v.TurnStartDirZ) * s;
+                    float hLen = MathF.Sqrt(hx * hx + hz * hz);
+                    if (hLen > 0.001f) { v.HeadingX = hx / hLen; v.HeadingZ = hz / hLen; }
+                }
+                else
+                {
+                    v.X = tx;
+                    v.Z = tz;
+                    v.HeadingX = tDirX;
+                    v.HeadingZ = tDirZ;
+                }
+
+                foreach (int pid in v.PassengerIds)
+                {
+                    var p = Agents[pid];
+                    if (!p.IsAlive) continue;
+                    p.X = v.X;
+                    p.Z = v.Z;
+                    p.HeadingX = v.HeadingX;
+                    p.HeadingZ = v.HeadingZ;
+                }
+            }
+        }
+    }
+
+    private void StepAgents(float dtSec)
+    {
+        float half = Config.MapSizeMeters * 0.5f;
+        float safeZoneZ = Layout.SafeZoneZ;
+        int alive = 0, looters = 0;
+        float panicSum = 0f;
+
+        float velLerp = Math.Clamp(dtSec * 6.5f, 0.08f, 1f);
+        float headingLerp = Math.Clamp(dtSec * 7.5f, 0.08f, 1f);
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var npc = Agents[i];
+            if (!npc.IsAlive) continue;
+            alive++;
+            panicSum += npc.Panic;
+            if (npc.CurrentAction == ActionType.LootSupplies) looters++;
+
+            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内）
+            if (!npc.InSafeZone && npc.VehicleId == null && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
+            {
+                for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
+                {
+                    var v = Vehicles[vIdx];
+                    if (v.IsAbandoned || v.PassengerIds.Count >= v.Capacity) continue;
+                    float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
+                    if (d2 < 324f)
+                    {
+                        v.PassengerIds.Add(npc.Id);
+                        npc.VehicleId = v.Id;
+                        v.IsEvacuating = true;
+                        break;
+                    }
+                }
+            }
+
+            if (npc.VehicleId == null)
+            {
+                float speedMps = npc.CurrentAction switch
+                {
+                    ActionType.FleeDanger     => 4.55f,
+                    ActionType.Evacuate       => 2.85f,
+                    ActionType.HoardSupplies  => 2.15f,
+                    ActionType.LootSupplies   => 2.35f,
+                    ActionType.FortifyShelter => 0.0f,
+                    _                         => 1.45f
+                };
+
+                float desiredVx = 0f, desiredVz = 0f;
+                float localFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X, npc.Z)];
+
+                if (npc.CurrentAction == ActionType.FortifyShelter && localFire <= 0.20f)
+                {
+                    // 原地加固掩体，安静驻留不抽动（但脚下起火必须立刻逃生）
+                    desiredVx = 0f;
+                    desiredVz = 0f;
+                }
+                else if (localFire > 0.20f)
+                {
+                    // 无论身处城区还是北山安全区，脚下突发起火/飞火必须立即逃离火海！
+                    if (npc.InSafeZone)
+                    {
+                        // 在安全区遭遇飞火烧山：就地向周边火势最低的方向紧急转移，不站桩等死
+                        float bestX = npc.X, bestZ = npc.Z, lowestF = localFire;
+                        for (int dir = 0; dir < 8; dir++)
+                        {
+                            float ang = dir * MathF.PI * 0.25f;
+                            float probeX = Math.Clamp(npc.X + MathF.Cos(ang) * 42f, -half * 0.92f, half * 0.92f);
+                            float probeZ = Math.Clamp(npc.Z + MathF.Sin(ang) * 42f, -half * 0.92f, safeZoneZ + 10f);
+                            float pf = Grid.FireIntensity[Grid.ToCellIndex(probeX, probeZ)];
+                            if (pf < lowestF) { lowestF = pf; bestX = probeX; bestZ = probeZ; }
+                        }
+                        float edx = bestX - npc.X, edz = bestZ - npc.Z;
+                        float ed = MathF.Sqrt(edx * edx + edz * edz);
+                        if (ed > 1f)
+                        {
+                            desiredVx = (edx / ed) * 4.4f;
+                            desiredVz = (edz / ed) * 4.4f;
+                            npc.TargetX = bestX;
+                            npc.TargetZ = bestZ;
+                        }
+                    }
+                    else
+                    {
+                        var (fx, fz) = _evacFlowField.SampleDirection(npc.X, npc.Z);
+                        desiredVx = fx * speedMps;
+                        desiredVz = fz * speedMps;
+                        npc.WalkEdgeId = -1; // 逃出火区后再重新吸附到安全街道人行道
+                    }
+                }
+                else if (npc.InSafeZone)
+                {
+                    // 已抵达北山安全区：缓步走到自己的营地落脚点后安静停留
+                    float dx = npc.TargetX - npc.X;
+                    float dz = npc.TargetZ - npc.Z;
+                    float dist = MathF.Sqrt(dx * dx + dz * dz);
+                    if (dist > 3.0f)
+                    {
+                        float arriveSpeed = MathF.Min(1.3f, dist * 0.4f);
+                        desiredVx = (dx / dist) * arriveSpeed;
+                        desiredVz = (dz / dist) * arriveSpeed;
+                    }
+                }
+                else
+                {
+                    // 正常及有序撤离模式：严格沿真实道路右侧人行道行进（零穿楼、天然顺着弯曲道路与盘山公路行走！）
+                    if (npc.WalkEdgeId < 0 || npc.WalkEdgeId >= Roads.Edges.Count)
+                    {
+                        npc.WalkEdgeId = Roads.FindNearestEdgeId(npc.X, npc.Z, allowOffRoad: true);
+                        npc.WalkProgress = 0.25f;
+                    }
+
+                    var wEdge = Roads.Edges[npc.WalkEdgeId];
+                    float edgeLen = MathF.Max(1f, wEdge.LengthMeters);
+                    npc.WalkProgress += (speedMps * dtSec) / edgeLen;
+
+                    if (npc.WalkProgress >= 1f)
+                    {
+                        int arrived = wEdge.ToNodeId;
+                        var nb = Roads.Nodes[arrived];
+
+                        if (nb.IsSafeZoneExit && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
+                        {
+                            // 抵达北山营地：分配个人散开落脚点避免扎堆撞击
+                            npc.TargetX = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 26f;
+                            npc.TargetZ = nb.Z - 6f - (float)_rng.NextDouble() * 18f;
+                            npc.InSafeZone = true;
+                        }
+                        else
+                        {
+                            int nextEdge = SelectNextWalkEdge(npc, arrived, wEdge.FromNodeId);
+                            if (nextEdge >= 0)
+                            {
+                                npc.WalkPrevNodeId = arrived;
+                                npc.WalkEdgeId = nextEdge;
+                                npc.WalkProgress = 0.02f;
+                            }
+                            else
+                            {
+                                npc.WalkProgress = 0.98f;
+                            }
+                        }
+                    }
+
+                    if (!npc.InSafeZone)
+                    {
+                        var (targetX, targetZ, _, _) = Roads.SampleSidewalkPose(npc.WalkEdgeId, npc.WalkProgress, npc.WalkLateralOffset);
+                        float dx = targetX - npc.X;
+                        float dz = targetZ - npc.Z;
+                        float dist = MathF.Sqrt(dx * dx + dz * dz);
+                        if (dist > 0.25f)
+                        {
+                            // 平滑追踪人行道前导点（限制最大速度，丝毫不瞬间拉扯）
+                            float trackSpeed = MathF.Min(speedMps * 1.15f, dist * 3.5f);
+                            desiredVx = (dx / dist) * trackSpeed;
+                            desiredVz = (dz / dist) * trackSpeed;
+                        }
+                    }
+                }
+
+                // 轻柔右手礼让避碰（仅在行走时对 1.3m 内极近行人施加温和侧向滑移，绝不硬弹造成反复撞击抽动）
+                float desSpeedSq = desiredVx * desiredVx + desiredVz * desiredVz;
+                if (desSpeedSq > 0.04f)
+                {
+                    _spatial.QueryRadius(npc, 1.35f, _neighborBuf);
+                    int checkCount = Math.Min(3, _neighborBuf.Count);
+                    float steerX = 0f, steerZ = 0f;
+                    for (int s = 0; s < checkCount; s++)
+                    {
+                        var other = _neighborBuf[s];
+                        if (other.VehicleId != null) continue;
+                        float rx = npc.X - other.X;
+                        float rz = npc.Z - other.Z;
+                        float d2 = rx * rx + rz * rz;
+                        if (d2 > 0.002f && d2 < 1.82f)
+                        {
+                            float d = MathF.Sqrt(d2);
+                            float w = (1.35f - d) / 1.35f; // 平滑线性衰减，不突变
+                            float nx = rx / d;
+                            float nz = rz / d;
+                            // 结合温和径向分离 + 右手侧向礼让切向 (-nz, nx)，彻底杜绝迎面顶牛死锁抽动
+                            steerX += (nx * 0.45f - nz * 0.35f) * w;
+                            steerZ += (nz * 0.45f + nx * 0.35f) * w;
+                        }
+                    }
+                    desiredVx += steerX * 0.9f;
+                    desiredVz += steerZ * 0.9f;
+                }
+
+                // 速度低通阻尼滤波（物理惯性平滑，从根源消灭锯齿抖动）
+                npc.VelX += (desiredVx - npc.VelX) * velLerp;
+                npc.VelZ += (desiredVz - npc.VelZ) * velLerp;
+
+                float curSpeed = MathF.Sqrt(npc.VelX * npc.VelX + npc.VelZ * npc.VelZ);
+                if (curSpeed > 0.03f)
+                {
+                    float nextX = Math.Clamp(npc.X + npc.VelX * dtSec, -half * 0.96f, half * 0.96f);
+                    float nextZ = Math.Clamp(npc.Z + npc.VelZ * dtSec, -half * 0.96f, half * 0.96f);
+                    (npc.X, npc.Z) = Layout.PushOutOfBuildings(nextX, nextZ, radius: 0.7f);
+
+                    // 只有速度超过阈值（>0.35 m/s）时才平滑旋转朝向，停步或微调时绝不抽搐转圈
+                    if (curSpeed > 0.35f)
+                    {
+                        float targetHx = npc.VelX / curSpeed;
+                        float targetHz = npc.VelZ / curSpeed;
+                        float hx = npc.HeadingX + (targetHx - npc.HeadingX) * headingLerp;
+                        float hz = npc.HeadingZ + (targetHz - npc.HeadingZ) * headingLerp;
+                        float hLen = MathF.Sqrt(hx * hx + hz * hz);
+                        if (hLen > 0.001f)
+                        {
+                            npc.HeadingX = hx / hLen;
+                            npc.HeadingZ = hz / hLen;
+                        }
+                    }
+                }
+            }
+
+            npc.InSafeZone = npc.Z <= safeZoneZ;
+
+            if (SocialChaosLevel > 0.52f && npc.Panic > 0.72f && !npc.InSafeZone && _rng.NextDouble() < 0.0008 * SocialChaosLevel * dtSec)
+            {
+                npc.Health -= 0.25f;
+                if (npc.Health <= 0f)
+                {
+                    npc.Health = 0f;
+                    npc.CurrentAction = ActionType.Dead;
+                    npc.CauseOfDeath = DeathCause.ChaosTrample;
+                    npc.PushMemory(ElapsedSimHours, "在恐慌撤离踩踏中遇难", 1f);
+                }
+            }
+        }
+
+        float avgPanic = alive > 0 ? panicSum / alive : 0f;
+        SocialChaosLevel = Math.Clamp(avgPanic * 0.65f + (looters / MathF.Max(1f, alive)) * 1.4f, 0f, 1f);
+    }
+
+    private int SelectNextWalkEdge(NPCAgent npc, int currentNode, int prevNode)
+    {
+        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+        {
+            // 撤离模式：走 Dijkstra 最短路（步行允许走盘山土路），若脚下有火则避开
+            int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+            if (evacEdge >= 0) return evacEdge;
+        }
+
+        if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+        {
+            // 囤货模式：选通往商业超市最近的相邻出边
+            var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
+            int bestEdge = -1;
+            float bestD2 = float.MaxValue;
+            for (int i = 0; i < outs.Count; i++)
+            {
+                var e = Roads.Edges[outs[i]];
+                if (e.ToNodeId == prevNode && outs.Count > 1) continue;
+                var nb = Roads.Nodes[e.ToNodeId];
+                float dx = nb.X - Layout.SupermarketPoint.X;
+                float dz = nb.Z - Layout.SupermarketPoint.Z;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestD2) { bestD2 = d2; bestEdge = e.Id; }
+            }
+            if (bestEdge >= 0) return bestEdge;
+        }
+
+        // 日常生活 / 社区互助：沿城市街道人行道自然漫步巡游
+        return Roads.PickCruiseNextEdge(currentNode, prevNode, allowOffRoad: false, _rng);
+    }
+
+    private void OnNpcActionChanged(NPCAgent npc)
+    {
+        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+        {
+            var camp = Layout.SafeZoneCamps[_rng.Next(Layout.SafeZoneCamps.Count)];
+            npc.TargetX = camp.X + (float)(_rng.NextDouble() * 2 - 1) * 24f;
+            npc.TargetZ = camp.Z - 4f - (float)_rng.NextDouble() * 16f;
+
+            // 若当前人行道正好背离北山（向南走），允许在原地转身换到反向人行道边以立刻向北撤离
+            if (npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
+            {
+                var curEdge = Roads.Edges[npc.WalkEdgeId];
+                var na = Roads.Nodes[curEdge.FromNodeId];
+                var nb = Roads.Nodes[curEdge.ToNodeId];
+                if (nb.Z > na.Z + 10f)
+                {
+                    int rev = FindReverseEdge(curEdge.FromNodeId, curEdge.ToNodeId);
+                    if (rev >= 0)
+                    {
+                        npc.WalkEdgeId = rev;
+                        npc.WalkProgress = 1f - npc.WalkProgress;
+                    }
+                }
+            }
+        }
+        else if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+        {
+            npc.TargetX = Layout.SupermarketPoint.X;
+            npc.TargetZ = Layout.SupermarketPoint.Z;
+        }
+    }
+
+    private int FindReverseEdge(int fromNode, int toNode)
+    {
+        var outs = Roads.Nodes[toNode].OutgoingEdgeIds;
+        for (int i = 0; i < outs.Count; i++)
+        {
+            if (Roads.Edges[outs[i]].ToNodeId == fromNode)
+                return outs[i];
+        }
+        return -1;
+    }
+
+    private void EnforceZombieBuildingCollision()
+    {
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsZombie) continue;
+            (a.X, a.Z) = Layout.PushOutOfBuildings(a.X, a.Z, radius: 0.7f);
+        }
+    }
+
+    public SurvivalReport GenerateReport()
+    {
+        string disasterSummary = Disasters.Count > 0
+            ? string.Join(" + ", Disasters.Select(d => d.Name))
+            : "未知灾难";
+
+        return SurvivalReportGenerator.Build(
+            Config.Seed,
+            EndState,
+            disasterSummary,
+            ElapsedSimHours,
+            Agents,
+            Roads,
+            Kols,
+            _tickCount > 0 ? _totalTickMs / _tickCount : 0);
+    }
+}

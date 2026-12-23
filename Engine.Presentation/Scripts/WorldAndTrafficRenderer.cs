@@ -1,0 +1,871 @@
+using System;
+using System.Collections.Generic;
+using Core.Simulation;
+using Core.Simulation.Agents;
+using Core.Simulation.Disasters;
+using Core.Simulation.Traffic;
+using Core.Simulation.World;
+using Godot;
+
+namespace Engine.Presentation.World;
+
+/// <summary>
+/// 真实比例 3D 城市世界渲染器（与 Core.Simulation.CityLayout 单一数据源严格同步）：
+/// - 程序化 3D 起伏地形（城市平地 -> 中心公园 -> 郊区乡村 -> 旷野丘陵 -> 北部起伏山脉）
+/// - 真实分级柏油路 + 黄色中心线 + 凸起人行道缘石 + 可切换道路压力热力层
+/// - 零占道 Kenney 写字楼 / 商业楼 / 郊区民房（斜坡自带混凝土防悬空地基）与数百棵林木
+/// - 4 类精准比例 Kenney 载具（靠右行驶、随路坡俯仰、弃车斜停）与火势/浓烟/病原体特效
+/// </summary>
+public partial class WorldAndTrafficRenderer : Node3D
+{
+	[ExportGroup("自定义载具模型 (留空自动从 Assets/Models 提取 Kenney .glb)")]
+	[Export] public Mesh? PrivateCarMesh { get; set; }
+	[Export] public Mesh? EvacuationBusMesh { get; set; }
+	[Export] public Mesh? EmergencyRescueMesh { get; set; }
+	[Export] public Mesh? OffRoadMesh { get; set; }
+	[Export] public float VehicleModelScale { get; set; } = 1.45f;
+	[Export] public float VehicleYawOffsetDeg { get; set; } = 0.0f;
+
+	[ExportGroup("自定义建筑与植被模型数组 (留空自动提取 Kenney .glb)")]
+	[Export] public Godot.Collections.Array<Mesh> SkyscraperMeshes { get; set; } = new();
+	[Export] public Godot.Collections.Array<Mesh> CommercialMeshes { get; set; } = new();
+	[Export] public Godot.Collections.Array<Mesh> SuburbBuildingMeshes { get; set; } = new();
+	[Export] public Mesh? TreeLargeMesh { get; set; }
+	[Export] public Mesh? TreeSmallMesh { get; set; }
+
+	/// <summary>
+	/// 道路热力图开关：关闭时仅对拥堵/死锁/断桥路段显示警示带，开启时全网显示绿-黄-红-紫 BPR 热力
+	/// </summary>
+	public bool ShowFullRoadHeatmap { get; set; } = false;
+
+	private Node3D _staticWorldRoot = null!;
+	private MultiMeshInstance3D _roadHeatmapMmi = null!;
+	private MultiMeshInstance3D _kolBeaconMmi = null!;
+	private MultiMeshInstance3D _kolAuraMmi = null!;
+	private DisasterVfxManager _vfxManager = null!;
+	private MeshInstance3D _selectionRing = null!;
+
+	private readonly Dictionary<VehicleType, (MultiMeshInstance3D Mmi, bool IsCustom, Vector3 ScaleVec)> _vehiclePools = new();
+	private float _clock;
+
+	public override void _Ready()
+	{
+		AutoLoadKenneyAssetsIfEmpty();
+
+		_staticWorldRoot = new Node3D { Name = "StaticWorld" };
+		AddChild(_staticWorldRoot);
+
+		// 1. 动态道路压力热力覆盖条（略高于真实柏油路面，零 Z-Fighting）
+		_roadHeatmapMmi = CreatePool(this, "RoadHeatmapOverlay", new BoxMesh { Size = new Vector3(1f, 0.08f, 1f) }, 512, useInstanceColor: true, unshaded: true, transparentAlpha: 0.62f);
+
+		// 2. 四类载具精准比例渲染池（按实测 Kenney 包围盒 1:1 匹配 3.5m 车道与 1.75m 人物）
+		InitVehiclePool(VehicleType.PrivateCar,      PrivateCarMesh,      new Vector3(1.9f, 1.4f, 4.1f), new Vector3(VehicleModelScale, VehicleModelScale, VehicleModelScale));
+		InitVehiclePool(VehicleType.EvacuationBus,   EvacuationBusMesh,   new Vector3(2.5f, 2.7f, 7.6f), new Vector3(VehicleModelScale * 1.18f, VehicleModelScale * 1.25f, VehicleModelScale * 1.55f));
+		InitVehiclePool(VehicleType.EmergencyRescue, EmergencyRescueMesh, new Vector3(2.3f, 2.5f, 5.4f), new Vector3(VehicleModelScale * 1.08f, VehicleModelScale * 1.08f, VehicleModelScale * 1.08f));
+		InitVehiclePool(VehicleType.OffRoad,         OffRoadMesh,         new Vector3(2.1f, 1.8f, 4.4f), new Vector3(VehicleModelScale * 1.05f, VehicleModelScale * 1.08f, VehicleModelScale * 1.05f));
+
+		// 3. 升级版 GPU Shader 灾难特效管理器（摇曳火海、翻滚火光浓烟、爆炸火球/冲击波/火星/轨道光柱）
+		_vfxManager = new DisasterVfxManager { Name = "DisasterVfxManager" };
+		AddChild(_vfxManager);
+
+		// 4. 意见领袖（KOL）3D 头顶旋转皇冠信标与脚底影响范围光环（按思想阵营着色）
+		var beaconMesh = new PrismMesh { Size = new Vector3(1.5f, 2.2f, 1.5f) };
+		_kolBeaconMmi = CreatePool(this, "KolBeacons", beaconMesh, 32, useInstanceColor: true, unshaded: true);
+
+		var auraMesh = new TorusMesh { InnerRadius = 0.92f, OuterRadius = 1.0f, Rings = 24, RingSegments = 6 };
+		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.42f);
+
+		// 5. 选中 NPC 的高亮光环
+		_selectionRing = new MeshInstance3D
+		{
+			Name = "SelectionRing",
+			Mesh = new TorusMesh { InnerRadius = 1.2f, OuterRadius = 1.75f, Rings = 16, RingSegments = 8 },
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.22f, 0.85f, 1.0f),
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			}
+		};
+		AddChild(_selectionRing);
+	}
+
+	private void AutoLoadKenneyAssetsIfEmpty()
+	{
+		PrivateCarMesh      ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/Cars/sedan.glb");
+		EvacuationBusMesh   ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/Cars/van.glb");
+		EmergencyRescueMesh ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/Cars/firetruck.glb");
+		OffRoadMesh         ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/Cars/suv.glb");
+
+		TreeLargeMesh       ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/CitySuburban/tree-large.glb");
+		TreeSmallMesh       ??= GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/CitySuburban/tree-small.glb");
+
+		if (SkyscraperMeshes.Count == 0)
+		{
+			string[] paths =
+			{
+				"res://Assets/Models/CityCommercial/building-skyscraper-a.glb",
+				"res://Assets/Models/CityCommercial/building-skyscraper-b.glb",
+				"res://Assets/Models/CityCommercial/building-skyscraper-c.glb",
+				"res://Assets/Models/CityCommercial/building-skyscraper-d.glb",
+				"res://Assets/Models/CityCommercial/building-skyscraper-e.glb"
+			};
+			foreach (string p in paths)
+			{
+				var m = GlbMeshExtractor.ExtractMergedMesh(p);
+				if (m != null) SkyscraperMeshes.Add(m);
+			}
+		}
+
+		if (CommercialMeshes.Count == 0)
+		{
+			string[] paths =
+			{
+				"res://Assets/Models/CityCommercial/building-a.glb",
+				"res://Assets/Models/CityCommercial/building-b.glb",
+				"res://Assets/Models/CityCommercial/building-c.glb",
+				"res://Assets/Models/CityCommercial/building-d.glb",
+				"res://Assets/Models/CityCommercial/building-e.glb",
+				"res://Assets/Models/CityCommercial/building-f.glb",
+				"res://Assets/Models/CityCommercial/building-g.glb",
+				"res://Assets/Models/CityCommercial/building-h.glb"
+			};
+			foreach (string p in paths)
+			{
+				var m = GlbMeshExtractor.ExtractMergedMesh(p);
+				if (m != null) CommercialMeshes.Add(m);
+			}
+		}
+
+		if (SuburbBuildingMeshes.Count == 0)
+		{
+			string[] paths =
+			{
+				"res://Assets/Models/CitySuburban/building-type-a.glb",
+				"res://Assets/Models/CitySuburban/building-type-b.glb",
+				"res://Assets/Models/CitySuburban/building-type-c.glb",
+				"res://Assets/Models/CitySuburban/building-type-d.glb",
+				"res://Assets/Models/CitySuburban/building-type-e.glb",
+				"res://Assets/Models/CitySuburban/building-type-f.glb",
+				"res://Assets/Models/CitySuburban/building-type-g.glb",
+				"res://Assets/Models/CitySuburban/building-type-h.glb"
+			};
+			foreach (string p in paths)
+			{
+				var m = GlbMeshExtractor.ExtractMergedMesh(p);
+				if (m != null) SuburbBuildingMeshes.Add(m);
+			}
+		}
+
+		GD.Print($"[WorldAndTrafficRenderer] Kenney 资产归一化加载完成: 摩天楼={SkyscraperMeshes.Count}, 商业={CommercialMeshes.Count}, 郊区={SuburbBuildingMeshes.Count}, 树={(TreeLargeMesh != null ? "已加载" : "兜底")}");
+	}
+
+	private void InitVehiclePool(VehicleType type, Mesh? customMesh, Vector3 fallbackBoxSize, Vector3 customScale)
+	{
+		bool isCustom = customMesh != null;
+		Mesh mesh = customMesh ?? new BoxMesh { Size = fallbackBoxSize };
+		var mmi = CreatePool(this, $"Vehicles_{type}", mesh, 600, useInstanceColor: !isCustom);
+		_vehiclePools[type] = (mmi, isCustom, isCustom ? customScale : Vector3.One);
+	}
+
+	private static MultiMeshInstance3D CreatePool(
+		Node parent,
+		string name,
+		Mesh mesh,
+		int maxCount,
+		bool useInstanceColor,
+		bool unshaded = false,
+		float transparentAlpha = 1.0f)
+	{
+		var mmi = new MultiMeshInstance3D { Name = name };
+		if (useInstanceColor)
+		{
+			var mat = new StandardMaterial3D
+			{
+				VertexColorUseAsAlbedo = true,
+				Roughness = 0.80f
+			};
+			if (unshaded) mat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+			if (transparentAlpha < 0.99f)
+			{
+				mat.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+				mat.AlbedoColor = new Color(1, 1, 1, transparentAlpha);
+			}
+			mmi.MaterialOverride = mat;
+		}
+
+		var mm = new MultiMesh
+		{
+			TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+			UseColors = useInstanceColor,
+			InstanceCount = maxCount,
+			VisibleInstanceCount = 0,
+			Mesh = mesh
+		};
+		mmi.Multimesh = mm;
+		parent.AddChild(mmi);
+		return mmi;
+	}
+
+	/// <summary>
+	/// 严格依据 Core.Simulation.CityLayout 构建 3D 起伏地形、真实柏油街道/人行道/标线、零占道建筑与树林
+	/// </summary>
+	public void RebuildStaticWorld(SimulationEngine engine)
+	{
+		foreach (Node child in _staticWorldRoot.GetChildren())
+			child.QueueFree();
+
+		_vfxManager?.ResetAll();
+
+		var layout = engine.Layout;
+
+		BuildTerrainMesh(layout);
+		BuildStaticRoadNetwork(layout);
+		BuildLayoutBuildings(layout);
+		BuildTrees(layout);
+		BuildLandmarkMarkers(layout);
+	}
+
+	private void BuildTerrainMesh(CityLayout layout)
+	{
+		const int gridN = 96;
+		float span = layout.MapSize * 1.18f;
+		float halfSpan = span * 0.5f;
+		float step = span / gridN;
+
+		var heights = new float[(gridN + 1) * (gridN + 1)];
+		var colors = new Color[(gridN + 1) * (gridN + 1)];
+
+		for (int iz = 0; iz <= gridN; iz++)
+		{
+			float wz = -halfSpan + iz * step;
+			for (int ix = 0; ix <= gridN; ix++)
+			{
+				float wx = -halfSpan + ix * step;
+				int idx = iz * (gridN + 1) + ix;
+				float h = layout.SampleTerrainHeight(wx, wz);
+				heights[idx] = h;
+				colors[idx] = PickTerrainColor(layout, wx, wz, h);
+			}
+		}
+
+		var st = new SurfaceTool();
+		st.Begin(Mesh.PrimitiveType.Triangles);
+
+		for (int iz = 0; iz < gridN; iz++)
+		{
+			float z0 = -halfSpan + iz * step;
+			float z1 = z0 + step;
+			for (int ix = 0; ix < gridN; ix++)
+			{
+				float x0 = -halfSpan + ix * step;
+				float x1 = x0 + step;
+
+				int i00 = iz * (gridN + 1) + ix;
+				int i10 = iz * (gridN + 1) + (ix + 1);
+				int i01 = (iz + 1) * (gridN + 1) + ix;
+				int i11 = (iz + 1) * (gridN + 1) + (ix + 1);
+
+				Vector3 p00 = new(x0, heights[i00], z0);
+				Vector3 p10 = new(x1, heights[i10], z0);
+				Vector3 p01 = new(x0, heights[i01], z1);
+				Vector3 p11 = new(x1, heights[i11], z1);
+
+				// 三角形 1
+				st.SetColor(colors[i00]); st.AddVertex(p00);
+				st.SetColor(colors[i10]); st.AddVertex(p10);
+				st.SetColor(colors[i11]); st.AddVertex(p11);
+
+				// 三角形 2
+				st.SetColor(colors[i00]); st.AddVertex(p00);
+				st.SetColor(colors[i11]); st.AddVertex(p11);
+				st.SetColor(colors[i01]); st.AddVertex(p01);
+			}
+		}
+
+		st.GenerateNormals();
+		var terrainMesh = st.Commit();
+
+		var terrainInstance = new MeshInstance3D
+		{
+			Name = "ProceduralTerrain",
+			Mesh = terrainMesh,
+			MaterialOverride = new StandardMaterial3D
+			{
+				VertexColorUseAsAlbedo = true,
+				Roughness = 0.94f
+			}
+		};
+		_staticWorldRoot.AddChild(terrainInstance);
+	}
+
+	private static Color PickTerrainColor(CityLayout layout, float wx, float wz, float h)
+	{
+		ZoneType zone = layout.ClassifyZone(wx, wz);
+		switch (zone)
+		{
+			case ZoneType.CentralPark:
+				return new Color(0.18f, 0.45f, 0.22f);
+			case ZoneType.UrbanCore:
+				return new Color(0.24f, 0.26f, 0.30f);
+			case ZoneType.SuburbanRural:
+			{
+				// 郊区与乡村农田色块微弱起伏变化
+				int patch = ((int)MathF.Floor(wx / 48f) + (int)MathF.Floor(wz / 48f)) & 1;
+				return patch == 0
+					? new Color(0.22f, 0.40f, 0.21f)
+					: new Color(0.27f, 0.43f, 0.22f);
+			}
+			case ZoneType.Wilderness:
+			{
+				float t = Math.Clamp(h / 14f, 0f, 1f);
+				return new Color(0.32f, 0.38f, 0.21f).Lerp(new Color(0.25f, 0.33f, 0.19f), t);
+			}
+			default: // 北部山脉与避难高地
+			{
+				if (h < 13.5f) return new Color(0.17f, 0.42f, 0.24f); // 避难营地草坡
+				if (h < 28f) return new Color(0.14f, 0.30f, 0.17f);   // 山腰林带
+				if (h < 46f) return new Color(0.36f, 0.38f, 0.41f);   // 岩石峭壁
+				return new Color(0.68f, 0.72f, 0.76f);                 // 高峰积雪/灰岩
+			}
+		}
+	}
+
+	private void BuildStaticRoadNetwork(CityLayout layout)
+	{
+		var roads = layout.Roads;
+
+		// 使用 SurfaceTool 生成按 6m 细分采样真实 3D 地形高度的连续贴地道路丝带网格（仅 3 个 Mesh = 3 Draw Calls），
+		// 彻底杜绝起伏丘陵/山坡把长路段埋入地下，且环岛/弯曲外环/乡间弯道/S形盘山公路 100% 严丝合缝贴地！
+		var asphaltSt = new SurfaceTool();
+		asphaltSt.Begin(Mesh.PrimitiveType.Triangles);
+
+		var sidewalkSt = new SurfaceTool();
+		sidewalkSt.Begin(Mesh.PrimitiveType.Triangles);
+
+		var lineSt = new SurfaceTool();
+		lineSt.Begin(Mesh.PrimitiveType.Triangles);
+
+		bool hasAsphalt = false, hasSidewalk = false, hasLines = false;
+
+		for (int i = 0; i < roads.Edges.Count; i++)
+		{
+			var e = roads.Edges[i];
+			if (e.FromNodeId >= e.ToNodeId) continue;
+
+			var na = roads.Nodes[e.FromNodeId];
+			var nb = roads.Nodes[e.ToNodeId];
+			float dx = nb.X - na.X;
+			float dz = nb.Z - na.Z;
+			float len2D = MathF.Sqrt(dx * dx + dz * dz);
+			if (len2D < 0.5f) continue;
+
+			float ux = dx / len2D;
+			float uz = dz / len2D;
+			// 统一右手系右侧法向量 right = (-uz, ux) = dir.Cross(Vector3.Up)
+			float rx = -uz;
+			float rz = ux;
+
+			int segs = Math.Max(2, (int)MathF.Ceiling(len2D / 6.0f));
+			float halfRoad = e.RoadWidthMeters * 0.5f;
+			float swWidth = e.SidewalkWidthMeters;
+
+			Color surfCol = e.Type switch
+			{
+				RoadType.Arterial  => new Color(0.14f, 0.16f, 0.19f),
+				RoadType.Collector => new Color(0.17f, 0.19f, 0.22f),
+				RoadType.Rural     => new Color(0.22f, 0.24f, 0.27f),
+				_                  => new Color(0.45f, 0.36f, 0.23f) // 盘山土路
+			};
+			Color swCol = new(0.54f, 0.57f, 0.61f);
+			Color lineCol = new(0.92f, 0.74f, 0.18f);
+
+			for (int k = 0; k < segs; k++)
+			{
+				float t0 = (float)k / segs;
+				float t1 = (float)(k + 1) / segs;
+
+				float cx0 = na.X + dx * t0;
+				float cz0 = na.Z + dz * t0;
+				float cx1 = na.X + dx * t1;
+				float cz1 = na.Z + dz * t1;
+
+				float y0 = SampleCrossSectionMaxHeight(layout, cx0, cz0, rx, rz, halfRoad + swWidth) + 0.18f;
+				float y1 = SampleCrossSectionMaxHeight(layout, cx1, cz1, rx, rz, halfRoad + swWidth) + 0.18f;
+
+				// 1. 车行道主丝带
+				AppendRibbonQuad(asphaltSt, cx0, y0, cz0, cx1, y1, cz1, rx, rz, -halfRoad, halfRoad, surfCol);
+				hasAsphalt = true;
+
+				if (e.Type != RoadType.DirtTrack)
+				{
+					// 2. 左右两侧浅灰凸起人行道（高出车行道 +0.08m）
+					AppendRibbonQuad(sidewalkSt, cx0, y0 + 0.08f, cz0, cx1, y1 + 0.08f, cz1, rx, rz, halfRoad, halfRoad + swWidth, swCol);
+					AppendRibbonQuad(sidewalkSt, cx0, y0 + 0.08f, cz0, cx1, y1 + 0.08f, cz1, rx, rz, -(halfRoad + swWidth), -halfRoad, swCol);
+					hasSidewalk = true;
+
+					// 3. 双向黄色中分标线
+					float halfLine = e.Type == RoadType.Arterial ? 0.22f : 0.13f;
+					AppendRibbonQuad(lineSt, cx0, y0 + 0.04f, cz0, cx1, y1 + 0.04f, cz1, rx, rz, -halfLine, halfLine, lineCol);
+					hasLines = true;
+				}
+			}
+		}
+
+		// 4. 在每个路口节点处用 12 边形贴地圆盘无缝衔接弯道与交叉口（消除多路交汇处的 V 形豁口）
+		for (int i = 0; i < roads.Nodes.Count; i++)
+		{
+			var node = roads.Nodes[i];
+			float maxHalfW = 0f;
+			float maxSw = 0f;
+			bool paved = false;
+			for (int k = 0; k < node.OutgoingEdgeIds.Count; k++)
+			{
+				var e = roads.Edges[node.OutgoingEdgeIds[k]];
+				if (e.Type != RoadType.DirtTrack) paved = true;
+				if (e.RoadWidthMeters * 0.5f > maxHalfW) maxHalfW = e.RoadWidthMeters * 0.5f;
+				if (e.SidewalkWidthMeters > maxSw) maxSw = e.SidewalkWidthMeters;
+			}
+			if (maxHalfW < 1f) continue;
+
+			float ny = SampleCrossSectionMaxHeight(layout, node.X, node.Z, 1f, 0f, maxHalfW + maxSw) + 0.19f;
+			Color capCol = paved ? new Color(0.15f, 0.17f, 0.20f) : new Color(0.45f, 0.36f, 0.23f);
+			AppendFlatDisc(asphaltSt, node.X, ny, node.Z, maxHalfW * 1.08f, 12, capCol);
+			hasAsphalt = true;
+		}
+
+		if (hasAsphalt)
+		{
+			asphaltSt.GenerateNormals();
+			_staticWorldRoot.AddChild(new MeshInstance3D
+			{
+				Name = "TerrainFittedRoads",
+				Mesh = asphaltSt.Commit(),
+				MaterialOverride = new StandardMaterial3D { VertexColorUseAsAlbedo = true, Roughness = 0.88f }
+			});
+		}
+
+		if (hasSidewalk)
+		{
+			sidewalkSt.GenerateNormals();
+			_staticWorldRoot.AddChild(new MeshInstance3D
+			{
+				Name = "TerrainFittedSidewalks",
+				Mesh = sidewalkSt.Commit(),
+				MaterialOverride = new StandardMaterial3D { VertexColorUseAsAlbedo = true, Roughness = 0.82f }
+			});
+		}
+
+		if (hasLines)
+		{
+			lineSt.GenerateNormals();
+			_staticWorldRoot.AddChild(new MeshInstance3D
+			{
+				Name = "TerrainFittedRoadLines",
+				Mesh = lineSt.Commit(),
+				MaterialOverride = new StandardMaterial3D
+				{
+					VertexColorUseAsAlbedo = true,
+					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+				}
+			});
+		}
+	}
+
+	private static float SampleCrossSectionMaxHeight(CityLayout layout, float cx, float cz, float rx, float rz, float halfSpan)
+	{
+		float hc = layout.SampleTerrainHeight(cx, cz);
+		float hl = layout.SampleTerrainHeight(cx - rx * halfSpan, cz - rz * halfSpan);
+		float hr = layout.SampleTerrainHeight(cx + rx * halfSpan, cz + rz * halfSpan);
+		return MathF.Max(hc, MathF.Max(hl, hr));
+	}
+
+	private static void AppendRibbonQuad(
+		SurfaceTool st,
+		float cx0, float y0, float cz0,
+		float cx1, float y1, float cz1,
+		float rx, float rz,
+		float leftOff, float rightOff,
+		Color color)
+	{
+		Vector3 p0L = new(cx0 + rx * leftOff,  y0, cz0 + rz * leftOff);
+		Vector3 p0R = new(cx0 + rx * rightOff, y0, cz0 + rz * rightOff);
+		Vector3 p1L = new(cx1 + rx * leftOff,  y1, cz1 + rz * leftOff);
+		Vector3 p1R = new(cx1 + rx * rightOff, y1, cz1 + rz * rightOff);
+
+		// Godot 俯视顺时针（CW）正面朝 +Y（与 BuildTerrainMesh 严格同向）
+		st.SetColor(color); st.AddVertex(p0L);
+		st.SetColor(color); st.AddVertex(p1L);
+		st.SetColor(color); st.AddVertex(p1R);
+
+		st.SetColor(color); st.AddVertex(p0L);
+		st.SetColor(color); st.AddVertex(p1R);
+		st.SetColor(color); st.AddVertex(p0R);
+	}
+
+	private static void AppendFlatDisc(SurfaceTool st, float cx, float y, float cz, float radius, int sides, Color color)
+	{
+		Vector3 center = new(cx, y, cz);
+		for (int i = 0; i < sides; i++)
+		{
+			float a0 = i * (MathF.PI * 2f / sides);
+			float a1 = (i + 1) * (MathF.PI * 2f / sides);
+			Vector3 p0 = new(cx + MathF.Cos(a0) * radius, y, cz + MathF.Sin(a0) * radius);
+			Vector3 p1 = new(cx + MathF.Cos(a1) * radius, y, cz + MathF.Sin(a1) * radius);
+
+			st.SetColor(color); st.AddVertex(center);
+			st.SetColor(color); st.AddVertex(p0);
+			st.SetColor(color); st.AddVertex(p1);
+		}
+	}
+
+	private static Transform3D BuildAlignedSegmentFrame(Vector3 pA, Vector3 pB, Vector3 mid)
+	{
+		Vector3 dir = (pB - pA).Normalized();
+		Vector3 up = Vector3.Up;
+		if (MathF.Abs(dir.Dot(up)) > 0.99f) up = Vector3.Right;
+		// 标准右手正交基（det = +1）：+X 严格指向行驶方向右侧 right = dir.Cross(up)，-Z 指向前进方向 dir
+		Vector3 right = dir.Cross(up).Normalized();
+		Vector3 orthoUp = right.Cross(dir).Normalized();
+		return new Transform3D(new Basis(right, orthoUp, -dir), mid);
+	}
+
+	private void BuildLayoutBuildings(CityLayout layout)
+	{
+		var buildings = layout.Buildings;
+		if (buildings.Count == 0) return;
+
+		// 按类型 + 变体分桶构建 MultiMesh（所有网格已由 GlbMeshExtractor 归零底面至 Y=0，严格贴地）
+		var buckets = new Dictionary<(BuildingKind Kind, int VarIdx), List<BuildingFootprint>>();
+		var foundations = new List<BuildingFootprint>();
+
+		for (int i = 0; i < buildings.Count; i++)
+		{
+			var b = buildings[i];
+			var meshList = b.Kind switch
+			{
+				BuildingKind.Skyscraper => SkyscraperMeshes,
+				BuildingKind.Commercial => CommercialMeshes,
+				_ => SuburbBuildingMeshes
+			};
+
+			int varIdx = meshList.Count > 0 ? Math.Abs(b.VariantIndex) % meshList.Count : -1;
+			var key = (b.Kind, varIdx);
+			if (!buckets.TryGetValue(key, out var list))
+			{
+				list = new List<BuildingFootprint>(16);
+				buckets[key] = list;
+			}
+			list.Add(b);
+
+			// 郊区与北山民房额外配 1.2m 深水泥/石砌基座，双重杜绝斜坡悬空
+			if (b.Kind is BuildingKind.SuburbanHouse or BuildingKind.MountainShelter)
+				foundations.Add(b);
+		}
+
+		foreach (var kv in buckets)
+		{
+			var (kind, varIdx) = kv.Key;
+			var list = kv.Value;
+
+			var meshList = kind switch
+			{
+				BuildingKind.Skyscraper => SkyscraperMeshes,
+				BuildingKind.Commercial => CommercialMeshes,
+				_ => SuburbBuildingMeshes
+			};
+
+			if (varIdx >= 0 && varIdx < meshList.Count && meshList[varIdx] != null)
+			{
+				var mmi = CreatePool(_staticWorldRoot, $"Bld_{kind}_{varIdx}", meshList[varIdx], list.Count, useInstanceColor: false);
+				var mm = mmi.Multimesh;
+				mm.VisibleInstanceCount = list.Count;
+
+				for (int i = 0; i < list.Count; i++)
+				{
+					var b = list[i];
+					var basis = Basis.FromEuler(new Vector3(0f, b.RotationY, 0f)).Scaled(new Vector3(b.Scale, b.Scale, b.Scale));
+					mm.SetInstanceTransform(i, new Transform3D(basis, new Vector3(b.CenterX, b.BaseY, b.CenterZ)));
+				}
+			}
+			else
+			{
+				var mmi = CreatePool(_staticWorldRoot, $"BldFallback_{kind}", new BoxMesh { Size = Vector3.One }, list.Count, useInstanceColor: true);
+				var mm = mmi.Multimesh;
+				mm.VisibleInstanceCount = list.Count;
+
+				for (int i = 0; i < list.Count; i++)
+				{
+					var b = list[i];
+					float h = kind == BuildingKind.Skyscraper ? b.Scale * 2.6f : (kind == BuildingKind.Commercial ? b.Scale * 1.2f : b.Scale * 0.8f);
+					var basis = Basis.Identity.Scaled(new Vector3(b.HalfWidth * 2f, h, b.HalfDepth * 2f));
+					mm.SetInstanceTransform(i, new Transform3D(basis, new Vector3(b.CenterX, b.BaseY + h * 0.5f, b.CenterZ)));
+					mm.SetInstanceColor(i, kind == BuildingKind.Skyscraper ? new Color(0.24f, 0.30f, 0.40f) : new Color(0.38f, 0.35f, 0.32f));
+				}
+			}
+		}
+
+		// 郊区/山地斜坡防悬空地基台座（顶面与 b.BaseY 齐平，向下延伸 1.2m 扎入地形）
+		if (foundations.Count > 0)
+		{
+			const float foundationDepth = 1.2f;
+			var fMmi = CreatePool(_staticWorldRoot, "SlopeFoundations", new BoxMesh { Size = Vector3.One }, foundations.Count, useInstanceColor: true);
+			var fMm = fMmi.Multimesh;
+			fMm.VisibleInstanceCount = foundations.Count;
+
+			for (int i = 0; i < foundations.Count; i++)
+			{
+				var b = foundations[i];
+				var basis = Basis.Identity.Scaled(new Vector3(b.HalfWidth * 2.08f, foundationDepth, b.HalfDepth * 2.08f));
+				fMm.SetInstanceTransform(i, new Transform3D(basis, new Vector3(b.CenterX, b.BaseY - foundationDepth * 0.5f + 0.05f, b.CenterZ)));
+				fMm.SetInstanceColor(i, new Color(0.36f, 0.37f, 0.39f));
+			}
+		}
+	}
+
+	private void BuildTrees(CityLayout layout)
+	{
+		var trees = layout.Trees;
+		if (trees.Count == 0) return;
+
+		var largeList = new List<TreePlacement>(trees.Count);
+		var smallList = new List<TreePlacement>(trees.Count);
+		for (int i = 0; i < trees.Count; i++)
+		{
+			if (trees[i].IsLarge) largeList.Add(trees[i]);
+			else smallList.Add(trees[i]);
+		}
+
+		SpawnTreeBatch("TreesLarge", largeList, TreeLargeMesh);
+		SpawnTreeBatch("TreesSmall", smallList, TreeSmallMesh ?? TreeLargeMesh);
+	}
+
+	private void SpawnTreeBatch(string name, List<TreePlacement> list, Mesh? customMesh)
+	{
+		if (list.Count == 0) return;
+		bool isCustom = customMesh != null;
+		Mesh mesh = customMesh ?? new CylinderMesh { TopRadius = 0.05f, BottomRadius = 0.16f, Height = 0.75f, RadialSegments = 6 };
+		var mmi = CreatePool(_staticWorldRoot, name, mesh, list.Count, useInstanceColor: !isCustom);
+		var mm = mmi.Multimesh;
+		mm.VisibleInstanceCount = list.Count;
+
+		for (int i = 0; i < list.Count; i++)
+		{
+			var t = list[i];
+			var basis = Basis.FromEuler(new Vector3(0f, t.RotationY, 0f)).Scaled(new Vector3(t.Scale, t.Scale, t.Scale));
+			float yPos = isCustom ? t.Y : t.Y + t.Scale * 0.375f;
+			mm.SetInstanceTransform(i, new Transform3D(basis, new Vector3(t.X, yPos, t.Z)));
+			if (!isCustom) mm.SetInstanceColor(i, new Color(0.14f, 0.42f, 0.19f));
+		}
+	}
+
+	private void BuildLandmarkMarkers(CityLayout layout)
+	{
+		// 在商业超市（橙金）与市中心医院（青白）上方各置一个醒目地标菱形柱，便于上帝视角快速识别
+		AddLandmarkBeacon("SupermarketBeacon", layout.SupermarketPoint.X, layout.SupermarketPoint.Z, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z) + 28f, new Color(0.98f, 0.74f, 0.18f));
+		AddLandmarkBeacon("HospitalBeacon", layout.HospitalPoint.X, layout.HospitalPoint.Z, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z) + 28f, new Color(0.20f, 0.88f, 0.78f));
+	}
+
+	private void AddLandmarkBeacon(string name, float x, float z, float y, Color color)
+	{
+		var beacon = new MeshInstance3D
+		{
+			Name = name,
+			Position = new Vector3(x, y, z),
+			Mesh = new SphereMesh { Radius = 2.4f, RadialSegments = 10, Rings = 6 },
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = color,
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			}
+		};
+		_staticWorldRoot.AddChild(beacon);
+	}
+
+	public void SyncDynamicWorld(SimulationEngine engine, int selectedNpcId, float deltaSec)
+	{
+		_clock += deltaSec;
+		SyncRoadHeatmap(engine.Layout);
+		SyncVehicles(engine.Vehicles, engine.Layout);
+		SyncKolMarkers(engine);
+		_vfxManager.Sync(engine, deltaSec);
+
+		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
+		{
+			var sel = engine.Agents[selectedNpcId];
+			float y = engine.Layout.SampleTerrainHeight(sel.X, sel.Z);
+			float pulse = 1.0f + Mathf.Sin(_clock * 6f) * 0.15f;
+			_selectionRing.Visible = true;
+			_selectionRing.Position = new Vector3(sel.X, y + 0.35f, sel.Z);
+			_selectionRing.Scale = new Vector3(pulse, 1f, pulse);
+		}
+		else
+		{
+			_selectionRing.Visible = false;
+		}
+	}
+
+	/// <summary>
+	/// 供上帝控制台或快捷测试在指定坐标立刻引爆一发震撼 3D 爆炸并引燃局部街区火势
+	/// </summary>
+	public void TriggerManualExplosion(SimulationEngine engine, float worldX, float worldZ, bool orbitalBeam = false)
+	{
+		float gy = engine.Layout.SampleTerrainHeight(worldX, worldZ);
+		_vfxManager.SpawnVisualEvent(
+			orbitalBeam ? DisasterVfxType.OrbitalBeam : DisasterVfxType.BombExplosion,
+			worldX, worldZ, gy, radius: 26f);
+
+		int idx = engine.Grid.ToCellIndex(worldX, worldZ);
+		engine.Grid.FireIntensity[idx] = MathF.Max(engine.Grid.FireIntensity[idx], 0.88f);
+		engine.Grid.SmokeDensity[idx] = MathF.Max(engine.Grid.SmokeDensity[idx], 0.72f);
+	}
+
+	private void SyncRoadHeatmap(CityLayout layout)
+	{
+		var roads = layout.Roads;
+		var mm = _roadHeatmapMmi.Multimesh;
+		int idx = 0;
+
+		for (int i = 0; i < roads.Edges.Count && idx < mm.InstanceCount; i++)
+		{
+			var e = roads.Edges[i];
+			bool severe = e.Integrity <= 0.05f || e.IsDeadlocked || e.CongestionRatio > 0.75f;
+			if (!ShowFullRoadHeatmap && !severe) continue;
+
+			var na = roads.Nodes[e.FromNodeId];
+			var nb = roads.Nodes[e.ToNodeId];
+			float yA = layout.SampleTerrainHeight(na.X, na.Z);
+			float yB = layout.SampleTerrainHeight(nb.X, nb.Z);
+
+			// 按单向边右偏半幅，热力图可精准区分“北行堵死、南行畅通”的方向性拥堵！
+			Vector3 pA = new(na.X, yA + 0.32f, na.Z);
+			Vector3 pB = new(nb.X, yB + 0.32f, nb.Z);
+			Vector3 mid = (pA + pB) * 0.5f;
+			float len = MathF.Max(1f, (pB - pA).Length());
+
+			Transform3D frame = BuildAlignedSegmentFrame(pA, pB, mid);
+			Vector3 right = frame.Basis.X.Normalized();
+			float offset = e.Type == RoadType.DirtTrack ? 0f : e.RoadWidthMeters * 0.25f;
+			float stripWidth = e.Type == RoadType.DirtTrack ? e.RoadWidthMeters * 0.75f : e.RoadWidthMeters * 0.42f;
+
+			Basis basis = frame.Basis.Scaled(new Vector3(stripWidth, 1f, len));
+			mm.SetInstanceTransform(idx, new Transform3D(basis, mid + right * offset));
+
+			Color col = e.Integrity <= 0.05f
+				? new Color(0.25f, 0.05f, 0.38f)
+				: e.IsDeadlocked
+					? new Color(0.82f, 0.08f, 0.48f)
+					: e.CongestionRatio > 0.90f
+						? new Color(0.96f, 0.22f, 0.20f)
+						: e.CongestionRatio > 0.45f
+							? new Color(0.98f, 0.74f, 0.14f)
+							: new Color(0.16f, 0.76f, 0.48f);
+
+			mm.SetInstanceColor(idx++, col);
+		}
+
+		mm.VisibleInstanceCount = idx;
+	}
+
+	private void SyncVehicles(IReadOnlyList<VehicleAgent> vehicles, CityLayout layout)
+	{
+		var roads = layout.Roads;
+		var counters = new Dictionary<VehicleType, int>
+		{
+			[VehicleType.PrivateCar] = 0,
+			[VehicleType.EvacuationBus] = 0,
+			[VehicleType.EmergencyRescue] = 0,
+			[VehicleType.OffRoad] = 0
+		};
+
+		float yawOffsetRad = Mathf.DegToRad(VehicleYawOffsetDeg);
+
+		for (int i = 0; i < vehicles.Count; i++)
+		{
+			var v = vehicles[i];
+			if (!_vehiclePools.TryGetValue(v.Type, out var pool)) continue;
+			var mm = pool.Mmi.Multimesh;
+			int idx = counters[v.Type];
+			if (idx >= mm.InstanceCount) continue;
+
+			float yaw = Mathf.Atan2(v.HeadingX, v.HeadingZ) + yawOffsetRad;
+			// 按车辆前后 2.2m 处真实地形高度差计算局部坡度俯仰角，确保爬弯道山路严丝合缝贴地
+			float aheadY = layout.SampleTerrainHeight(v.X + v.HeadingX * 2.2f, v.Z + v.HeadingZ * 2.2f);
+			float behindY = layout.SampleTerrainHeight(v.X - v.HeadingX * 2.2f, v.Z - v.HeadingZ * 2.2f);
+			float pitch = -Mathf.Atan2(aheadY - behindY, 4.4f);
+
+			float abandonTwist = v.IsAbandoned ? 0.34f : 0f;
+			float groundY = layout.SampleTerrainHeight(v.X, v.Z);
+			// 对齐贴地丝带路面高度 (+0.20m)，车轮 100% 稳踩可见道路
+			float yPos = pool.IsCustom ? groundY + 0.20f : groundY + 0.92f;
+
+			var basis = Basis.FromEuler(new Vector3(pitch, yaw + abandonTwist, v.IsAbandoned ? 0.05f : 0f))
+							 .Scaled(pool.ScaleVec);
+			mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(v.X, yPos, v.Z)));
+
+			if (!pool.IsCustom)
+			{
+				Color col = v.IsAbandoned ? new Color(0.32f, 0.35f, 0.40f) : v.Type switch
+				{
+					VehicleType.EvacuationBus   => new Color(0.22f, 0.74f, 0.97f),
+					VehicleType.EmergencyRescue => new Color(0.95f, 0.22f, 0.22f),
+					VehicleType.OffRoad         => new Color(0.32f, 0.78f, 0.42f),
+					_                           => new Color(0.92f, 0.78f, 0.28f)
+				};
+				mm.SetInstanceColor(idx, col);
+			}
+
+			counters[v.Type] = idx + 1;
+		}
+
+		foreach (var kv in _vehiclePools)
+			kv.Value.Mmi.Multimesh.VisibleInstanceCount = counters[kv.Key];
+	}
+
+	private void SyncKolMarkers(SimulationEngine engine)
+	{
+		var beaconMm = _kolBeaconMmi.Multimesh;
+		var auraMm = _kolAuraMmi.Multimesh;
+		var agents = engine.Agents;
+		var layout = engine.Layout;
+		int idx = 0;
+
+		for (int i = 0; i < agents.Count && idx < beaconMm.InstanceCount; i++)
+		{
+			var a = agents[i];
+			if (!a.IsAlive || !a.IsKol) continue;
+
+			float gy = layout.SampleTerrainHeight(a.X, a.Z);
+			float hover = 3.8f + Mathf.Sin(_clock * 4.0f + i) * 0.45f;
+			float spin = _clock * 2.1f + i * 0.8f;
+
+			Color col = a.IsPlayerAppointedKol
+				? new Color(0.78f, 0.28f, 1.0f) // 玩家册封自定义思想：霓虹紫金
+				: a.Ideology switch
+				{
+					KolIdeology.OrderlyEvacuation => new Color(0.15f, 0.82f, 1.0f), // 秩序撤离派：青蓝
+					KolIdeology.FortifyAndHoard   => new Color(0.98f, 0.72f, 0.16f), // 囤货固守派：琥珀金
+					KolIdeology.Denialist         => new Color(0.88f, 0.92f, 0.98f), // 否认辟谣派：银白
+					KolIdeology.AnarchistLooter   => new Color(0.96f, 0.18f, 0.24f), // 末日掠夺派：猩红
+					_                             => new Color(0.6f, 0.8f, 1.0f)
+				};
+
+			// 头顶旋转菱形信标（随追随人数微微变大）
+			float bScale = 1.0f + MathF.Min(0.75f, a.FollowerCount * 0.015f);
+			var beaconBasis = Basis.FromEuler(new Vector3(Mathf.Pi, spin, 0f)).Scaled(new Vector3(bScale, bScale, bScale));
+			beaconMm.SetInstanceTransform(idx, new Transform3D(beaconBasis, new Vector3(a.X, gy + hover, a.Z)));
+			beaconMm.SetInstanceColor(idx, col);
+
+			// 脚下派系布道影响圈（半径随影响力脉动展示）
+			float pulse = 0.92f + 0.08f * Mathf.Sin(_clock * 2.5f + i);
+			float auraR = MathF.Min(55f, a.KolInfluenceRadius * 0.45f) * pulse;
+			var auraBasis = Basis.Identity.Scaled(new Vector3(auraR, 1.2f, auraR));
+			auraMm.SetInstanceTransform(idx, new Transform3D(auraBasis, new Vector3(a.X, gy + 0.42f, a.Z)));
+			auraMm.SetInstanceColor(idx, col);
+
+			idx++;
+		}
+
+		beaconMm.VisibleInstanceCount = idx;
+		auraMm.VisibleInstanceCount = idx;
+	}
+}

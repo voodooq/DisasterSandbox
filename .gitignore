@@ -1,0 +1,64 @@
+# ================================
+# .NET / Visual Studio / Rider 构建与临时文件
+# ================================
+bin/
+obj/
+.vs/
+.vscode/
+.idea/
+TestResults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.tmp
+*.log
+*.nupkg
+
+# ================================
+# Godot 4 引擎缓存与导入文件
+# ================================
+.godot/
+*.import
+*.translation
+export_presets.cfg
+
+# 本地 Godot NuGet 离线包路径配置（含本机相对路径，克隆后按 nuget.config.example 自行配置）
+Engine.Presentation/nuget.config
+
+# ================================
+# 隐私与密钥保护（严禁提交任何 API Key 或本地凭据）
+# ================================
+.env
+.env.*
+!.env.example
+*.env.local
+secrets.json
+*credentials*
+*.key
+*.pem
+
+# ================================
+# 第三方 3D 模型 / 皮肤包（Kenney CC0 等需用户自行下载）
+# 仅保留目录说明与占位文件，避免仓库臃肿与版权/再分发问题
+# ================================
+Engine.Presentation/Assets/Models/**/*.glb
+Engine.Presentation/Assets/Models/**/*.gltf
+Engine.Presentation/Assets/Models/**/*.fbx
+Engine.Presentation/Assets/Models/**/*.obj
+Engine.Presentation/Assets/Models/**/*.mtl
+Engine.Presentation/Assets/Models/**/*.bin
+Engine.Presentation/Assets/Models/**/*.res
+Engine.Presentation/Assets/Models/**/*.tres
+Engine.Presentation/Assets/Models/**/*.scn
+Engine.Presentation/Assets/Models/**/*.tscn
+Engine.Presentation/Assets/Models/**/*.png
+Engine.Presentation/Assets/Models/**/*.jpg
+Engine.Presentation/Assets/Models/**/*.jpeg
+Engine.Presentation/Assets/Models/**/*.webp
+Engine.Presentation/Assets/Models/**/Textures/
+!Engine.Presentation/Assets/Models/README.md
+!Engine.Presentation/Assets/Models/**/.gitkeep
+
+# 内部早期草稿（不纳入开源仓库）
+WEEK1_PLAN.md

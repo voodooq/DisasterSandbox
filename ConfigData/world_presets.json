@@ -1,0 +1,28 @@
+{
+  "presets": {
+    "SmallTown": {
+      "mapSizeMeters": 500,
+      "gridResolution": 25,
+      "populationCount": 300,
+      "vehicleCount": 60,
+      "countdownHours": 24,
+      "postDisasterHours": 24
+    },
+    "MediumCity": {
+      "mapSizeMeters": 1500,
+      "gridResolution": 60,
+      "populationCount": 1000,
+      "vehicleCount": 200,
+      "countdownHours": 24,
+      "postDisasterHours": 24
+    },
+    "LargeMetropolis": {
+      "mapSizeMeters": 3000,
+      "gridResolution": 100,
+      "populationCount": 3000,
+      "vehicleCount": 600,
+      "countdownHours": 24,
+      "postDisasterHours": 24
+    }
+  }
+}
