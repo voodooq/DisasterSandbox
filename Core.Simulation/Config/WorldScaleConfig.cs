@@ -27,6 +27,35 @@ public sealed class WorldScaleConfig
     /// 每局自动涌现的最大 KOL 数量上限（可配置，默认不超过 5 人）
     /// </summary>
     public int MaxKols { get; set; } = 5;
+    /// <summary>
+    /// 纯 AI 独立人格模式：彻底关闭 Utility AI 数学公式、概率洗脑与随机外交，
+    /// 每一位 NPC 的人格、行动选择、KOL 崛起、站队追随、外交权谋与武器发明 100% 由 AI 大脑亲自生成！
+    /// </summary>
+    public bool PureAiMode { get; set; } = false;
+
+    /// <summary>
+    /// 创建全员独立真 AI 人格小镇配置（默认 50 位独立灵魂，适配本地 Qwen4-35B-A3B 全员公平轮询）
+    /// </summary>
+    public static WorldScaleConfig CreatePureAiTown(int populationCount = 50, int seed = 42, int maxKols = 5)
+    {
+        int pop = Math.Clamp(populationCount, 12, 80);
+        int vehicles = Math.Clamp((int)MathF.Round(pop * 0.48f), 8, 36);
+        return new WorldScaleConfig
+        {
+            Preset = WorldPreset.SmallTown,
+            Seed = seed,
+            MapSizeMeters = 580f,
+            PopulationCount = pop,
+            VehicleCount = vehicles,
+            SpatialBucketSize = 20f,
+            GridResolution = 24,
+            NavigationResolution = 96,
+            CountdownHours = 24f,
+            PostDisasterHours = 16f,
+            MaxKols = Math.Clamp(maxKols, 1, 15),
+            PureAiMode = true
+        };
+    }
 
     public static WorldScaleConfig FromPreset(WorldPreset preset, int seed = 42, int maxKols = 5) => preset switch
     {

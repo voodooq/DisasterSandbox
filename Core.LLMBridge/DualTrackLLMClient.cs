@@ -170,24 +170,19 @@ public sealed class DualTrackLLMClient : IDisposable
                     id = n.Id,
                     name = n.Name,
                     occupation = n.Occupation,
-                    traits = new
-                    {
-                        risk = MathF.Round(n.Traits.RiskAversion, 2),
-                        altruism = MathF.Round(n.Traits.Altruism, 2),
-                        skeptic = MathF.Round(n.Traits.Skepticism, 2),
-                        conform = MathF.Round(n.Traits.Conformity, 2)
-                    },
+                    persona = n.PersonaBio,
                     isKol = n.IsKol,
                     doctrine = n.IsKol ? (!string.IsNullOrWhiteSpace(n.CustomDoctrineName) ? n.CustomDoctrineName : n.Ideology.ToString()) : string.Empty,
                     manifesto = n.IsKol ? n.KolManifesto : string.Empty,
+                    followingKolId = n.FollowingKolId ?? -1,
                     followers = n.FollowerCount,
                     factionSupplies = MathF.Round(n.FactionSupplies, 1),
                     alliedKolId = n.AlliedKolId,
                     equippedTool = n.EquippedTool?.Name ?? string.Empty,
                     suppliesDays = MathF.Round(n.SuppliesDays, 1),
+                    health = MathF.Round(n.Health, 2),
+                    inSafeZone = n.InSafeZone,
                     action = n.CurrentAction.ToString(),
-                    panic = MathF.Round(n.Panic, 2),
-                    belief = MathF.Round(n.DisasterConfidence, 2),
                     memories = mems
                 };
             }
@@ -202,11 +197,14 @@ public sealed class DualTrackLLMClient : IDisposable
             });
 
             const string sysPrompt =
-                "你是多模态高智商灾难沙盒AI大脑。1)严格贴合每位NPC的occupation职业、traits性格与处境发言；若附带现场3D画面截图，结合亲眼看到的火势/堵车/人群细节写入visualNote并融入发言；" +
-                "2)阅读recentChats积极交流互动：可针对某位KOL或市民的喊话进行反驳/附和/求救/挑衅，填replyToId为其speakerId，并为每条发言配一个最传神的图片表情sticker(从fire_panic,salute_rally,skeptic_eye,angry_fight,craft_idea,medic_heart,hungry_cry,ally_shake,knife_betray,car_go,sos_help,skull_danger中任选其一)；" +
-                "3)若isKol=true，可结合职业性格自由原创主张doctrineName(<=12字)与manifesto(<=24字)，并依activeKols决定diplomacy(action:ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；" +
-                "4)不限道具种类！若equippedTool为空且遇危机，NPC可自发构思发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,fire/medical/combat/shield/mobility五项0~1效应)。" +
-                "仅输出严格JSON:{\"decisions\":[{\"id\":0,\"replyToId\":-1,\"sticker\":\"salute_rally\",\"visualNote\":\"\",\"speech\":\"<=22字中文发言\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}";
+                "你是全员独立AI人格灾难沙盒大脑。每个NPC都是完全独立思考的人，无任何预设剧本，一切灾难选择全由你为他独立生成！" +
+                "1)若persona为空，先结合其name与occupation原创一句鲜明独立人格persona(<=26字，含性格/执念/软肋)；若已有persona则严格保持其一贯人格；" +
+                "2)必须由你亲自决定chosenAction(七选一:LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger)与targetIntent(north_camp/supermarket/hospital/follow_kol/stay/roam)；若附带3D现场截图，把目击细节写入visualNote并影响决策；" +
+                "3)KOL完全自主崛起与站队：若isKol=false且有领袖欲可在activeKols未满时设becomeKol=true并自创doctrineName(<=12字)与manifesto(<=24字)；若不建派，可依activeKols与recentChats亲自选followKolId(某KOL的id，-1表示独立/叛逃，-2保持现状)；" +
+                "4)积极互动：阅读recentChats可填replyToId回复某人，配一张图片表情sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger)；" +
+                "5)若isKol=true，可依activeKols自主决定diplomacy(ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；" +
+                "6)不限道具类型！若equippedTool为空且遇危机，NPC可自发发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,fire/medical/combat/shield/mobility五项0~1效应)。" +
+                "仅输出严格JSON:{\"decisions\":[{\"id\":0,\"persona\":\"\",\"chosenAction\":\"Evacuate\",\"targetIntent\":\"north_camp\",\"becomeKol\":false,\"followKolId\":-2,\"replyToId\":-1,\"sticker\":\"salute_rally\",\"visualNote\":\"\",\"speech\":\"<=22字中文发言\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -224,8 +222,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 return JsonSerializer.Serialize(new
                 {
                     model = ep.Model,
-                    temperature = 0.62,
-                    max_tokens = 1050,
+                    temperature = 0.65,
+                    max_tokens = 1400,
                     response_format = new { type = "json_object" },
                     messages = new object[]
                     {
@@ -420,6 +418,30 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            // 解析纯 AI 独立人格与直接自主决策字段（persona / chosenAction / targetIntent / becomeKol / followKolId）
+            string? proposedPersona = item.TryGetProperty("persona", out var psEl) && psEl.ValueKind == JsonValueKind.String
+                ? (psEl.GetString() ?? string.Empty).Trim()
+                : null;
+            if (string.IsNullOrWhiteSpace(proposedPersona)) proposedPersona = null;
+
+            ActionType? chosenAction = null;
+            if (item.TryGetProperty("chosenAction", out var caEl) && caEl.ValueKind == JsonValueKind.String)
+            {
+                string caStr = (caEl.GetString() ?? string.Empty).Trim();
+                if (Enum.TryParse<ActionType>(caStr, ignoreCase: true, out var parsedAct) && parsedAct != ActionType.Dead)
+                    chosenAction = parsedAct;
+            }
+
+            string targetIntent = item.TryGetProperty("targetIntent", out var tiEl) && tiEl.ValueKind == JsonValueKind.String
+                ? (tiEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                : string.Empty;
+
+            bool wantBecomeKol = item.TryGetProperty("becomeKol", out var bkEl) && bkEl.ValueKind == JsonValueKind.True;
+
+            int? wantFollowKolId = null;
+            if (TryGetInt(item, "followKolId", out int fkId) && fkId >= -1 && fkId != id)
+                wantFollowKolId = fkId;
+
             // 解析 @回复对象、图片表情贴纸与视觉观察记录
             int? replyToId = null;
             if (TryGetInt(item, "replyToId", out int rId) && rId >= 0 && rId != id)
@@ -445,6 +467,11 @@ public sealed class DualTrackLLMClient : IDisposable
                 InnerMonologue = monologue,
                 BroadcastConfidence = broadcastConf,
                 ActionBiases = biases,
+                ProposedPersona = proposedPersona,
+                ChosenAction = chosenAction,
+                TargetIntent = targetIntent,
+                WantBecomeKol = wantBecomeKol,
+                WantFollowKolId = wantFollowKolId,
                 ProposedDoctrineName = proposedDoctrine,
                 ProposedManifesto = proposedManifesto,
                 InventedTool = inventedTool,

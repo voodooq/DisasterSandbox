@@ -134,7 +134,15 @@ public sealed class LLMDirective
     public float BroadcastConfidence { get; init; }
     public Dictionary<ActionType, float> ActionBiases { get; init; } = new();
 
-    // 开放式 AI 自主演化扩展字段：自由创派主张、自由发明工具、自主外交权谋、@回复互动、图片表情与视觉观察
+    // 开放式 AI 自主演化扩展字段：自由创派主张、自由发明工具、自主外交权谋、@回复互动、图片表情、视觉观察与纯AI直接决策
+    public string? ProposedPersona { get; init; }
+    public ActionType? ChosenAction { get; init; }
+    public string TargetIntent { get; init; } = string.Empty;
+    public bool WantBecomeKol { get; init; }
+    /// <summary>
+    /// AI 自主决定站队：null 表示保持不变，-1 表示脱离阵营独立，>=0 表示自主追随指定 KOL ID
+    /// </summary>
+    public int? WantFollowKolId { get; init; }
     public string? ProposedDoctrineName { get; init; }
     public string? ProposedManifesto { get; init; }
     public CraftedTool? InventedTool { get; init; }
@@ -153,6 +161,18 @@ public sealed class NPCAgent
     /// 细粒度中文社会职业身份（如“急诊科医生”“外卖骑手”“自媒体博主”“超市老板”）
     /// </summary>
     public string Occupation { get; init; } = "市民";
+    /// <summary>
+    /// 由大模型为该 NPC 独立生成的专属灵魂人格档案（性格、执念、价值观与处事风格，贯穿全剧）
+    /// </summary>
+    public string PersonaBio { get; set; } = string.Empty;
+    /// <summary>
+    /// 累计由真实 AI 大脑亲自做出的独立决策次数（纯 AI 模式下用于直观追踪每个灵魂的思考活跃度）
+    /// </summary>
+    public int AiDecisionCount { get; set; }
+    /// <summary>
+    /// AI 亲定的目的地意图（north_camp / supermarket / hospital / home / follow_kol / stay / roam）
+    /// </summary>
+    public string AiTargetIntent { get; set; } = string.Empty;
 
     public float X { get; set; }
     public float Z { get; set; }

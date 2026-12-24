@@ -411,6 +411,64 @@ public sealed class EndgameAndDiplomacyTests
         Assert.Equal("看到路口冒黑烟", dir.VisualObservation);
     }
 
+    [Fact]
+    public void PureAiMode_DisablesFormulaActionsAndAutoKols_OnlyObeysAiDirectDecisions()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 50, seed: 7001, maxKols: 5);
+        Assert.True(cfg.PureAiMode);
+        Assert.Equal(50, cfg.PopulationCount);
+
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+        Assert.Equal(0, engine.Agents.Count(a => a.IsKol));
+
+        // 即使提高灾难确信度并推进 30 秒，纯 AI 模式下绝不触发 Utility 公式偷偷改动作，也不由系统强刷 KOL
+        engine.Agents[0].DisasterConfidence = 0.95f;
+        engine.Agents[1].DisasterConfidence = 0.95f;
+        for (int i = 0; i < 30; i++)
+            engine.Step(dtSec: 1.0f);
+
+        Assert.Equal(0, engine.Agents.Count(a => a.IsKol));
+        Assert.Equal(ActionType.LiveNormally, engine.Agents[0].CurrentAction);
+        Assert.Equal(ActionType.LiveNormally, engine.Agents[1].CurrentAction);
+
+        // 只有由 AI 亲自拍板后才改变动作、自主崛起 KOL 与自主站队
+        engine.ApplyAiActionDecision(engine.Agents[0], ActionType.FortifyShelter, "stay");
+        Assert.Equal(ActionType.FortifyShelter, engine.Agents[0].CurrentAction);
+        Assert.Equal(1, engine.Agents[0].AiDecisionCount);
+
+        Assert.True(engine.Kols.TryPromoteByAiWill(engine.Agents[0], "星火自救公社", "人人出力共渡难关！", null, engine.Agents, engine.ElapsedSimHours, engine.Grid));
+        Assert.True(engine.Agents[0].IsKol);
+        Assert.Equal("星火自救公社", KolSystem.GetKolDoctrineTitle(engine.Agents[0]));
+
+        Assert.True(engine.Kols.ApplyAiFollowChoice(engine.Agents[1], engine.Agents[0].Id, engine.Agents, engine.ElapsedSimHours));
+        Assert.Equal(engine.Agents[0].Id, engine.Agents[1].FollowingKolId);
+    }
+
+    [Fact]
+    public void PureAiMode_ParsesPersonaChosenActionBecomeKolAndFollowChoice()
+    {
+        const string json = """
+        {
+          "choices": [{
+            "message": {
+              "content": "{\"decisions\":[{\"id\":7,\"persona\":\"果断执拗的急诊大夫，宁可冒险也要救下路边伤员\",\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"hospital\",\"becomeKol\":true,\"followKolId\":-2,\"doctrineName\":\"医院红十字防线\",\"manifesto\":\"伤员都来医院集合！\",\"speech\":\"所有人跟我回医院抢救物资！\",\"monologue\":\"不能丢下病房里的急救药\",\"sticker\":\"medic_heart\"}]}"
+            }
+          }]
+        }
+        """;
+
+        var map = new Dictionary<int, LLMDirective>();
+        Core.LLMBridge.DualTrackLLMClient.ParseCompletionJson(json, 3.0f, map);
+
+        Assert.True(map.TryGetValue(7, out var dir));
+        Assert.Contains("急诊大夫", dir!.ProposedPersona);
+        Assert.Equal(ActionType.HelpOthers, dir.ChosenAction);
+        Assert.Equal("hospital", dir.TargetIntent);
+        Assert.True(dir.WantBecomeKol);
+        Assert.Null(dir.WantFollowKolId); // -2 表示维持现状不改变
+        Assert.Equal("医院红十字防线", dir.ProposedDoctrineName);
+    }
+
     private sealed class VisionFallbackMockHandler : System.Net.Http.HttpMessageHandler
     {
         private readonly Func<System.Net.Http.HttpRequestMessage, Task<System.Net.Http.HttpResponseMessage>> _fn;

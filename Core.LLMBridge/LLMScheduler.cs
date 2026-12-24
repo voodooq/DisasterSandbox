@@ -85,7 +85,9 @@ public sealed class LLMScheduler : IDisposable
     private double _clockSec;
     private float _p1ScanTimerSec;
     private float _p2ScanTimerSec;
+    private float _roundRobinTimerSec;
     private int _p1Cursor;
+    private int _roundRobinCursor;
     private int _deliveredCount;
 
     public int DeliveredCount => _deliveredCount;
@@ -110,7 +112,9 @@ public sealed class LLMScheduler : IDisposable
         _clockSec = 0;
         _p1ScanTimerSec = 0;
         _p2ScanTimerSec = 0;
+        _roundRobinTimerSec = 0;
         _p1Cursor = 0;
+        _roundRobinCursor = 0;
         _deliveredCount = 0;
 
         int n = Math.Min(engine.Agents.Count, _lastConfidenceSnapshot.Length);
@@ -168,20 +172,33 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 2. 低频省钱扫描 P1 关键角色与活跃 KOL（每 11 秒扫描一次）
-        _p1ScanTimerSec += deltaSec;
-        if (_p1ScanTimerSec >= 11.0f)
+        if (engine.Config.PureAiMode)
         {
-            _p1ScanTimerSec = 0f;
-            ScanKeyRoles(engine);
+            // 纯 AI 独立人格模式：全员公平连续轮询！让全城 50 位独立灵魂人人平等地持续由大模型思考做决定
+            _roundRobinTimerSec += deltaSec;
+            if (_roundRobinTimerSec >= 1.2f && Gate.PendingCount < 6)
+            {
+                _roundRobinTimerSec = 0f;
+                ScanPureAiRoundRobin(engine);
+            }
         }
-
-        // 3. 低频省钱扫描 P2 重大事件市民（每 9 秒扫描一次）
-        _p2ScanTimerSec += deltaSec;
-        if (_p2ScanTimerSec >= 9.0f)
+        else
         {
-            _p2ScanTimerSec = 0f;
-            ScanEventCitizens(engine);
+            // 2. 低频省钱扫描 P1 关键角色与活跃 KOL（每 11 秒扫描一次）
+            _p1ScanTimerSec += deltaSec;
+            if (_p1ScanTimerSec >= 11.0f)
+            {
+                _p1ScanTimerSec = 0f;
+                ScanKeyRoles(engine);
+            }
+
+            // 3. 低频省钱扫描 P2 重大事件市民（每 9 秒扫描一次）
+            _p2ScanTimerSec += deltaSec;
+            if (_p2ScanTimerSec >= 9.0f)
+            {
+                _p2ScanTimerSec = 0f;
+                ScanEventCitizens(engine);
+            }
         }
 
         // 4. 询问 TriggerGate 是否放行下一批（4~6 人，或含 P0 立即放行）
@@ -202,11 +219,13 @@ public sealed class LLMScheduler : IDisposable
                 Name = src.Name,
                 Role = src.Role,
                 Occupation = src.Occupation,
+                PersonaBio = src.PersonaBio,
                 IsKol = src.IsKol,
                 IsPlayerAppointedKol = src.IsPlayerAppointedKol,
                 Ideology = src.Ideology,
                 CustomDoctrineName = src.CustomDoctrineName,
                 KolManifesto = src.KolManifesto,
+                FollowingKolId = src.FollowingKolId,
                 FollowerCount = src.FollowerCount,
                 FactionSupplies = src.FactionSupplies,
                 AlliedKolId = src.AlliedKolId,
@@ -342,10 +361,40 @@ public sealed class LLMScheduler : IDisposable
             npc.ActionLockTimer = MathF.Min(npc.ActionLockTimer, 0.5f);
             _deliveredCount++;
 
+            if (!string.IsNullOrWhiteSpace(item.Directive.ProposedPersona) && string.IsNullOrWhiteSpace(npc.PersonaBio))
+                npc.PersonaBio = item.Directive.ProposedPersona;
+
             if (!string.IsNullOrWhiteSpace(item.Directive.InnerMonologue))
                 npc.PushMemory(engine.ElapsedSimHours, $"[思考] {item.Directive.InnerMonologue}", 0.7f);
             if (!string.IsNullOrWhiteSpace(item.Directive.VisualObservation))
                 npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
+
+            // 0. 纯 AI 直接行动执行：由该 NPC 自己的大模型亲口拍板动作与去向（零数学公式干涉！）
+            if (item.Directive.ChosenAction is ActionType aiChosen)
+            {
+                engine.ApplyAiActionDecision(npc, aiChosen, item.Directive.TargetIntent);
+            }
+            else if (engine.Config.PureAiMode)
+            {
+                npc.AiDecisionCount++;
+            }
+
+            // 0.5 纯 AI 模式下由 NPC 自己决定是否站出来成为 KOL，或自己决定追随哪位 KOL / 独立
+            if (item.Directive.WantBecomeKol && !npc.IsKol)
+            {
+                engine.Kols.TryPromoteByAiWill(
+                    npc,
+                    item.Directive.ProposedDoctrineName,
+                    item.Directive.ProposedManifesto,
+                    item.Directive.ActionBiases,
+                    engine.Agents,
+                    engine.ElapsedSimHours,
+                    engine.Grid);
+            }
+            else if (!npc.IsKol && item.Directive.WantFollowKolId is int desiredKol)
+            {
+                engine.Kols.ApplyAiFollowChoice(npc, desiredKol, engine.Agents, engine.ElapsedSimHours);
+            }
 
             // 1. 开放式 KOL 原创主张与行动偏置应用（不限死 4 派系，由大模型结合职业与性格自由演化！）
             if (npc.IsKol && !npc.IsPlayerAppointedKol &&
@@ -464,6 +513,54 @@ public sealed class LLMScheduler : IDisposable
             {
                 BeliefPropagator.ApplyMessage(other, InfoSourceType.SocialChat, claimedConfidence, engine.ElapsedSimHours, trust);
             }
+        }
+    }
+
+    /// <summary>
+    /// 纯 AI 独立人格全员轮询调度：优先唤醒尚未初次觉醒的灵魂，并让处于火海/断粮危机中的 NPC 立即插队思考
+    /// </summary>
+    private void ScanPureAiRoundRobin(SimulationEngine engine)
+    {
+        var agents = engine.Agents;
+        int count = agents.Count;
+        if (count == 0) return;
+
+        int queued = 0;
+
+        // 1. 优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（最快速度让全城 50 人全部苏醒）
+        for (int i = 0; i < count && queued < 4; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || a.AiDecisionCount > 0) continue;
+            if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "首次独立人格觉醒与抉择", _clockSec, bypassCooldown: true))
+                queued++;
+        }
+        if (queued >= 4) return;
+
+        // 2. 危机插队：脚下着火或断粮的灵魂优先重新思考自救
+        for (int i = 0; i < count && queued < 4; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive) continue;
+            float hazard = engine.Grid.SampleHazardAt(a.X, a.Z);
+            if (hazard > 0.16f || a.SuppliesDays < 0.65f)
+            {
+                if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, hazard > 0.16f ? "身陷火海/险境自主决策" : "面临断粮自主决策", _clockSec))
+                    queued++;
+            }
+        }
+        if (queued >= 4) return;
+
+        // 3. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考
+        int scanned = 0;
+        while (scanned < count && queued < 4)
+        {
+            var a = agents[_roundRobinCursor % count];
+            _roundRobinCursor = (_roundRobinCursor + 1) % count;
+            scanned++;
+            if (!a.IsAlive) continue;
+            if (Gate.Enqueue(a.Id, a.IsKol ? TriggerPriority.P1_KeyRole : TriggerPriority.P2_EventCitizen, "独立人格持续思考", _clockSec))
+                queued++;
         }
     }
 
@@ -715,6 +812,30 @@ public sealed class LLMScheduler : IDisposable
             : npc.Panic > 0.65f ? "fire_panic"
             : npc.IsKol ? "salute_rally" : "sos_help";
 
+        ActionType demoAction = npc.InSafeZone ? ActionType.HelpOthers
+            : npc.Traits.Skepticism > 0.65f && npc.DisasterConfidence < 0.5f ? ActionType.LiveNormally
+            : npc.Traits.Altruism < 0.28f && npc.Panic > 0.45f ? ActionType.LootSupplies
+            : (npc.DisasterConfidence >= 0.45f || npc.Traits.RiskAversion > 0.60f) ? ActionType.Evacuate
+            : ActionType.HoardSupplies;
+
+        string demoIntent = demoAction switch
+        {
+            ActionType.Evacuate or ActionType.FleeDanger => "north_camp",
+            ActionType.HoardSupplies or ActionType.LootSupplies => "supermarket",
+            ActionType.FortifyShelter => "stay",
+            ActionType.HelpOthers => npc.Role == AgentRole.Doctor ? "hospital" : "roam",
+            _ => "roam"
+        };
+
+        string demoPersona = string.IsNullOrWhiteSpace(npc.PersonaBio)
+            ? $"性格鲜明的{npc.Occupation}，遇事凭直觉与职业经验独立判断，绝不盲从。"
+            : npc.PersonaBio;
+
+        bool demoBecomeKol = !npc.IsKol && npc.Role == AgentRole.CommunityLeader && npc.Id % 5 == 0;
+        int? demoFollowKol = (!npc.IsKol && !demoBecomeKol && latestChat != null && latestChat.IsKol && npc.Traits.Conformity > 0.55f)
+            ? latestChat.SpeakerId
+            : null;
+
         return new LLMDirective
         {
             ActiveUntilHour = simHour + 6.0f,
@@ -723,6 +844,11 @@ public sealed class LLMScheduler : IDisposable
             InnerMonologue = monologue,
             BroadcastConfidence = broadcastConf,
             ActionBiases = biases,
+            ProposedPersona = demoPersona,
+            ChosenAction = demoAction,
+            TargetIntent = demoIntent,
+            WantBecomeKol = demoBecomeKol,
+            WantFollowKolId = demoFollowKol,
             InventedTool = mockTool,
             ReplyToNpcId = mockReplyTo,
             StickerId = mockSticker

@@ -321,6 +321,99 @@ public sealed class KolSystem
         return true;
     }
 
+    /// <summary>
+    /// 纯 AI 模式下由 NPC 自己的 AI 大脑自主觉醒站出来成为 KOL（严格遵守 MaxKols 上限）
+    /// </summary>
+    public bool TryPromoteByAiWill(
+        NPCAgent npc,
+        string? doctrineName,
+        string? manifesto,
+        Dictionary<ActionType, float>? actionBiases,
+        IReadOnlyList<NPCAgent> agents,
+        float simHour,
+        WorldGridState grid)
+    {
+        if (!npc.IsAlive || npc.IsKol) return false;
+
+        int aliveKols = 0;
+        for (int i = 0; i < agents.Count; i++)
+            if (agents[i].IsAlive && agents[i].IsKol) aliveKols++;
+        if (aliveKols >= _maxAutoKols) return false;
+
+        // 按 AI 给出的行动倾向自动归类视觉色系
+        KolIdeology colorIdeology = KolIdeology.OrderlyEvacuation;
+        if (actionBiases != null && actionBiases.Count > 0)
+        {
+            ActionType topAct = ActionType.Evacuate;
+            float maxB = float.MinValue;
+            foreach (var kv in actionBiases)
+                if (kv.Value > maxB) { maxB = kv.Value; topAct = kv.Key; }
+            colorIdeology = topAct switch
+            {
+                ActionType.Evacuate or ActionType.HelpOthers => KolIdeology.OrderlyEvacuation,
+                ActionType.HoardSupplies or ActionType.FortifyShelter => KolIdeology.FortifyAndHoard,
+                ActionType.LootSupplies => KolIdeology.AnarchistLooter,
+                _ => KolIdeology.Denialist
+            };
+        }
+
+        if (!PromoteToKol(npc, colorIdeology, manifesto, simHour, isPlayerAppointed: false))
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(doctrineName))
+        {
+            string trimmed = doctrineName.Trim();
+            npc.CustomDoctrineName = trimmed.Length > 16 ? trimmed[..16] : trimmed;
+        }
+        if (actionBiases != null && actionBiases.Count > 0)
+            npc.CustomActionBiases = new Dictionary<ActionType, float>(actionBiases);
+
+        string headline = $"👑 AI自主崛起：{npc.Occupation} {npc.Name} 决定站出来号召全城，创立【{GetKolDoctrineTitle(npc)}】——「{npc.KolManifesto}」";
+        npc.PushMemory(simHour, headline, 0.96f);
+        grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, npc.X, npc.Z));
+        return true;
+    }
+
+    /// <summary>
+    /// 纯 AI 模式下由市民自己的 AI 大脑亲自决定投靠哪位 KOL 或脱离独立（彻底取代概率洗脑公式）
+    /// </summary>
+    public bool ApplyAiFollowChoice(NPCAgent citizen, int targetKolId, IReadOnlyList<NPCAgent> agents, float simHour)
+    {
+        if (!citizen.IsAlive || citizen.IsKol) return false;
+
+        if (targetKolId < 0)
+        {
+            if (citizen.FollowingKolId is int prevId && prevId >= 0 && prevId < agents.Count)
+            {
+                agents[prevId].FollowerCount = Math.Max(0, agents[prevId].FollowerCount - 1);
+                citizen.FollowingKolId = null;
+                citizen.Allegiance = 0f;
+                citizen.PushMemory(simHour, $"经过独立思考，决定脱离 {agents[prevId].Name} 阵营自行求生", 0.85f);
+                return true;
+            }
+            return false;
+        }
+
+        if (targetKolId >= agents.Count || targetKolId == citizen.Id) return false;
+        var kol = agents[targetKolId];
+        if (!kol.IsAlive || !kol.IsKol || citizen.FollowingKolId == kol.Id) return false;
+
+        if (citizen.FollowingKolId is int oldId && oldId >= 0 && oldId < agents.Count)
+            agents[oldId].FollowerCount = Math.Max(0, agents[oldId].FollowerCount - 1);
+
+        citizen.FollowingKolId = kol.Id;
+        citizen.Allegiance = 0.85f;
+        kol.FollowerCount++;
+
+        if (citizen.SuppliesDays > 2.2f)
+        {
+            citizen.SuppliesDays -= 0.4f;
+            kol.FactionSupplies += 0.4f;
+        }
+        citizen.PushMemory(simHour, $"经过独立思考，决定追随 {kol.Occupation}{kol.Name}（{GetKolDoctrineTitle(kol)}）", 0.85f);
+        return true;
+    }
+
     public void Step(
         IReadOnlyList<NPCAgent> agents,
         SpatialHashGrid spatial,
@@ -329,10 +422,17 @@ public sealed class KolSystem
         float elapsedSimHours,
         float dtSec,
         float dtHours,
-        Random rng)
+        Random rng,
+        bool pureAiMode = false)
     {
-        // 1. 每帧推进个人物资消耗、补给采集、势力公粮配给与断粮饿死结算
-        StepSuppliesAndStarvation(agents, grid, elapsedSimHours, dtSec, dtHours, rng);
+        // 1. 客观物理法则：所有人持续消耗物资、补给上缴、公粮配给与彻底断粮饿死
+        StepSuppliesAndStarvation(agents, grid, elapsedSimHours, dtSec, dtHours, rng, pureAiMode);
+
+        // 始终维护已阵亡 KOL/盟友清理与实时追随人数计数
+        SyncFollowerCountsOnly(agents, elapsedSimHours);
+
+        // 纯 AI 模式下彻底关闭系统概率拉人、自动刷 KOL 与随机骰子外交——一切社会关系与权谋 100% 由 AI 亲自决策！
+        if (pureAiMode) return;
 
         // 2. 定期执行 KOL 差异化受众布道、马太效应与缺粮叛逃
         _influenceTimerSec += dtSec;
@@ -359,6 +459,36 @@ public sealed class KolSystem
         }
     }
 
+    private static void SyncFollowerCountsOnly(IReadOnlyList<NPCAgent> agents, float simHour)
+    {
+        for (int i = 0; i < agents.Count; i++)
+            agents[i].FollowerCount = 0;
+
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive) continue;
+
+            if (a.IsKol && a.AlliedKolId is int aid && (aid < 0 || aid >= agents.Count || !agents[aid].IsAlive))
+                a.AlliedKolId = null;
+
+            if (a.IsKol || a.FollowingKolId == null) continue;
+
+            int kid = a.FollowingKolId.Value;
+            if (kid < 0 || kid >= agents.Count || !agents[kid].IsAlive || !agents[kid].IsKol)
+            {
+                a.FollowingKolId = null;
+                a.Allegiance = 0f;
+                a.Panic = Math.Clamp(a.Panic + 0.22f, 0f, 1f);
+                a.PushMemory(simHour, "追随的意见领袖已遇难失联，必须重新独立思考出路", 0.85f);
+            }
+            else
+            {
+                agents[kid].FollowerCount++;
+            }
+        }
+    }
+
     public NPCAgent? ForceEmergeOneKol(
         IReadOnlyList<NPCAgent> agents,
         SpatialHashGrid spatial,
@@ -378,7 +508,8 @@ public sealed class KolSystem
         float simHour,
         float dtSec,
         float dtHours,
-        Random rng)
+        Random rng,
+        bool pureAiMode = false)
     {
         // 基础消耗率：每模拟小时消耗 0.115 天份物资（天生少粮或大势力拉人超载将在 14~28h 内爆发断粮叛逃与饿死）
         float baseConsume = 0.115f * dtHours;
@@ -435,9 +566,9 @@ public sealed class KolSystem
                     provider.FactionSupplies = MathF.Max(0f, provider.FactionSupplies - 0.8f);
                     a.SuppliesDays += 0.9f;
                 }
-                else if (a.FollowingKolId is int starvingKolId && starvingKolId >= 0 && starvingKolId < agents.Count && a.SuppliesDays < 0.35f)
+                else if (!pureAiMode && a.FollowingKolId is int starvingKolId && starvingKolId >= 0 && starvingKolId < agents.Count && a.SuppliesDays < 0.35f)
                 {
-                    // 势力公粮耗尽导致追随者断粮：忠诚度骤降并高概率愤而叛逃！
+                    // 非纯 AI 模式下的自动断粮叛逃规则（纯 AI 模式下交由 NPC 自己的 AI 看到断粮记忆后亲自决定是否叛逃！）
                     a.Allegiance = MathF.Max(0f, a.Allegiance - 0.22f * dtSec);
                     if (a.Allegiance <= 0.15f && rng.NextDouble() < 0.35f * dtSec)
                     {

@@ -86,8 +86,28 @@ public sealed class SimulationEngine
         AppearanceGenes = GenerateAppearanceGenes(config.Seed, Agents);
         Vehicles = SpawnVehicles(config);
 
-        // 开局自然初始化 3 名立场鲜明的早期意见领袖（秩序撤离派 + 否认辟谣派 + 囤货固守派），制造多方拉拢与外交博弈
-        SeedInitialKols();
+        // 仅在非纯 AI 模式下开局预置种子 KOL；纯 AI 模式下 0 个硬塞 KOL，完全由 50 位独立灵魂自主决定谁崛起！
+        if (!config.PureAiMode)
+            SeedInitialKols();
+    }
+
+    /// <summary>
+    /// 纯 AI 模式核心执行入口：完全按该 NPC 自己的大模型亲自做出的动作与目的地意图执行（绝不走数学公式覆盖！）
+    /// </summary>
+    public void ApplyAiActionDecision(NPCAgent npc, ActionType chosenAction, string? targetIntent)
+    {
+        if (!npc.IsAlive || chosenAction == ActionType.Dead) return;
+
+        npc.AiDecisionCount++;
+        if (!string.IsNullOrWhiteSpace(targetIntent))
+            npc.AiTargetIntent = targetIntent.Trim().ToLowerInvariant();
+
+        bool changed = npc.CurrentAction != chosenAction;
+        npc.CurrentAction = chosenAction;
+        npc.ActionLockTimer = 999f; // 保持 AI 的决定直到该灵魂下一次独立思考
+
+        if (changed || !string.IsNullOrWhiteSpace(targetIntent))
+            OnNpcActionChanged(npc);
     }
 
     private void SeedInitialKols()
@@ -338,9 +358,9 @@ public sealed class SimulationEngine
             }
         }
 
-        // 2. 重建空间哈希、KOL 差异化拉拢/物资消耗与外交权谋、以及道路负荷重置
+        // 2. 重建空间哈希、KOL 物资/外交系统（纯 AI 模式下仅运行客观物资消耗与计数，不跑概率洗脑与骰子外交）与道路负荷重置
         _spatial.Rebuild(Agents);
-        Kols.Step(Agents, _spatial, Grid, SocialChaosLevel, ElapsedSimHours, dtSec, dtHours, _rng);
+        Kols.Step(Agents, _spatial, Grid, SocialChaosLevel, ElapsedSimHours, dtSec, dtHours, _rng, Config.PureAiMode);
         Roads.ResetStepLoads();
 
         foreach (var d in Disasters)
@@ -375,6 +395,9 @@ public sealed class SimulationEngine
                 float trust = peer.Role is AgentRole.CommunityLeader or AgentRole.Doctor or AgentRole.Police ? 0.72f : 0.40f;
                 BeliefPropagator.ApplyMessage(npc, InfoSourceType.SocialChat, peer.DisasterConfidence, ElapsedSimHours, trust);
             }
+
+            // 纯 AI 独立人格模式下彻底禁用 UtilityEvaluator 公式替 NPC 做选择！一切动作严格等待并执行 AI 亲定结果
+            if (Config.PureAiMode) continue;
 
             npc.ActionLockTimer -= dtSec * sliceCount;
             if (npc.ActionLockTimer <= 0f)
@@ -1140,34 +1163,51 @@ public sealed class SimulationEngine
 
     private int SelectNextWalkEdge(NPCAgent npc, int currentNode, int prevNode)
     {
-        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+        // 支持 AI 亲定的精细目的地意图（例如：朝追随的 KOL 汇合 / 前往医院救治）
+        if (npc.AiTargetIntent == "follow_kol" && npc.FollowingKolId is int fKid && fKid >= 0 && fKid < Agents.Count && Agents[fKid].IsAlive)
+        {
+            int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, Agents[fKid].X, Agents[fKid].Z);
+            if (kolEdge >= 0) return kolEdge;
+        }
+        else if (npc.AiTargetIntent == "hospital")
+        {
+            int hospEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.HospitalPoint.X, Layout.HospitalPoint.Z);
+            if (hospEdge >= 0) return hospEdge;
+        }
+
+        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger || npc.AiTargetIntent == "north_camp")
         {
             // 撤离模式：走 Dijkstra 最短路（步行允许走盘山土路），若脚下有火则避开
             int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
             if (evacEdge >= 0) return evacEdge;
         }
 
-        if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+        if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
         {
-            // 囤货模式：选通往商业超市最近的相邻出边
-            var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
-            int bestEdge = -1;
-            float bestD2 = float.MaxValue;
-            for (int i = 0; i < outs.Count; i++)
-            {
-                var e = Roads.Edges[outs[i]];
-                if (e.ToNodeId == prevNode && outs.Count > 1) continue;
-                var nb = Roads.Nodes[e.ToNodeId];
-                float dx = nb.X - Layout.SupermarketPoint.X;
-                float dz = nb.Z - Layout.SupermarketPoint.Z;
-                float d2 = dx * dx + dz * dz;
-                if (d2 < bestD2) { bestD2 = d2; bestEdge = e.Id; }
-            }
-            if (bestEdge >= 0) return bestEdge;
+            int supEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z);
+            if (supEdge >= 0) return supEdge;
         }
 
         // 日常生活 / 社区互助：沿城市街道人行道自然漫步巡游
         return Roads.PickCruiseNextEdge(currentNode, prevNode, allowOffRoad: false, _rng);
+    }
+
+    private int PickEdgeTowardPoint(int currentNode, int prevNode, float tx, float tz)
+    {
+        var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
+        int bestEdge = -1;
+        float bestD2 = float.MaxValue;
+        for (int i = 0; i < outs.Count; i++)
+        {
+            var e = Roads.Edges[outs[i]];
+            if (e.ToNodeId == prevNode && outs.Count > 1) continue;
+            var nb = Roads.Nodes[e.ToNodeId];
+            float dx = nb.X - tx;
+            float dz = nb.Z - tz;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) { bestD2 = d2; bestEdge = e.Id; }
+        }
+        return bestEdge;
     }
 
     private void OnNpcActionChanged(NPCAgent npc)

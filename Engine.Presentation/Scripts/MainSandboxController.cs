@@ -101,11 +101,21 @@ public partial class MainSandboxController : Node3D
 
 		EnableAtmosphericGlow();
 
-		_llmScheduler = new LLMScheduler();
+		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
+		{
+			MinBatchSize = 4,
+			MaxBatchSize = 5,
+			MaxBatchWaitSeconds = 0.8,
+			MaxInFlightRequests = 1, // 适配本地单槽位 Qwen4-35B-A3B 连续不拥堵流式推理
+			MaxRequestsPerSecond = 2,
+			CooldownP0Seconds = 4.0,
+			CooldownP1Seconds = 18.0,
+			CooldownP2Seconds = 22.0
+		});
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 
 		BuildOverlayHud();
-		StartNewSimulation(WorldPreset.MediumCity, disasterIdx: 0);
+		StartNewSimulation(GetSelectedPureAiPopulation(), disasterIdx: 0);
 	}
 
 	/// <summary>
@@ -230,6 +240,13 @@ public partial class MainSandboxController : Node3D
 		}
 	}
 
+	private int GetSelectedPureAiPopulation() => _optScale?.Selected switch
+	{
+		0 => 24,
+		1 => 40,
+		_ => 50
+	};
+
 	private int GetSelectedMaxKols() => _optMaxKols?.Selected switch
 	{
 		0 => 3,
@@ -238,11 +255,11 @@ public partial class MainSandboxController : Node3D
 		_ => 5
 	};
 
-	private void StartNewSimulation(WorldPreset preset, int disasterIdx)
+	private void StartNewSimulation(int pureAiPopulation, int disasterIdx)
 	{
 		int seed = Random.Shared.Next(1000, 9999);
 		int maxKols = GetSelectedMaxKols();
-		var cfg = WorldScaleConfig.FromPreset(preset, seed, maxKols);
+		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols);
 
 		IDisasterModule[] modules = disasterIdx switch
 		{
@@ -374,16 +391,17 @@ public partial class MainSandboxController : Node3D
 		_btnSpeed = new Button { Text = "1x" };
 		_btnSpeed.Pressed += () =>
 		{
-			_speedMultiplier = _speedMultiplier < 1.5f ? 2f
+			_speedMultiplier = _speedMultiplier < 0.4f ? 0.5f
+				: (_speedMultiplier < 0.8f ? 1f
+				: (_speedMultiplier < 1.5f ? 2f
 				: (_speedMultiplier < 4f ? 5f
-				: (_speedMultiplier < 10f ? 12f
-				: (_speedMultiplier < 20f ? 24f : 1f)));
-			_btnSpeed.Text = $"{_speedMultiplier:0}x";
+				: (_speedMultiplier < 10f ? 12f : 0.25f))));
+			_btnSpeed.Text = _speedMultiplier < 1f ? $"{_speedMultiplier:0.##}x" : $"{_speedMultiplier:0}x";
 		};
 		topRow.AddChild(_btnSpeed);
 
 		var btnRestart = new Button { Text = "新局" };
-		btnRestart.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		btnRestart.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
 		topRow.AddChild(btnRestart);
 
 		_btnUiScale = new Button { Text = "字号:标准" };
@@ -411,7 +429,7 @@ public partial class MainSandboxController : Node3D
 		leftBox.AddThemeConstantOverride("separation", 5);
 		leftPanel.AddChild(leftBox);
 
-		leftBox.AddChild(new Label { Text = "灾难与规模设置" });
+		leftBox.AddChild(new Label { Text = "灾难与纯 AI 人格社区设置" });
 		_optDisaster = new OptionButton { ClipText = true };
 		_optDisaster.AddItem("城市特大火灾");
 		_optDisaster.AddItem("未知致命瘟疫");
@@ -422,10 +440,10 @@ public partial class MainSandboxController : Node3D
 		leftBox.AddChild(_optDisaster);
 
 		_optScale = new OptionButton { ClipText = true };
-		_optScale.AddItem("小型城镇 (350人)");
-		_optScale.AddItem("中型都市 (1000人)");
-		_optScale.AddItem("大型都会 (3000人)");
-		_optScale.Selected = 1;
+		_optScale.AddItem("24位独立AI人格 (极速轮询)");
+		_optScale.AddItem("40位独立AI人格 (均衡轮询)");
+		_optScale.AddItem("50位独立AI人格 (完整小镇 · 默认)");
+		_optScale.Selected = 2;
 		leftBox.AddChild(_optScale);
 
 		_optMaxKols = new OptionButton { ClipText = true };
@@ -437,7 +455,7 @@ public partial class MainSandboxController : Node3D
 		leftBox.AddChild(_optMaxKols);
 
 		var btnApply = new Button { Text = "应用配置并开新局" };
-		btnApply.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		btnApply.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
 		leftBox.AddChild(btnApply);
 
 		leftBox.AddChild(new Label { Text = "上帝干预与特效" });
@@ -1069,7 +1087,7 @@ public partial class MainSandboxController : Node3D
 			Text = "🔄 再来一局（随机新种子）",
 			CustomMinimumSize = new Vector2(230, 36)
 		};
-		btnPlayAgain.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
+		btnPlayAgain.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
 		footerRow.AddChild(btnPlayAgain);
 
 		var btnInspectWorld = new Button
@@ -1263,12 +1281,13 @@ public partial class MainSandboxController : Node3D
 	{
 		if (_engine == null) return;
 		int alive = _engine.Agents.Count(a => a.IsAlive);
+		int awakened = _engine.Agents.Count(a => a.AiDecisionCount > 0);
 		int deadlocked = _engine.Roads.Edges.Count(e => e.IsDeadlocked);
 		string tStr = _engine.RemainingCountdownHours >= 0
 			? $"T-{_engine.RemainingCountdownHours:F1}h"
 			: $"T+{MathF.Abs(_engine.RemainingCountdownHours):F1}h";
 
-		_lblTopStats.Text = $"种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 混乱 {_engine.SocialChaosLevel * 100:F0}% | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		_lblTopStats.Text = $"🧠纯AI | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
 		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
@@ -1367,11 +1386,15 @@ public partial class MainSandboxController : Node3D
 				string ramNote = v.ZombiesRammed > 0 ? $" | 💥撞尸:{v.ZombiesRammed}" : "";
 				vehicleLine = $"🚗 乘车中: {vType} | 汽油:{v.FuelRatio * 100:F0}% | 车速:{v.CurrentSpeedMps:F1}m/s{ramNote}\n";
 			}
+			string personaLine = !string.IsNullOrWhiteSpace(n.PersonaBio)
+				? $"🧠 独立人格: {n.PersonaBio} (自主思考:{n.AiDecisionCount}次)\n"
+				: $"🧠 独立人格: 等待 AI 大脑首次灵魂唤醒... (自主思考:{n.AiDecisionCount}次)\n";
 			string toolLine = n.EquippedTool != null
 				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
 				: string.Empty;
 			_lblNpcDetail.Text =
 				$"{n.Name} · {n.Occupation} | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
+				personaLine +
 				vehicleLine +
 				toolLine +
 				$"{kolStatus}\n" +
