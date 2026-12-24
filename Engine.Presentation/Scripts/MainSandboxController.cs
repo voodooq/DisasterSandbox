@@ -33,6 +33,7 @@ public partial class MainSandboxController : Node3D
 	private SimulationEngine _engine = null!;
 	private LLMScheduler _llmScheduler = null!;
 	private DisasterArchiveLibrary _archiveLibrary = null!;
+	private SurvivorLineageStore _lineageStore = null!;
 	private AppearanceGene[] _genes = Array.Empty<AppearanceGene>();
 	private string _activeDisasterTitle = "城市特大火灾";
 
@@ -74,12 +75,19 @@ public partial class MainSandboxController : Node3D
 	private Button _btnSpeed = null!;
 	private Button _btnUiScale = null!;
 	private Button _btnOpenLibrary = null!;
+	private Button _btnOpenEvolution = null!;
 	private Button _btnShowEndgame = null!;
+	private Button _btnEndgameNextGen = null!;
 
 	// 城市抗灾资料馆阅览大屏控件（纯观察只读，查阅跨局高存活案例与演化流程）
 	private ColorRect _libraryBackdrop = null!;
 	private Label _lblLibrarySubtitle = null!;
 	private VBoxContainer _libraryCasesBox = null!;
+
+	// 跨轮次幸存者代际传承与最优存活方式分析大屏控件
+	private ColorRect _evolutionBackdrop = null!;
+	private Label _lblEvolutionSummary = null!;
+	private VBoxContainer _evolutionBodyBox = null!;
 
 	// 突发快讯横幅控件
 	private PanelContainer _newsBannerPanel = null!;
@@ -108,11 +116,12 @@ public partial class MainSandboxController : Node3D
 
 		EnableAtmosphericGlow();
 
-		// 跨局持久化「城市抗灾资料馆」：独立发布版存放在 exe 同级目录，编辑器开发态存放在项目根目录旁，持久积累高存活流程
-		string archivePath = OS.HasFeature("standalone")
-			? System.IO.Path.Combine(OS.GetExecutablePath().GetBaseDir(), "DisasterArchiveLibrary.json")
-			: ProjectSettings.GlobalizePath("res://../DisasterArchiveLibrary.json");
-		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(archivePath);
+		// 跨局持久化「城市抗灾资料馆」与「幸存者代际传承仓库」：独立发布版存放在 exe 同级目录，编辑器态存放在项目根目录旁
+		string dataDir = OS.HasFeature("standalone")
+			? OS.GetExecutablePath().GetBaseDir()
+			: ProjectSettings.GlobalizePath("res://..");
+		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
+		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
 
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
@@ -154,9 +163,15 @@ public partial class MainSandboxController : Node3D
 
 	public override void _Input(InputEvent @event)
 	{
-		// 终局或资料馆弹窗打开时支持按 ESC 一键关闭
+		// 演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
 		if (@event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
 		{
+			if (_evolutionBackdrop != null && _evolutionBackdrop.Visible)
+			{
+				_evolutionBackdrop.Visible = false;
+				GetViewport().SetInputAsHandled();
+				return;
+			}
 			if (_libraryBackdrop != null && _libraryBackdrop.Visible)
 			{
 				_libraryBackdrop.Visible = false;
@@ -315,7 +330,7 @@ public partial class MainSandboxController : Node3D
 		};
 		_activeDisasterTitle = string.Join(" + ", modules.Select(m => m.Name));
 
-		_engine = new SimulationEngine(cfg, modules)
+		_engine = new SimulationEngine(cfg, _lineageStore, modules)
 		{
 			ArchiveLibrary = _archiveLibrary
 		};
@@ -328,6 +343,8 @@ public partial class MainSandboxController : Node3D
 		_btnPause.Text = "暂停";
 		_btnShowEndgame.Visible = false;
 		_endgameBackdrop.Visible = false;
+		if (_evolutionBackdrop != null) _evolutionBackdrop.Visible = false;
+		if (_libraryBackdrop != null) _libraryBackdrop.Visible = false;
 		_newsQueue.Clear();
 		_activeNews = null;
 		_newsTimerSec = 0f;
@@ -460,6 +477,11 @@ public partial class MainSandboxController : Node3D
 		_btnOpenLibrary.AddThemeColorOverride("font_color", new Color(0.58f, 0.90f, 1.0f));
 		_btnOpenLibrary.Pressed += OpenArchiveLibraryViewer;
 		topRow.AddChild(_btnOpenLibrary);
+
+		_btnOpenEvolution = new Button { Text = $"🧬 演化({_lineageStore.CompletedGenerations}轮)" };
+		_btnOpenEvolution.AddThemeColorOverride("font_color", new Color(0.62f, 0.96f, 0.72f));
+		_btnOpenEvolution.Pressed += OpenEvolutionViewer;
+		topRow.AddChild(_btnOpenEvolution);
 
 		_btnShowEndgame = new Button { Text = "📊 终局总结", Visible = false };
 		_btnShowEndgame.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.40f));
@@ -654,9 +676,10 @@ public partial class MainSandboxController : Node3D
 		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
 		BuildLiveChatFeed(canvas, hudTheme);
 
-		// 顶层构建终局总结大屏与抗灾资料馆阅览大屏（覆盖在所有 HUD 之上，初始隐藏）
+		// 顶层构建终局总结大屏、抗灾资料馆与跨轮演化趋势大屏（覆盖在所有 HUD 之上，初始隐藏）
 		BuildEndgameOverlay(canvas, hudTheme);
 		BuildArchiveLibraryOverlay(canvas, hudTheme);
+		BuildEvolutionOverlay(canvas, hudTheme);
 	}
 
 	private void BuildLiveChatFeed(CanvasLayer canvas, Theme hudTheme)
@@ -1023,18 +1046,31 @@ public partial class MainSandboxController : Node3D
 		footerRow.AddThemeConstantOverride("separation", 16);
 		rootBox.AddChild(footerRow);
 
-		var btnPlayAgain = new Button
+		_btnEndgameNextGen = new Button
 		{
-			Text = "🔄 再来一局（随机新种子）",
-			CustomMinimumSize = new Vector2(230, 36)
+			Text = "🧬 保留幸存者记忆开下一轮（新人补满）",
+			CustomMinimumSize = new Vector2(280, 36)
 		};
-		btnPlayAgain.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
-		footerRow.AddChild(btnPlayAgain);
+		_btnEndgameNextGen.AddThemeColorOverride("font_color", new Color(0.62f, 0.96f, 0.72f));
+		_btnEndgameNextGen.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
+		footerRow.AddChild(_btnEndgameNextGen);
+
+		var btnViewEvo = new Button
+		{
+			Text = "🧬 跨轮演化分析",
+			CustomMinimumSize = new Vector2(150, 36)
+		};
+		btnViewEvo.Pressed += () =>
+		{
+			_endgameBackdrop.Visible = false;
+			OpenEvolutionViewer();
+		};
+		footerRow.AddChild(btnViewEvo);
 
 		var btnInspectWorld = new Button
 		{
-			Text = "🔍 关闭总结查看灾后世界 (ESC)",
-			CustomMinimumSize = new Vector2(240, 36)
+			Text = "🔍 关闭查看世界 (ESC)",
+			CustomMinimumSize = new Vector2(180, 36)
 		};
 		btnInspectWorld.Pressed += () => _endgameBackdrop.Visible = false;
 		footerRow.AddChild(btnInspectWorld);
@@ -1220,6 +1256,224 @@ public partial class MainSandboxController : Node3D
 		_libraryBackdrop.Visible = true;
 	}
 
+	private void BuildEvolutionOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_evolutionBackdrop = new ColorRect
+		{
+			Visible = false,
+			Color = new Color(0.02f, 0.04f, 0.06f, 0.74f),
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f
+		};
+		_evolutionBackdrop.GuiInput += @event =>
+		{
+			if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+				_evolutionBackdrop.Visible = false;
+		};
+		canvas.AddChild(_evolutionBackdrop);
+
+		var panel = new PanelContainer
+		{
+			Theme = hudTheme,
+			ClipContents = true,
+			AnchorLeft = 0.07f, AnchorRight = 0.93f,
+			AnchorTop = 0.04f, AnchorBottom = 0.96f,
+			OffsetLeft = 0f, OffsetRight = 0f,
+			OffsetTop = 0f, OffsetBottom = 0f
+		};
+		panel.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.04f, 0.09f, 0.13f, 0.97f),
+			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
+			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
+			BorderColor = new Color(0.45f, 0.92f, 0.65f, 0.90f),
+			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
+			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 14, ContentMarginBottom = 14
+		});
+		_evolutionBackdrop.AddChild(panel);
+
+		var root = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		root.AddThemeConstantOverride("separation", 8);
+		panel.AddChild(root);
+
+		var headerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		headerRow.AddThemeConstantOverride("separation", 10);
+		root.AddChild(headerRow);
+
+		var btnResetLineage = new Button { Text = "🔄 重置老兵传承(归第1轮)", CustomMinimumSize = new Vector2(180, 34) };
+		btnResetLineage.AddThemeColorOverride("font_color", new Color(1.0f, 0.72f, 0.56f));
+		btnResetLineage.Pressed += () =>
+		{
+			_lineageStore.ResetAllLineage();
+			OpenEvolutionViewer();
+			RefreshHudText();
+		};
+		headerRow.AddChild(btnResetLineage);
+
+		var titleBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		titleBox.AddThemeConstantOverride("separation", 3);
+		headerRow.AddChild(titleBox);
+
+		var lblTitle = new Label
+		{
+			Text = "🧬 跨轮次幸存者代际传承与最优存活模式演化分析",
+			HorizontalAlignment = HorizontalAlignment.Center
+		};
+		lblTitle.AddThemeFontSizeOverride("font_size", 20);
+		lblTitle.AddThemeColorOverride("font_color", new Color(0.60f, 0.96f, 0.74f));
+		titleBox.AddChild(lblTitle);
+
+		_lblEvolutionSummary = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblEvolutionSummary.AddThemeFontSizeOverride("font_size", 13);
+		_lblEvolutionSummary.AddThemeColorOverride("font_color", new Color(0.84f, 0.94f, 0.98f));
+		titleBox.AddChild(_lblEvolutionSummary);
+
+		var btnClose = new Button { Text = "✖ 关闭", CustomMinimumSize = new Vector2(76, 34) };
+		btnClose.AddThemeColorOverride("font_color", new Color(1.0f, 0.65f, 0.62f));
+		btnClose.Pressed += () => _evolutionBackdrop.Visible = false;
+		headerRow.AddChild(btnClose);
+
+		root.AddChild(new HSeparator());
+
+		var scroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		root.AddChild(scroll);
+
+		_evolutionBodyBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_evolutionBodyBox.AddThemeConstantOverride("separation", 10);
+		scroll.AddChild(_evolutionBodyBox);
+
+		root.AddChild(new HSeparator());
+
+		var footerRow = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+		footerRow.AddThemeConstantOverride("separation", 16);
+		root.AddChild(footerRow);
+
+		var btnNextRound = new Button { Text = "🧬 携带当前待命老兵开启下一轮（新人补满）", CustomMinimumSize = new Vector2(300, 36) };
+		btnNextRound.AddThemeColorOverride("font_color", new Color(0.62f, 0.96f, 0.72f));
+		btnNextRound.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
+		footerRow.AddChild(btnNextRound);
+	}
+
+	private void OpenEvolutionViewer()
+	{
+		if (_lineageStore == null || _evolutionBodyBox == null) return;
+
+		var analysis = _lineageStore.BuildCrossGenerationAnalysis();
+		var history = _lineageStore.GetHistorySnapshot();
+		var veterans = _lineageStore.GetActiveVeteransSnapshot();
+
+		_lblEvolutionSummary.Text = analysis.ConclusionSummary;
+
+		foreach (Node child in _evolutionBodyBox.GetChildren())
+			child.QueueFree();
+
+		// 1. 跨轮次各生存方式平均存活率冠军排行榜
+		var rankSb = new StringBuilder();
+		rankSb.AppendLine("【🏆 哪种自救方式活下来的人最多？（跨全部已完成轮次实测聚合）】");
+		if (analysis.StrategyRankings.Count == 0)
+		{
+			rankSb.AppendLine("  尚未完成第 1 轮实验。每局结束后，幸存者会自动封存记忆进入下一轮，此处将实时汇总各路线的存活率高低！");
+		}
+		else
+		{
+			for (int i = 0; i < analysis.StrategyRankings.Count; i++)
+			{
+				var st = analysis.StrategyRankings[i];
+				string medal = i == 0 ? "🥇冠军" : (i == 1 ? "🥈亚军" : (i == 2 ? "🥉季军" : $"#{i + 1}  "));
+				int barLen = Math.Clamp((int)MathF.Round(st.AvgSurvivalRatePercent / 5f), 0, 20);
+				string bar = new string('█', barLen) + new string('░', 20 - barLen);
+				rankSb.AppendLine($"  {medal} {st.Label,-18} | {bar} {st.AvgSurvivalRatePercent,5:F1}% ({st.TotalSurvivors}/{st.TotalSamples}人次)");
+			}
+		}
+		AddEvolutionCard(rankSb.ToString().TrimEnd(), new Color(0.45f, 0.92f, 0.65f, 0.72f));
+
+		// 2. 历代存活率趋势表（第 1 轮 -> 第 N 轮，看经过多少轮演化达到最高存活）
+		var histSb = new StringBuilder();
+		histSb.AppendLine("【📈 逐轮存活率演化日志（观察需要经过多少轮达到最高存活）】");
+		if (history.Count == 0)
+		{
+			histSb.AppendLine("  暂无历史轮次记录。");
+		}
+		else
+		{
+			string trendLine = string.Join(" → ", history.Select(h => $"第{h.GenerationNumber}轮:{h.SurvivalRatePercent:F0}%"));
+			histSb.AppendLine($"  演化曲线：{trendLine}");
+			histSb.AppendLine("");
+			for (int i = history.Count - 1; i >= 0; i--)
+			{
+				var h = history[i];
+				string peakTag = analysis.BestRun != null && analysis.BestRun.GenerationNumber == h.GenerationNumber ? " 🏆峰值" : "";
+				string vetRate = h.VeteranStartCount > 0 ? $"老兵 {h.VeteranSurvivors * 100f / h.VeteranStartCount:F0}%({h.VeteranSurvivors}/{h.VeteranStartCount})" : "无老兵";
+				string newRate = h.NewcomerStartCount > 0 ? $"新人 {h.NewcomerSurvivors * 100f / h.NewcomerStartCount:F0}%({h.NewcomerSurvivors}/{h.NewcomerStartCount})" : "无新人";
+				string facStr = h.FactionTotal > 0 ? $"抱团 {h.FactionSurvivors * 100f / h.FactionTotal:F0}%" : "无派系";
+				string soloStr = h.SoloTotal > 0 ? $"单干 {h.SoloSurvivors * 100f / h.SoloTotal:F0}%" : "";
+				histSb.AppendLine($"  • 第{h.GenerationNumber}轮 [{h.DisasterType}] 存活 {h.Survivors}/{h.TotalPopulation} ({h.SurvivalRatePercent:F1}%){peakTag} | {vetRate} vs {newRate} | {facStr} {soloStr} | 当轮最优：{h.WinningMethodNote}");
+			}
+		}
+		AddEvolutionCard(histSb.ToString().TrimEnd(), new Color(0.42f, 0.78f, 1.0f, 0.65f));
+
+		// 3. 当前封存待命的跨世老兵名录（下一轮重开将带记忆直接回归，剩余名额由新人补满）
+		var vetSb = new StringBuilder();
+		int targetPop = GetSelectedPureAiPopulation();
+		int nextNewcomers = Math.Max(0, targetPop - veterans.Count);
+		vetSb.AppendLine($"【🏅 当前保留记忆的幸存老兵（共 {veterans.Count} 位，下轮开局自动回归 + 补充 {nextNewcomers} 位新人补满 {targetPop} 人）】");
+		if (veterans.Count == 0)
+		{
+			vetSb.AppendLine("  当前无待命老兵（下一轮将全部由全新市民开启，但城市抗灾资料馆仍保留历史案例）。");
+		}
+		else
+		{
+			int showN = Math.Min(25, veterans.Count);
+			for (int i = 0; i < showN; i++)
+			{
+				var v = veterans[i];
+				string mem = v.CarryoverMemories.Count > 0 ? v.CarryoverMemories[0] : "保留灾难求生记忆";
+				string toolNote = !string.IsNullOrWhiteSpace(v.BestToolHint) ? $" · 曾造【{v.BestToolHint}】" : "";
+				vetSb.AppendLine($"  • 🏅已活{v.SurvivedRounds}轮 | {v.Name}({v.Occupation}){toolNote} | {mem}");
+			}
+			if (veterans.Count > showN)
+				vetSb.AppendLine($"  ... 及另外 {veterans.Count - showN} 位保留记忆的幸存老兵");
+		}
+		AddEvolutionCard(vetSb.ToString().TrimEnd(), new Color(0.98f, 0.80f, 0.34f, 0.68f));
+
+		_evolutionBackdrop.Visible = true;
+	}
+
+	private void AddEvolutionCard(string text, Color borderColor)
+	{
+		var card = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.06f, 0.11f, 0.19f, 0.95f),
+			CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
+			CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+			BorderColor = borderColor,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 10, ContentMarginBottom = 10
+		});
+		var lbl = new Label
+		{
+			Text = text,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		lbl.AddThemeFontSizeOverride("font_size", 13);
+		card.AddChild(lbl);
+		_evolutionBodyBox.AddChild(card);
+	}
+
 	private void OpenEndgameSummary()
 	{
 		if (_engine == null) return;
@@ -1250,6 +1504,14 @@ public partial class MainSandboxController : Node3D
 				? $"\n📚 抗灾资料馆已归档：{archOutcome.Reason}（当前共 {_archiveLibrary.Count} 卷，供后续 AI 自主研读进化！）"
 				: $"\n📚 资料馆评估：{archOutcome.Reason}（当前馆藏 {_archiveLibrary.Count} 卷）";
 			_lblEndgameSubtitle.Text += archBadge;
+		}
+		if (_engine.LastGenerationMetric is GenerationRunMetric gm)
+		{
+			int nextVet = _lineageStore.ActiveVeteranCount;
+			int nextNew = Math.Max(0, GetSelectedPureAiPopulation() - nextVet);
+			_lblEndgameSubtitle.Text += $"\n🧬 第{gm.GenerationNumber}轮传承完成：{nextVet} 名幸存老兵已封存记忆，下轮自动回归并补充 {nextNew} 名新人！（本轮最优：{gm.WinningMethodNote}）";
+			if (_btnEndgameNextGen != null)
+				_btnEndgameNextGen.Text = $"🧬 携 {nextVet} 老兵+{nextNew} 新人开启第 {gm.GenerationNumber + 1} 轮";
 		}
 
 		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 发明战绩 + 性格存活对比
@@ -1417,9 +1679,14 @@ public partial class MainSandboxController : Node3D
 			? $"T-{_engine.RemainingCountdownHours:F1}h"
 			: $"T+{MathF.Abs(_engine.RemainingCountdownHours):F1}h";
 
-		_lblTopStats.Text = $"🔭零干预·{_activeDisasterTitle} | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 进馆学习 {_engine.ArchiveStudiesThisRun}人 | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		string genTag = _engine.StartingVeteranCount > 0
+			? $"第{_engine.GenerationNumber}轮(老兵{_engine.StartingVeteranCount}/新{_engine.StartingNewcomerCount})"
+			: $"第{_engine.GenerationNumber}轮";
+		_lblTopStats.Text = $"🔭{genTag}·{_activeDisasterTitle} | 觉醒 {awakened}/{_engine.Agents.Count} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 进馆 {_engine.ArchiveStudiesThisRun}人 | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
 		if (_btnOpenLibrary != null)
 			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
+		if (_btnOpenEvolution != null)
+			_btnOpenEvolution.Text = $"🧬 演化({_lineageStore.CompletedGenerations}轮)";
 		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
@@ -1528,11 +1795,18 @@ public partial class MainSandboxController : Node3D
 			string studyLine = n.HasStudiedArchive
 				? $"📚 资料馆研读: 已学习《{n.StudiedArchiveTitle}》\n"
 				: (_archiveLibrary.Count > 0 ? "📚 资料馆研读: 尚未进馆查阅\n" : string.Empty);
+			string vetBadge = n.SurvivedGenerations > 0
+				? $" [🏅第{n.SurvivedGenerations + 1}世老兵·已活{n.SurvivedGenerations}轮]"
+				: " [🌱本轮新人]";
+			string vetMemLine = n.VeteranLessons.Count > 0
+				? $"🧬 前世生死记忆: {n.VeteranLessons[0]}\n"
+				: string.Empty;
 			string followTag = _followSelectedNpc ? " [🎯镜头跟拍中·左键拖拽解除]" : "";
 			_lblNpcDetail.Text =
-				$"{n.Name} · {n.Occupation}{followTag}\n" +
+				$"{n.Name} · {n.Occupation}{vetBadge}{followTag}\n" +
 				$"{(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
 				personaLine +
+				vetMemLine +
 				studyLine +
 				vehicleLine +
 				toolLine +

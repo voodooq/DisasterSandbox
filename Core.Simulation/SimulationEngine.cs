@@ -50,6 +50,15 @@ public sealed class SimulationEngine
     /// 可选挂载的跨局持久化「城市抗灾资料馆」，用于 AI 自主入馆学习与终局高存活典范归档
     /// </summary>
     public DisasterArchiveLibrary? ArchiveLibrary { get; set; }
+    /// <summary>
+    /// 可选挂载的跨轮次「幸存者代际传承仓库」，用于老兵保留记忆复生、新人补满人口与多轮存活趋势分析
+    /// </summary>
+    public SurvivorLineageStore? LineageStore { get; }
+    public int GenerationNumber { get; }
+    public int StartingVeteranCount { get; private set; }
+    public int StartingNewcomerCount { get; private set; }
+    public GenerationRunMetric? LastGenerationMetric { get; private set; }
+
     public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
@@ -70,8 +79,15 @@ public sealed class SimulationEngine
     private int _lastFireCellCount;
 
     public SimulationEngine(WorldScaleConfig config, params IDisasterModule[] disasters)
+        : this(config, lineageStore: null, disasters)
+    {
+    }
+
+    public SimulationEngine(WorldScaleConfig config, SurvivorLineageStore? lineageStore, params IDisasterModule[] disasters)
     {
         Config = config;
+        LineageStore = lineageStore;
+        GenerationNumber = lineageStore?.NextGenerationNumber ?? 1;
         _rng = new Random(config.Seed);
         Layout = CityLayout.Build(config);
         Roads = Layout.Roads;
@@ -90,7 +106,7 @@ public sealed class SimulationEngine
 
         Disasters.AddRange(disasters);
         Kols = new KolSystem(config);
-        Agents = SpawnAgents(config);
+        Agents = SpawnAgents(config, lineageStore?.GetActiveVeteransSnapshot());
         AliveCount = Agents.Count;
         AppearanceGenes = GenerateAppearanceGenes(config.Seed, Agents);
         Vehicles = SpawnVehicles(config);
@@ -99,7 +115,10 @@ public sealed class SimulationEngine
         if (!config.PureAiMode)
             SeedInitialKols();
 
-        RecordTimelineStep("开局", $"实验启动：{GetDisasterSummary()}（{Agents.Count}位AI，种子#{config.Seed}）");
+        string lineageNote = StartingVeteranCount > 0
+            ? $"第{GenerationNumber}轮({StartingVeteranCount}老兵+{StartingNewcomerCount}新人)"
+            : $"第{GenerationNumber}轮(全员{Agents.Count}新人)";
+        RecordTimelineStep("开局", $"{lineageNote}：{GetDisasterSummary()}（种子#{config.Seed}）");
     }
 
     public string GetDisasterSummary() =>
@@ -249,7 +268,7 @@ public sealed class SimulationEngine
         }
     }
 
-    private List<NPCAgent> SpawnAgents(WorldScaleConfig cfg)
+    private List<NPCAgent> SpawnAgents(WorldScaleConfig cfg, IReadOnlyList<VeteranSurvivorRecord>? inheritedVeterans = null)
     {
         var list = new List<NPCAgent>(cfg.PopulationCount);
 
@@ -268,15 +287,48 @@ public sealed class SimulationEngine
             for (int i = 0; i < Roads.Edges.Count; i++) cityEdges.Add(i);
 
         var usedNames = new HashSet<string>(cfg.PopulationCount);
+        int vetCount = inheritedVeterans != null ? Math.Min(cfg.PopulationCount, inheritedVeterans.Count) : 0;
+        StartingVeteranCount = vetCount;
+        StartingNewcomerCount = cfg.PopulationCount - vetCount;
+
         for (int i = 0; i < cfg.PopulationCount; i++)
         {
-            var role = i < 10 ? AgentRole.CommunityLeader
-                : i % 15 == 0 ? AgentRole.Doctor
-                : i % 17 == 0 ? AgentRole.Police
-                : i % 19 == 0 ? AgentRole.Engineer
-                : AgentRole.Civilian;
+            bool isVeteran = i < vetCount && inheritedVeterans != null;
+            VeteranSurvivorRecord? vet = isVeteran ? inheritedVeterans![i] : null;
 
-            var (npcName, occupation) = NpcIdentityGenerator.Generate(_rng, role, usedNames);
+            AgentRole role;
+            string npcName;
+            string occupation;
+            AgentTraits traits;
+            string personaBio = string.Empty;
+
+            if (vet != null)
+            {
+                role = vet.Role;
+                npcName = vet.Name;
+                occupation = vet.Occupation;
+                traits = vet.ToTraits();
+                personaBio = vet.PersonaBio;
+                usedNames.Add(npcName);
+            }
+            else
+            {
+                role = i < 10 ? AgentRole.CommunityLeader
+                    : i % 15 == 0 ? AgentRole.Doctor
+                    : i % 17 == 0 ? AgentRole.Police
+                    : i % 19 == 0 ? AgentRole.Engineer
+                    : AgentRole.Civilian;
+                (npcName, occupation) = NpcIdentityGenerator.Generate(_rng, role, usedNames);
+                traits = new AgentTraits
+                {
+                    RiskAversion = (float)_rng.NextDouble(),
+                    Conformity = (float)_rng.NextDouble(),
+                    Altruism = role is AgentRole.Doctor or AgentRole.CommunityLeader ? 0.6f + (float)_rng.NextDouble() * 0.4f : (float)_rng.NextDouble(),
+                    AuthorityTrust = (float)_rng.NextDouble(),
+                    Skepticism = (float)_rng.NextDouble(),
+                    Resilience = 0.2f + (float)_rng.NextDouble() * 0.8f
+                };
+            }
 
             int edgeId = role == AgentRole.Doctor && _rng.NextDouble() < 0.50
                 ? Roads.FindNearestEdgeId(Layout.HospitalPoint.X, Layout.HospitalPoint.Z, allowOffRoad: false)
@@ -287,30 +339,39 @@ public sealed class SimulationEngine
             var (sx, sz, dirX, dirZ) = Roads.SampleSidewalkPose(edgeId, progress, lateral);
             (sx, sz) = Layout.PushOutOfBuildings(sx, sz, radius: 0.75f);
 
-            list.Add(new NPCAgent
+            var npc = new NPCAgent
             {
                 Id = i,
                 Name = npcName,
                 Role = role,
                 Occupation = occupation,
+                PersonaBio = personaBio,
+                SurvivedGenerations = vet?.SurvivedRounds ?? 0,
+                VeteranBestToolHint = vet?.BestToolHint ?? string.Empty,
                 X = sx, Z = sz, HomeX = sx, HomeZ = sz, TargetX = sx, TargetZ = sz,
                 HeadingX = dirX, HeadingZ = dirZ,
                 WalkEdgeId = edgeId,
                 WalkPrevNodeId = Roads.Edges[edgeId].FromNodeId,
                 WalkProgress = progress,
                 WalkLateralOffset = lateral,
-                DisasterConfidence = role is AgentRole.Police or AgentRole.Engineer ? 0.22f : 0.08f,
+                // 经历过前世灾难的老兵天生警觉度略高于毫无防备的新人，但仍由其 AI 自主判断
+                DisasterConfidence = vet != null ? 0.34f : (role is AgentRole.Police or AgentRole.Engineer ? 0.22f : 0.08f),
                 SuppliesDays = 1.5f + (float)_rng.NextDouble() * 4.5f,
-                Traits = new AgentTraits
+                Traits = traits
+            };
+
+            if (vet != null && vet.CarryoverMemories.Count > 0)
+            {
+                for (int m = 0; m < vet.CarryoverMemories.Count; m++)
                 {
-                    RiskAversion = (float)_rng.NextDouble(),
-                    Conformity = (float)_rng.NextDouble(),
-                    Altruism = role is AgentRole.Doctor or AgentRole.CommunityLeader ? 0.6f + (float)_rng.NextDouble() * 0.4f : (float)_rng.NextDouble(),
-                    AuthorityTrust = (float)_rng.NextDouble(),
-                    Skepticism = (float)_rng.NextDouble(),
-                    Resilience = 0.2f + (float)_rng.NextDouble() * 0.8f
+                    string lesson = vet.CarryoverMemories[m];
+                    npc.VeteranLessons.Add(lesson);
                 }
-            });
+                // 将最近一条前世生死记忆写入本轮初始记忆，便于观察者面板直观查阅与 AI 自然回忆
+                npc.PushMemory(0f, $"[前世记忆·已活{vet.SurvivedRounds}轮] {vet.CarryoverMemories[0]}", 0.92f);
+            }
+
+            list.Add(npc);
         }
         return list;
     }
@@ -1519,8 +1580,12 @@ public sealed class SimulationEngine
 
     private void TryFinalizeArchive()
     {
-        if (ArchiveLibrary == null || LastArchiveOutcome != null) return;
-        LastArchiveOutcome = ArchiveLibrary.TryArchiveRun(GenerateReport(), TimelineLog);
+        if (LastArchiveOutcome != null || LastGenerationMetric != null) return;
+        var report = GenerateReport();
+        if (ArchiveLibrary != null)
+            LastArchiveOutcome = ArchiveLibrary.TryArchiveRun(report, TimelineLog);
+        if (LineageStore != null)
+            LastGenerationMetric = LineageStore.RecordCompletedRun(this, report);
     }
 
     private void EnforceZombieBuildingCollision()

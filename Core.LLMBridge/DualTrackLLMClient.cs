@@ -193,6 +193,9 @@ public sealed class DualTrackLLMClient : IDisposable
                     factionSupplies = n.IsKol ? (float?)MathF.Round(n.FactionSupplies, 1) : null,
                     alliedKolId = n.AlliedKolId,
                     tool = n.EquippedTool?.Name,
+                    gen = n.SurvivedGenerations > 0 ? $"老兵(已活{n.SurvivedGenerations}轮)" : null,
+                    pastLessons = n.VeteranLessons.Count > 0 ? string.Join("；", n.VeteranLessons.Take(2)) : null,
+                    pastToolHint = !string.IsNullOrWhiteSpace(n.VeteranBestToolHint) ? n.VeteranBestToolHint : null,
                     studiedCase = n.HasStudiedArchive && !string.IsNullOrWhiteSpace(n.StudiedArchiveBrief) ? n.StudiedArchiveBrief : null,
                     foodDays = MathF.Round(n.SuppliesDays, 1),
                     hp = MathF.Round(n.Health, 2),
@@ -229,7 +232,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 "1)必写字段:id,chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),targetIntent(north_camp/supermarket/hospital/library/rally_crowd/follow_kol/stay/roam),followKolId(非KOL自由决定:若你推理后认同并决定加入/继续追随activeKols中某领袖以共享公粮与工具则填其整数id,若决定单打独斗或脱离则填-1;KOL填-1;嘴上答应入伙必须写对应id!),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),speech(<=18字),monologue(<=22字)。persona为空时补<=18字带性格特点与弱点的人格。\n" +
                 "2)自主建派(可选):当kolSlotsLeft>0且isKol=false时,如果你结合性格与职业推理认为单干或现有路线不靠谱、由你带队更能活下去或想掌控资源,可自由填\"becomeKol\":true,\"doctrineName\":\"原创派系名\",\"manifesto\":\"20字内主张\"招人;不想出头则省略。\n" +
                 "3)KOL策略与外交(可选):KOL可自主判断留城rally_crowd拉人囤粮还是带队撤离;当activeKols>=2人时,KOL按自身性格与生存利益自由决定是否用diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}结盟互济或打压抢粮,也可互不干涉。\n" +
-                "4)资料馆学习、工具与互动(可选):若archiveCatalog非空,可自主设targetIntent=\"library\"前往市中心抗灾资料馆研读历代高存活案例;若你已持有studiedCase,请结合学到的历史流程与避坑教训优化决策并分享!craftTool:{name,desc,fire,medical,combat,shield,mobility}(自由发明抗灾装备);replyToId(回复recentChats中speakerId);visualNote(有图时写目击)。\n" +
+                "4)跨世记忆、资料馆学习、工具与互动(可选):若你是gen老兵且带pastLessons，说明你真实保留了前几轮生还记忆，可自主运用前世教训避坑、复刻有效装备或提醒新人，也可按性格保密！若archiveCatalog非空,可自主设targetIntent=\"library\"前往市中心抗灾资料馆研读历代高存活案例;若持有studiedCase请结合历史流程优化决策!craftTool:{name,desc,fire,medical,combat,shield,mobility}(自由发明抗灾装备);replyToId(回复recentChats中speakerId);visualNote(有图时写目击)。\n" +
                 "示例:{\"decisions\":[{\"id\":1,\"persona\":\"强硬务实且多疑,只信实力\",\"chosenAction\":\"HoardSupplies\",\"targetIntent\":\"rally_crowd\",\"followKolId\":-1,\"becomeKol\":true,\"doctrineName\":\"铁壁固守团\",\"manifesto\":\"盲目撤离易堵死,囤粮加固活下去!\",\"sticker\":\"craft_idea\",\"speech\":\"别盲目乱跑,跟我囤粮守防线!\",\"monologue\":\"拉起自己队伍更有活路\"},{\"id\":2,\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"follow_kol\",\"followKolId\":0,\"replyToId\":0,\"sticker\":\"salute_rally\",\"speech\":\"算我一个,大家一起活下去!\",\"monologue\":\"抱团分公粮工具存活率更高\"}]}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);

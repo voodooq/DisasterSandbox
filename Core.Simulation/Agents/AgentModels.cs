@@ -251,6 +251,11 @@ public sealed class NPCAgent
     public int ArchiveStudyCount { get; set; }
     public bool ArchiveStudyPendingAiDigest { get; set; }
 
+    // 跨轮次幸存者代际传承（0 = 本轮全新市民，>=1 = 上一轮生还并保留记忆回归的多世老兵）
+    public int SurvivedGenerations { get; set; }
+    public string VeteranBestToolHint { get; set; } = string.Empty;
+    public List<string> VeteranLessons { get; } = new(4);
+
     public float ActiveBlastShield => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.BlastShielding : 0f;
     public float ActiveMedicalProtection => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.MedicalProtection : 0f;
 

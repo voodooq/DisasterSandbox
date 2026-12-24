@@ -157,11 +157,11 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 前 8 位覆盖全城最具张力的 6 种人格原型 + 2 位易从众市民，立刻引爆多派系诞生与争抢！
-        PickBest(a => (a.Role == AgentRole.CommunityLeader ? 1.5f : 0f) + a.Traits.Altruism + a.Traits.AuthorityTrust);
-        PickBest(a => a.Traits.Skepticism * 1.6f + (1f - a.Traits.Conformity) * 1.2f + (1f - a.Traits.AuthorityTrust));
+        // 前 8 位覆盖跨世老兵与全城最具张力的多种人格原型，立刻引爆“多世老兵预警带队 vs 初生新人观望争辩”！
+        PickBest(a => (a.SurvivedGenerations > 0 ? 3.0f + a.SurvivedGenerations * 0.5f : 0f) + a.Traits.Altruism + (1f - a.Traits.Conformity));
+        PickBest(a => (a.SurvivedGenerations == 0 ? 1.0f : 0f) + a.Traits.Skepticism * 1.6f + (1f - a.Traits.Conformity) * 1.2f + (1f - a.Traits.AuthorityTrust));
         PickBest(a => (1f - a.Traits.Altruism) * 1.8f + (1f - a.Traits.Conformity) * 1.1f + (1f - a.Traits.RiskAversion) * 0.7f);
-        PickBest(a => (a.Role == AgentRole.Engineer ? 1.2f : 0f) + (1f - a.Traits.Conformity) * 1.2f + a.Traits.RiskAversion);
+        PickBest(a => (a.SurvivedGenerations > 0 ? 2.2f : 0f) + (a.Role == AgentRole.Engineer ? 1.2f : 0f) + (1f - a.Traits.Conformity) * 1.2f + a.Traits.RiskAversion);
         PickBest(a => a.Traits.Conformity * 1.5f + a.Traits.RiskAversion * 0.8f); // 首位易响应站队市民
         PickBest(a => (a.Role is AgentRole.Doctor or AgentRole.Police ? 1.4f : 0f) + a.Traits.Altruism + (1f - a.Traits.Conformity));
         PickBest(a => a.Traits.Conformity * 1.4f + a.Traits.Skepticism * 0.7f);   // 次位易响应/摇摆市民
@@ -293,6 +293,8 @@ public sealed class LLMScheduler : IDisposable
                 HasStudiedArchive = src.HasStudiedArchive,
                 StudiedArchiveTitle = src.StudiedArchiveTitle,
                 StudiedArchiveBrief = src.StudiedArchiveBrief,
+                SurvivedGenerations = src.SurvivedGenerations,
+                VeteranBestToolHint = src.VeteranBestToolHint,
                 SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
@@ -303,6 +305,8 @@ public sealed class LLMScheduler : IDisposable
             };
             for (int m = 0; m < Math.Min(3, src.Memories.Count); m++)
                 snap.Memories.Add(src.Memories[m]);
+            for (int v = 0; v < Math.Min(2, src.VeteranLessons.Count); v++)
+                snap.VeteranLessons.Add(src.VeteranLessons[v]);
 
             batchSnapshots.Add((snap, req.Priority));
         }

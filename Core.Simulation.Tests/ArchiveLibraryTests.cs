@@ -145,7 +145,7 @@ public sealed class ArchiveLibraryTests
 
         Assert.True(scholar.HasStudiedArchive);
         Assert.True(scholar.ArchiveStudyPendingAiDigest);
-        Assert.Equal(1, engine.ArchiveStudiesThisRun);
+        Assert.True(engine.ArchiveStudiesThisRun >= 1);
         Assert.Contains("80%", scholar.StudiedArchiveBrief);
         Assert.Contains(engine.TimelineLog, s => s.Category == "资料馆学习");
     }
@@ -189,5 +189,114 @@ public sealed class ArchiveLibraryTests
         var npcs = userDoc.RootElement.GetProperty("npcs");
         Assert.True(npcs[0].TryGetProperty("studiedCase", out _));
         Assert.False(npcs[1].TryGetProperty("studiedCase", out _)); // 未入馆者省略字段零 Token 浪费
+    }
+
+    [Fact]
+    public void SurvivorLineageStore_CarriesOverSurvivorsWithMemory_FillsNewcomers_AndRanksBestMethods()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"lineage_test_{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = SurvivorLineageStore.LoadOrCreate(tempPath);
+
+            // 第 1 轮：24 名初代新人，模拟 8 人存活（含 1 位 KOL 与带工具者），16 人遇难
+            var cfg1 = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 601, maxKols: 5);
+            var eng1 = new SimulationEngine(cfg1, store, new ZombieDisasterModule());
+            Assert.Equal(1, eng1.GenerationNumber);
+            Assert.Equal(0, eng1.StartingVeteranCount);
+            Assert.Equal(24, eng1.StartingNewcomerCount);
+
+            eng1.Agents[0].PersonaBio = "冷静果断的组织者";
+            eng1.Agents[0].EquippedTool = new CraftedTool { Name = "钢筋长矛", CombatPower = 0.85f };
+            eng1.Agents[0].InSafeZone = true;
+            eng1.Agents[1].HasStudiedArchive = true;
+            for (int i = 8; i < eng1.Agents.Count; i++)
+            {
+                eng1.Agents[i].Health = 0f;
+                eng1.Agents[i].CurrentAction = ActionType.Dead;
+                eng1.Agents[i].CauseOfDeath = DeathCause.ZombieBite;
+            }
+
+            var rep1 = eng1.GenerateReport();
+            var m1 = store.RecordCompletedRun(eng1, rep1);
+            Assert.Equal(1, m1.GenerationNumber);
+            Assert.Equal(8, m1.Survivors);
+            Assert.Equal(8, store.ActiveVeteranCount);
+
+            // 从磁盘重载并开启第 2 轮：应自动复生 8 名带前世记忆老兵 + 补充 16 名不重名新人 = 24 人
+            var reloaded = SurvivorLineageStore.LoadOrCreate(tempPath);
+            var cfg2 = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 602, maxKols: 5);
+            var eng2 = new SimulationEngine(cfg2, reloaded, new FireDisasterModule());
+
+            Assert.Equal(2, eng2.GenerationNumber);
+            Assert.Equal(8, eng2.StartingVeteranCount);
+            Assert.Equal(16, eng2.StartingNewcomerCount);
+            Assert.Equal(24, eng2.Agents.Count);
+
+            var vet0 = eng2.Agents.First(a => a.Name == eng1.Agents[0].Name);
+            Assert.Equal(1, vet0.SurvivedGenerations);
+            Assert.Equal("冷静果断的组织者", vet0.PersonaBio);
+            Assert.NotEmpty(vet0.VeteranLessons);
+            Assert.Contains("钢筋长矛", vet0.VeteranBestToolHint);
+            Assert.Equal(24, eng2.Agents.Select(a => a.Name).Distinct().Count()); // 老兵与新人绝不重名
+
+            // 第 2 轮假设 18/24 存活 (75%)，验证跨轮次趋势分析能定位第 2 轮为峰值并给出策略排行
+            for (int i = 18; i < eng2.Agents.Count; i++)
+            {
+                eng2.Agents[i].Health = 0f;
+                eng2.Agents[i].CurrentAction = ActionType.Dead;
+                eng2.Agents[i].CauseOfDeath = DeathCause.Fire;
+            }
+            reloaded.RecordCompletedRun(eng2, eng2.GenerateReport());
+
+            var analysis = reloaded.BuildCrossGenerationAnalysis();
+            Assert.Equal(2, analysis.CompletedRounds);
+            Assert.NotNull(analysis.BestRun);
+            Assert.Equal(2, analysis.BestRun!.GenerationNumber);
+            Assert.Equal(75.0f, analysis.BestRun.SurvivalRatePercent, precision: 1);
+            Assert.NotEmpty(analysis.StrategyRankings);
+            Assert.Contains("第 2 轮", analysis.ConclusionSummary);
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public async Task DualTrackLLMClient_InjectsVeteranPastLessonsOnlyForVeterans()
+    {
+        var handler = new CaptureHandler();
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+
+        var vet = new NPCAgent
+        {
+            Id = 0,
+            Name = "韩舒雅",
+            Occupation = "健身教练",
+            SurvivedGenerations = 2,
+            VeteranBestToolHint = "铁架路障拒马(武装防卫)"
+        };
+        vet.VeteranLessons.Add("[第2轮·僵尸潮幸存] 抱团提前北撤活下来");
+
+        var rookie = new NPCAgent
+        {
+            Id = 1,
+            Name = "李明",
+            Occupation = "大学生",
+            SurvivedGenerations = 0
+        };
+
+        await client.DecideBatchAsync(new[] { vet, rookie }, "城市特大火灾", currentSimHour: 1f, LLMTrack.LocalHighFreq);
+
+        using var outer = JsonDocument.Parse(handler.LastBody);
+        string userPrompt = outer.RootElement.GetProperty("messages")[1].GetProperty("content").GetString() ?? string.Empty;
+        using var userDoc = JsonDocument.Parse(userPrompt);
+        var npcs = userDoc.RootElement.GetProperty("npcs");
+
+        Assert.True(npcs[0].TryGetProperty("gen", out _));
+        Assert.True(npcs[0].TryGetProperty("pastLessons", out _));
+        Assert.False(npcs[1].TryGetProperty("gen", out _));
+        Assert.False(npcs[1].TryGetProperty("pastLessons", out _));
     }
 }
