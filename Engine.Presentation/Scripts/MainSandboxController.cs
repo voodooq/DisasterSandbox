@@ -40,7 +40,15 @@ public partial class MainSandboxController : Node3D
 	private int _selectedNpcId = 0;
 	private float _uiRefreshAccum;
 	private float _simAccum;
+	private float _visionCaptureAccum;
 	private bool _endgameShown;
+	private bool _chatFeedExpanded = true;
+
+	// 底部全城实时互动聊天气泡流（含图片表情贴纸，点击可定位发言人）
+	private PanelContainer _chatFeedPanel = null!;
+	private VBoxContainer _chatFeedList = null!;
+	private Button _btnToggleChatFeed = null!;
+	private Button _btnToggleVision = null!;
 
 	// 顶部突发黑天鹅与外交权谋快讯队列
 	private readonly Queue<NewsAlertEvent> _newsQueue = new();
@@ -162,9 +170,20 @@ public partial class MainSandboxController : Node3D
 			OpenEndgameSummary();
 		}
 
-		// 异步 LLM 调度每帧非阻塞推进（耗时 < 0.05ms）
+		// 异步 LLM 调度每帧非阻塞推进（耗时 < 0.05ms）；若开启多模态看图，每 16 秒自动抓一帧低分辨率现场缩略图喂给 AI
 		if (!_paused && !_engine.IsCompleted)
+		{
+			if (_llmScheduler.EnableVision && _llmScheduler.Mode != LLMRunMode.DemoMock)
+			{
+				_visionCaptureAccum += dt;
+				if (_visionCaptureAccum >= 16.0f)
+				{
+					_visionCaptureAccum = 0f;
+					CaptureViewportForVision();
+				}
+			}
 			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
+		}
 
 		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid);
 		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt);
@@ -183,9 +202,32 @@ public partial class MainSandboxController : Node3D
 		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
 		_bubblePool.ShowBubble(
 			evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
-			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount, evt.Occupation, evt.DoctrineTitle);
+			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount,
+			evt.Occupation, evt.DoctrineTitle, evt.ReplyToName, evt.StickerId);
+		AppendChatFeedRow(evt);
 		if (evt.NpcId == _selectedNpcId)
 			RefreshHudText();
+	}
+
+	/// <summary>
+	/// 抓取当前 3D 视口轻量化缩略图（384×216 JPEG Base64，仅 ~15KB），喂给开启多模态图片识别的大模型
+	/// </summary>
+	private void CaptureViewportForVision()
+	{
+		try
+		{
+			var tex = GetViewport()?.GetTexture();
+			var img = tex?.GetImage();
+			if (img == null) return;
+			img.Resize(384, 216, Image.Interpolation.Bilinear);
+			byte[] jpgBytes = img.SaveJpgToBuffer(0.68f);
+			if (jpgBytes != null && jpgBytes.Length > 0)
+				_llmScheduler.LatestSceneImageBase64 = Convert.ToBase64String(jpgBytes);
+		}
+		catch (InvalidOperationException)
+		{
+			// 视口尚未就绪时静默跳过，等待下一周期抓帧
+		}
 	}
 
 	private int GetSelectedMaxKols() => _optMaxKols?.Selected switch
@@ -228,6 +270,12 @@ public partial class MainSandboxController : Node3D
 		_newsBannerPanel.Visible = false;
 
 		_bubblePool.ClearAll();
+		if (_chatFeedList != null)
+		{
+			foreach (Node child in _chatFeedList.GetChildren())
+				child.QueueFree();
+		}
+		_visionCaptureAccum = 13.0f; // 开局 3 秒后自动抓首帧现场图供多模态大模型观察
 		_llmScheduler.ResetForNewSimulation(_engine);
 		ApplySelectedLlmTrack(_optLlmTrack.Selected);
 
@@ -512,7 +560,29 @@ public partial class MainSandboxController : Node3D
 		};
 		leftBox.AddChild(_optLlmTrack);
 
-		var btnSpeakNow = new Button { Text = "💬 触发选中与领袖发言" };
+		var visionRow = new HBoxContainer();
+		visionRow.AddThemeConstantOverride("separation", 6);
+		_btnToggleVision = new Button { Text = "👁️ 多模态看图:开", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_btnToggleVision.Pressed += () =>
+		{
+			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
+			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 多模态看图:开" : "👁️ 多模态看图:关";
+			if (_llmScheduler.EnableVision) CaptureViewportForVision();
+		};
+		visionRow.AddChild(_btnToggleVision);
+
+		var btnSnapVision = new Button { Text = "📷 拍现场" };
+		btnSnapVision.Pressed += () =>
+		{
+			CaptureViewportForVision();
+			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家拍摄现场画面触发多模态观察", forceBypassCooldown: true);
+			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 2);
+			RefreshHudText();
+		};
+		visionRow.AddChild(btnSnapVision);
+		leftBox.AddChild(visionRow);
+
+		var btnSpeakNow = new Button { Text = "💬 触发选中与领袖互动发言" };
 		btnSpeakNow.Pressed += () =>
 		{
 			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "手动触发焦点发言", forceBypassCooldown: true);
@@ -623,8 +693,115 @@ public partial class MainSandboxController : Node3D
 		_lblNpcDetail.AddThemeFontSizeOverride("font_size", 13);
 		rightBox.AddChild(_lblNpcDetail);
 
+		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
+		BuildLiveChatFeed(canvas, hudTheme);
+
 		// 顶层构建终局总结大屏弹窗（覆盖在所有 HUD 之上，初始隐藏）
 		BuildEndgameOverlay(canvas, hudTheme);
+	}
+
+	private void BuildLiveChatFeed(CanvasLayer canvas, Theme hudTheme)
+	{
+		_chatFeedPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
+		_chatFeedPanel.AnchorLeft = 0.24f;
+		_chatFeedPanel.AnchorRight = 0.72f;
+		_chatFeedPanel.AnchorTop = 1.0f;
+		_chatFeedPanel.AnchorBottom = 1.0f;
+		_chatFeedPanel.OffsetLeft = 0f;
+		_chatFeedPanel.OffsetRight = 0f;
+		_chatFeedPanel.OffsetTop = -176f;
+		_chatFeedPanel.OffsetBottom = -10f;
+		_chatFeedPanel.ClipContents = true;
+		canvas.AddChild(_chatFeedPanel);
+
+		var root = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		root.AddThemeConstantOverride("separation", 4);
+		_chatFeedPanel.AddChild(root);
+
+		var header = new HBoxContainer();
+		var lblTitle = new Label
+		{
+			Text = "💬 全城 NPC / KOL 实时互动广场（含图片表情 · 点击条目飞镜头定位）",
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		lblTitle.AddThemeFontSizeOverride("font_size", 12);
+		lblTitle.AddThemeColorOverride("font_color", new Color(0.64f, 0.92f, 1.0f));
+		header.AddChild(lblTitle);
+
+		_btnToggleChatFeed = new Button { Text = "收起" };
+		_btnToggleChatFeed.AddThemeFontSizeOverride("font_size", 11);
+		_btnToggleChatFeed.Pressed += () =>
+		{
+			_chatFeedExpanded = !_chatFeedExpanded;
+			_chatFeedList.GetParent<Control>().Visible = _chatFeedExpanded;
+			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -176f : -42f;
+			_btnToggleChatFeed.Text = _chatFeedExpanded ? "收起" : "展开";
+		};
+		header.AddChild(_btnToggleChatFeed);
+		root.AddChild(header);
+
+		var scroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		root.AddChild(scroll);
+
+		_chatFeedList = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_chatFeedList.AddThemeConstantOverride("separation", 4);
+		scroll.AddChild(_chatFeedList);
+	}
+
+	private void AppendChatFeedRow(SpeechEventArgs evt)
+	{
+		if (_chatFeedList == null) return;
+
+		var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		row.AddThemeConstantOverride("separation", 6);
+
+		var icon = new TextureRect
+		{
+			Texture = StickerTextureLibrary.GetSticker(evt.StickerId),
+			CustomMinimumSize = new Vector2(26, 26),
+			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+			SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+		};
+		row.AddChild(icon);
+
+		string badge = evt.IsKol ? $"👑{evt.NpcName}({evt.Occupation})" : $"{evt.NpcName}({evt.Occupation})";
+		string replyPart = !string.IsNullOrWhiteSpace(evt.ReplyToName) ? $" ↩@{evt.ReplyToName}:" : ":";
+		string visionTag = !string.IsNullOrWhiteSpace(evt.VisualObservation) ? " [👁️现场]" : "";
+
+		int speakerId = evt.NpcId;
+		var btn = new Button
+		{
+			Alignment = HorizontalAlignment.Left,
+			ClipText = true,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(0, 26),
+			Text = $" {badge}{replyPart} 「{evt.SpeechBubble}」{visionTag}"
+		};
+		btn.AddThemeFontSizeOverride("font_size", 12);
+		if (evt.IsKol)
+			btn.AddThemeColorOverride("font_color", new Color(1.0f, 0.90f, 0.56f));
+		btn.Pressed += () => FocusNpcById(speakerId, triggerLlm: false);
+		row.AddChild(btn);
+
+		_chatFeedList.AddChild(row);
+		_chatFeedList.MoveChild(row, 0);
+
+		while (_chatFeedList.GetChildCount() > 12)
+		{
+			var oldest = _chatFeedList.GetChild(_chatFeedList.GetChildCount() - 1);
+			_chatFeedList.RemoveChild(oldest);
+			oldest.QueueFree();
+		}
 	}
 
 	private void BuildNewsBanner(CanvasLayer canvas, Theme hudTheme)

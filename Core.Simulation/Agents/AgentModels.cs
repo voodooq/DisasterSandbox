@@ -134,11 +134,14 @@ public sealed class LLMDirective
     public float BroadcastConfidence { get; init; }
     public Dictionary<ActionType, float> ActionBiases { get; init; } = new();
 
-    // 开放式 AI 自主演化扩展字段：自由创派主张、自由发明工具、自主外交权谋
+    // 开放式 AI 自主演化扩展字段：自由创派主张、自由发明工具、自主外交权谋、@回复互动、图片表情与视觉观察
     public string? ProposedDoctrineName { get; init; }
     public string? ProposedManifesto { get; init; }
     public CraftedTool? InventedTool { get; init; }
     public AIDiplomacyOrder? DiplomacyOrder { get; init; }
+    public int? ReplyToNpcId { get; init; }
+    public string StickerId { get; init; } = string.Empty;
+    public string VisualObservation { get; init; } = string.Empty;
 }
 
 public sealed class NPCAgent

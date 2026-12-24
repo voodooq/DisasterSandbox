@@ -12,6 +12,22 @@ public enum LLMRunMode
     DemoMock = 2     // 离线演示规则台词（用于无本地模型时快速验收 3D 气泡与策略偏置）
 }
 
+public sealed record PublicChatEntry(
+    int SpeakerId,
+    string SpeakerName,
+    string Occupation,
+    bool IsKol,
+    string DoctrineTitle,
+    int? ReplyToId,
+    string ReplyToName,
+    string Speech,
+    string StickerId,
+    string VisualNote,
+    float SimHour,
+    float X,
+    float Z
+);
+
 public sealed record SpeechEventArgs(
     int NpcId,
     string NpcName,
@@ -25,7 +41,11 @@ public sealed record SpeechEventArgs(
     KolIdeology Ideology = KolIdeology.None,
     int FollowerCount = 0,
     string Occupation = "市民",
-    string DoctrineTitle = ""
+    string DoctrineTitle = "",
+    int? ReplyToNpcId = null,
+    string ReplyToName = "",
+    string StickerId = "",
+    string VisualObservation = ""
 );
 
 /// <summary>
@@ -40,11 +60,24 @@ public sealed class LLMScheduler : IDisposable
     public TriggerGate Gate { get; }
     public DualTrackLLMClient Client { get; }
     public LLMRunMode Mode { get; set; } = LLMRunMode.LocalOllama;
+    /// <summary>
+    /// 是否开启多模态视觉看图（将 Godot 3D 视口缩略图随请求发给支持图片识别的大模型）
+    /// </summary>
+    public bool EnableVision { get; set; } = true;
+    /// <summary>
+    /// 最近一帧 3D 场景轻量化 JPEG Base64 截图（由表现层定期注入）
+    /// </summary>
+    public string? LatestSceneImageBase64 { get; set; }
+    /// <summary>
+    /// 全城近期公开交流与 @回复动态流（最多保留 24 条）
+    /// </summary>
+    public IReadOnlyList<PublicChatEntry> RecentChats => _recentChats;
 
     public event Action<SpeechEventArgs>? OnSpeechGenerated;
 
     private readonly ConcurrentQueue<(int NpcId, LLMDirective Directive, TriggerPriority Priority, bool IsMock)> _completed = new();
     private readonly List<TriggerRequest> _dequeueBuf = new(8);
+    private readonly List<PublicChatEntry> _recentChats = new(24);
     private readonly float[] _lastConfidenceSnapshot = new float[4096];
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly Random _diplomacyRng = new(2026);
@@ -73,6 +106,7 @@ public sealed class LLMScheduler : IDisposable
     {
         Gate.Reset();
         while (_completed.TryDequeue(out _)) { }
+        _recentChats.Clear();
         _clockSec = 0;
         _p1ScanTimerSec = 0;
         _p2ScanTimerSec = 0;
@@ -215,6 +249,26 @@ public sealed class LLMScheduler : IDisposable
             });
         }
 
+        // 收集最近 6 条公开聊天记录（供 NPC/KOL 互相 @回复、反驳、附和与表情互动）
+        var recentChatPayload = new List<object>(6);
+        int chatTake = Math.Min(6, _recentChats.Count);
+        for (int c = 0; c < chatTake; c++)
+        {
+            var ch = _recentChats[c];
+            recentChatPayload.Add(new
+            {
+                speakerId = ch.SpeakerId,
+                speakerName = ch.SpeakerName,
+                occupation = ch.Occupation,
+                isKol = ch.IsKol,
+                doctrine = ch.DoctrineTitle,
+                replyTo = ch.ReplyToName,
+                speech = ch.Speech,
+                sticker = ch.StickerId
+            });
+        }
+
+        string? visionFrame = EnableVision ? LatestSceneImageBase64 : null;
         float simHour = engine.ElapsedSimHours;
         LLMRunMode modeSnapshot = Mode;
 
@@ -224,11 +278,12 @@ public sealed class LLMScheduler : IDisposable
             {
                 if (modeSnapshot == LLMRunMode.DemoMock)
                 {
-                    // 模拟轻度异步延迟，演示 100% 离线气泡、自由发明工具与策略偏置链路
+                    // 模拟轻度异步延迟，演示 100% 离线气泡、@回复互动、图片表情与自由发明工具链路
                     await Task.Delay(120, _lifetimeCts.Token);
+                    PublicChatEntry? latestChat = _recentChats.Count > 0 ? _recentChats[0] : null;
                     foreach (var (snap, prio) in batchSnapshots)
                     {
-                        var dir = BuildDeterministicDemoDirective(snap, disasterName, simHour);
+                        var dir = BuildDeterministicDemoDirective(snap, disasterName, simHour, latestChat);
                         _completed.Enqueue((snap.Id, dir, prio, true));
                     }
                     return;
@@ -252,7 +307,9 @@ public sealed class LLMScheduler : IDisposable
                     simHour,
                     track,
                     _lifetimeCts.Token,
-                    activeKolIntel);
+                    activeKolIntel,
+                    recentChatPayload,
+                    visionFrame);
 
                 foreach (var kv in directives)
                 {
@@ -287,6 +344,8 @@ public sealed class LLMScheduler : IDisposable
 
             if (!string.IsNullOrWhiteSpace(item.Directive.InnerMonologue))
                 npc.PushMemory(engine.ElapsedSimHours, $"[思考] {item.Directive.InnerMonologue}", 0.7f);
+            if (!string.IsNullOrWhiteSpace(item.Directive.VisualObservation))
+                npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
 
             // 1. 开放式 KOL 原创主张与行动偏置应用（不限死 4 派系，由大模型结合职业与性格自由演化！）
             if (npc.IsKol && !npc.IsPlayerAppointedKol &&
@@ -327,6 +386,28 @@ public sealed class LLMScheduler : IDisposable
                 engine.Kols.ApplyAiDiplomacyOrder(npc, dip, engine.Agents, engine.Grid, engine.ElapsedSimHours, _diplomacyRng);
             }
 
+            // 4. 处理 NPC 与 KOL 之间的 @回复真实社交互动（写入对方记忆并双向影响信念）
+            int? replyToId = item.Directive.ReplyToNpcId;
+            string replyToName = string.Empty;
+            if (replyToId is int targetId && targetId >= 0 && targetId < agents.Count && targetId != npc.Id && agents[targetId].IsAlive)
+            {
+                var target = agents[targetId];
+                replyToName = target.Name;
+                if (!string.IsNullOrWhiteSpace(item.Directive.SpeechBubble))
+                {
+                    target.PushMemory(engine.ElapsedSimHours, $"收到 {npc.Occupation}{npc.Name} @回复：「{item.Directive.SpeechBubble}」", 0.72f);
+                    if (item.Directive.BroadcastConfidence > 0.05f)
+                        BeliefPropagator.ApplyMessage(target, InfoSourceType.SocialChat, item.Directive.BroadcastConfidence, engine.ElapsedSimHours, npc.IsKol ? 0.65f : 0.45f);
+                    // 若是普通市民主动响应某位 KOL，且该 KOL 不是对手，略微增强追随好感
+                    if (!npc.IsKol && target.IsKol && npc.FollowingKolId == target.Id)
+                        npc.Allegiance = MathF.Min(1f, npc.Allegiance + 0.08f);
+                }
+            }
+            else
+            {
+                replyToId = null;
+            }
+
             // 活跃 KOL / 社区领袖 / 医生 / 警员的公开喊话自动向周边市民传播信念
             if ((npc.IsKol || npc.Role is AgentRole.CommunityLeader or AgentRole.Doctor or AgentRole.Police)
                 && item.Directive.BroadcastConfidence > 0.05f)
@@ -334,8 +415,18 @@ public sealed class LLMScheduler : IDisposable
                 PropagateLeaderShout(engine, npc, item.Directive.BroadcastConfidence);
             }
 
+            string stickerId = ResolveFallbackSticker(npc, item.Directive);
+            string doctrineTitle = npc.IsKol ? KolSystem.GetKolDoctrineTitle(npc) : string.Empty;
+
             if (!string.IsNullOrWhiteSpace(item.Directive.SpeechBubble))
             {
+                _recentChats.Insert(0, new PublicChatEntry(
+                    npc.Id, npc.Name, npc.Occupation, npc.IsKol, doctrineTitle,
+                    replyToId, replyToName, item.Directive.SpeechBubble, stickerId,
+                    item.Directive.VisualObservation, engine.ElapsedSimHours, npc.X, npc.Z));
+                if (_recentChats.Count > 24)
+                    _recentChats.RemoveAt(_recentChats.Count - 1);
+
                 OnSpeechGenerated?.Invoke(new SpeechEventArgs(
                     npc.Id,
                     npc.Name,
@@ -349,7 +440,11 @@ public sealed class LLMScheduler : IDisposable
                     npc.Ideology,
                     npc.FollowerCount,
                     npc.Occupation,
-                    npc.IsKol ? KolSystem.GetKolDoctrineTitle(npc) : string.Empty));
+                    doctrineTitle,
+                    replyToId,
+                    replyToName,
+                    stickerId,
+                    item.Directive.VisualObservation));
             }
         }
     }
@@ -422,7 +517,24 @@ public sealed class LLMScheduler : IDisposable
         }
     }
 
-    private static LLMDirective BuildDeterministicDemoDirective(NPCAgent npc, string disasterName, float simHour)
+    private static string ResolveFallbackSticker(NPCAgent npc, LLMDirective dir)
+    {
+        if (!string.IsNullOrWhiteSpace(dir.StickerId))
+            return dir.StickerId;
+        if (dir.InventedTool != null) return "craft_idea";
+        if (dir.DiplomacyOrder is AIDiplomacyOrder dip)
+            return dip.Action.Equals("ally", StringComparison.OrdinalIgnoreCase) ? "ally_shake" : "knife_betray";
+        if (npc.SuppliesDays < 0.7f) return "hungry_cry";
+        if (npc.VehicleId != null) return "car_go";
+        if (npc.Role == AgentRole.Doctor) return "medic_heart";
+        if (npc.CurrentAction == ActionType.LootSupplies) return "angry_fight";
+        if (npc.CurrentAction == ActionType.FleeDanger || npc.Panic > 0.72f) return "fire_panic";
+        if (npc.Traits.Skepticism > 0.65f && npc.DisasterConfidence < 0.5f) return "skeptic_eye";
+        if (npc.IsKol) return "salute_rally";
+        return "sos_help";
+    }
+
+    private static LLMDirective BuildDeterministicDemoDirective(NPCAgent npc, string disasterName, float simHour, PublicChatEntry? latestChat = null)
     {
         var biases = new Dictionary<ActionType, float>();
         string speech;
@@ -584,6 +696,25 @@ public sealed class LLMScheduler : IDisposable
             };
         }
 
+        int? mockReplyTo = null;
+        if (latestChat != null && latestChat.SpeakerId != npc.Id && !npc.IsPlayerAppointedKol)
+        {
+            // 离线演示模式下也模拟真实的 @回复交流互动（附和、质疑或呼应）
+            mockReplyTo = latestChat.SpeakerId;
+            if (npc.Traits.Skepticism > 0.65f && latestChat.IsKol && npc.DisasterConfidence < 0.55f)
+                speech = $"@{latestChat.SpeakerName} 别光喊口号，你手里真有足够物资养活大家吗？";
+            else if (npc.FollowingKolId == latestChat.SpeakerId)
+                speech = $"@{latestChat.SpeakerName} 收到！我这就带上物资紧跟队伍走！";
+        }
+
+        string mockSticker = mockTool != null ? "craft_idea"
+            : npc.SuppliesDays < 0.8f ? "hungry_cry"
+            : npc.Role == AgentRole.Doctor ? "medic_heart"
+            : npc.CurrentAction == ActionType.LootSupplies ? "angry_fight"
+            : npc.Traits.Skepticism > 0.65f && npc.DisasterConfidence < 0.5f ? "skeptic_eye"
+            : npc.Panic > 0.65f ? "fire_panic"
+            : npc.IsKol ? "salute_rally" : "sos_help";
+
         return new LLMDirective
         {
             ActiveUntilHour = simHour + 6.0f,
@@ -592,7 +723,9 @@ public sealed class LLMScheduler : IDisposable
             InnerMonologue = monologue,
             BroadcastConfidence = broadcastConf,
             ActionBiases = biases,
-            InventedTool = mockTool
+            InventedTool = mockTool,
+            ReplyToNpcId = mockReplyTo,
+            StickerId = mockSticker
         };
     }
 

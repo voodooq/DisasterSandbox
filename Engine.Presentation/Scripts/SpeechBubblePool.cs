@@ -24,7 +24,9 @@ public partial class SpeechBubblePool : Control
 	{
 		public PanelContainer Panel = null!;
 		public StyleBoxFlat Style = null!;
+		public TextureRect StickerIcon = null!;
 		public Label RoleLabel = null!;
+		public Label ReplyLabel = null!;
 		public Label SpeechLabel = null!;
 		public int NpcId = -1;
 		public float RemainingSec;
@@ -66,9 +68,24 @@ public partial class SpeechBubblePool : Control
 			};
 			panel.AddThemeStyleboxOverride("panel", style);
 
+			var hbox = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
+			hbox.AddThemeConstantOverride("separation", 8);
+			panel.AddChild(hbox);
+
+			// 左侧 40×40 彩色图片表情贴纸（支持 NPC/KOL 互动发表情包！）
+			var stickerIcon = new TextureRect
+			{
+				MouseFilter = MouseFilterEnum.Ignore,
+				CustomMinimumSize = new Vector2(40, 40),
+				ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+				StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+				SizeFlagsVertical = SizeFlags.ShrinkCenter
+			};
+			hbox.AddChild(stickerIcon);
+
 			var vbox = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
 			vbox.AddThemeConstantOverride("separation", 2);
-			panel.AddChild(vbox);
+			hbox.AddChild(vbox);
 
 			var roleLbl = new Label
 			{
@@ -78,11 +95,20 @@ public partial class SpeechBubblePool : Control
 			roleLbl.AddThemeColorOverride("font_color", new Color(0.75f, 0.90f, 1.0f));
 			vbox.AddChild(roleLbl);
 
+			var replyLbl = new Label
+			{
+				MouseFilter = MouseFilterEnum.Ignore,
+				Visible = false
+			};
+			replyLbl.AddThemeFontSizeOverride("font_size", 12);
+			replyLbl.AddThemeColorOverride("font_color", new Color(0.56f, 0.96f, 0.80f));
+			vbox.AddChild(replyLbl);
+
 			var speechLbl = new Label
 			{
 				MouseFilter = MouseFilterEnum.Ignore,
 				AutowrapMode = TextServer.AutowrapMode.WordSmart,
-				CustomMinimumSize = new Vector2(180, 0)
+				CustomMinimumSize = new Vector2(185, 0)
 			};
 			speechLbl.AddThemeFontSizeOverride("font_size", 15);
 			speechLbl.AddThemeColorOverride("font_color", new Color(0.98f, 0.99f, 1.0f));
@@ -93,7 +119,9 @@ public partial class SpeechBubblePool : Control
 			{
 				Panel = panel,
 				Style = style,
+				StickerIcon = stickerIcon,
 				RoleLabel = roleLbl,
+				ReplyLabel = replyLbl,
 				SpeechLabel = speechLbl
 			};
 		}
@@ -120,7 +148,9 @@ public partial class SpeechBubblePool : Control
 		KolIdeology ideology = KolIdeology.None,
 		int followerCount = 0,
 		string occupation = "",
-		string doctrineTitle = "")
+		string doctrineTitle = "",
+		string replyToName = "",
+		string stickerId = "")
 	{
 		if (string.IsNullOrWhiteSpace(speech)) return;
 
@@ -214,7 +244,17 @@ public partial class SpeechBubblePool : Control
 		target.NpcId = npcId;
 		target.RemainingSec = BubbleDurationSec;
 		target.Style.BorderColor = border;
+		target.StickerIcon.Texture = StickerTextureLibrary.GetSticker(stickerId);
 		target.RoleLabel.Text = headerTag;
+		if (!string.IsNullOrWhiteSpace(replyToName))
+		{
+			target.ReplyLabel.Text = $"↩ 回复 @{replyToName}";
+			target.ReplyLabel.Visible = true;
+		}
+		else
+		{
+			target.ReplyLabel.Visible = false;
+		}
 		target.SpeechLabel.Text = speech;
 		target.Panel.Modulate = Colors.White;
 		target.Panel.ResetSize();

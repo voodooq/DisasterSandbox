@@ -120,7 +120,7 @@ public sealed class DualTrackLLMClient : IDisposable
         track == LLMTrack.LocalHighFreq ? _local : _cloud;
 
     /// <summary>
-    /// 异步批量决策接口：将 1~6 名 NPC 打包进一次请求，支持自由创派主张、开放式武器/工具发明与 KOL 自主外交权谋
+    /// 异步批量决策接口：将 1~6 名 NPC 打包进一次请求，支持多模态现场图片识别（Vision）、NPC/KOL @回复互动、图片表情贴纸、自由工具发明与自主外交
     /// </summary>
     public async Task<Dictionary<int, LLMDirective>> DecideBatchAsync(
         IReadOnlyList<NPCAgent> batch,
@@ -128,7 +128,9 @@ public sealed class DualTrackLLMClient : IDisposable
         float currentSimHour,
         LLMTrack track = LLMTrack.LocalHighFreq,
         CancellationToken externalCt = default,
-        IReadOnlyList<object>? activeKolIntel = null)
+        IReadOnlyList<object>? activeKolIntel = null,
+        IReadOnlyList<object>? recentChats = null,
+        string? sceneImageBase64 = null)
     {
         var result = new Dictionary<int, LLMDirective>();
         if (batch.Count == 0) return result;
@@ -190,62 +192,100 @@ public sealed class DualTrackLLMClient : IDisposable
                 };
             }
 
-            var payload = new
+            string userTextJson = JsonSerializer.Serialize(new
             {
-                model = ep.Model,
-                temperature = 0.60,
-                max_tokens = 960,
-                response_format = new { type = "json_object" },
-                messages = new object[]
-                {
-                    new
-                    {
-                        role = "system",
-                        content = "你是高智商灾难社会沙盒AI大脑。1)严格贴合每位NPC的occupation职业、traits性格与处境发言；2)若isKol=true且非固定口号，可结合职业性格自由原创独特主张doctrineName(<=12字)与manifesto(<=24字)，并参考activeKols情报决定diplomacy(action:ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；3)不限制道具类型！若equippedTool为空且遇危机，NPC可自发利用身边材料构思发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,按物理原理填fire/medical/combat/shield/mobility五项0~1效应权重)。仅输出严格JSON:{\"decisions\":[{\"id\":0,\"speech\":\"<=20字喊话\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}"
-                    },
-                    new
-                    {
-                        role = "user",
-                        content = JsonSerializer.Serialize(new
-                        {
-                            disaster = disasterName,
-                            simHour = MathF.Round(currentSimHour, 1),
-                            activeKols = activeKolIntel ?? Array.Empty<object>(),
-                            npcs = compactNpcs
-                        })
-                    }
-                }
-            };
+                disaster = disasterName,
+                simHour = MathF.Round(currentSimHour, 1),
+                activeKols = activeKolIntel ?? Array.Empty<object>(),
+                recentChats = recentChats ?? Array.Empty<object>(),
+                npcs = compactNpcs
+            });
 
+            const string sysPrompt =
+                "你是多模态高智商灾难沙盒AI大脑。1)严格贴合每位NPC的occupation职业、traits性格与处境发言；若附带现场3D画面截图，结合亲眼看到的火势/堵车/人群细节写入visualNote并融入发言；" +
+                "2)阅读recentChats积极交流互动：可针对某位KOL或市民的喊话进行反驳/附和/求救/挑衅，填replyToId为其speakerId，并为每条发言配一个最传神的图片表情sticker(从fire_panic,salute_rally,skeptic_eye,angry_fight,craft_idea,medic_heart,hungry_cry,ally_shake,knife_betray,car_go,sos_help,skull_danger中任选其一)；" +
+                "3)若isKol=true，可结合职业性格自由原创主张doctrineName(<=12字)与manifesto(<=24字)，并依activeKols决定diplomacy(action:ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；" +
+                "4)不限道具种类！若equippedTool为空且遇危机，NPC可自发构思发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,fire/medical/combat/shield/mobility五项0~1效应)。" +
+                "仅输出严格JSON:{\"decisions\":[{\"id\":0,\"replyToId\":-1,\"sticker\":\"salute_rally\",\"visualNote\":\"\",\"speech\":\"<=22字中文发言\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}";
+
+            bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
-            using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            if (!string.IsNullOrWhiteSpace(ep.ApiKey))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
-            if (!resp.IsSuccessStatusCode)
+            string BuildPayloadJson(bool includeImage)
             {
-                Interlocked.Increment(ref _failedRequests);
-                Volatile.Write(ref _lastStatus, $"HTTP {(int)resp.StatusCode} 已降级");
-                return result;
+                object userContent = includeImage
+                    ? new object[]
+                    {
+                        new { type = "text", text = userTextJson },
+                        new { type = "image_url", image_url = new { url = $"data:image/jpeg;base64,{sceneImageBase64}" } }
+                    }
+                    : userTextJson;
+
+                return JsonSerializer.Serialize(new
+                {
+                    model = ep.Model,
+                    temperature = 0.62,
+                    max_tokens = 1050,
+                    response_format = new { type = "json_object" },
+                    messages = new object[]
+                    {
+                        new { role = "system", content = sysPrompt },
+                        new { role = "user", content = userContent }
+                    }
+                });
             }
 
-            string raw = await resp.Content.ReadAsStringAsync(cts.Token);
-            ParseCompletionJson(raw, currentSimHour, result);
-
-            sw.Stop();
-            Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
-
-            if (result.Count > 0)
+            async Task<HttpResponseMessage> PostAsync(bool includeImage)
             {
-                Interlocked.Increment(ref _succeededRequests);
-                Volatile.Write(ref _lastStatus, $"成功({ep.Model}) {sw.Elapsed.TotalMilliseconds:F0}ms");
+                var req = new HttpRequestMessage(HttpMethod.Post, url);
+                if (!string.IsNullOrWhiteSpace(ep.ApiKey))
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
+                req.Content = new StringContent(BuildPayloadJson(includeImage), Encoding.UTF8, "application/json");
+                return await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
             }
-            else
+
+            using var firstResp = await PostAsync(useVision);
+            HttpResponseMessage activeResp = firstResp;
+            HttpResponseMessage? fallbackResp = null;
+
+            // 若目标端点当前加载的是纯文本模型不支持 image_url (400/415/422)，自动无感降级纯文本重试！
+            if (useVision && ((int)firstResp.StatusCode is 400 or 415 or 422))
             {
-                Interlocked.Increment(ref _failedRequests);
-                Volatile.Write(ref _lastStatus, "JSON 无有效决策(已降级)");
+                useVision = false;
+                fallbackResp = await PostAsync(includeImage: false);
+                activeResp = fallbackResp;
+            }
+
+            try
+            {
+                if (!activeResp.IsSuccessStatusCode)
+                {
+                    Interlocked.Increment(ref _failedRequests);
+                    Volatile.Write(ref _lastStatus, $"HTTP {(int)activeResp.StatusCode} 已降级");
+                    return result;
+                }
+
+                string raw = await activeResp.Content.ReadAsStringAsync(cts.Token);
+                ParseCompletionJson(raw, currentSimHour, result);
+
+                sw.Stop();
+                Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+
+                if (result.Count > 0)
+                {
+                    Interlocked.Increment(ref _succeededRequests);
+                    string vTag = useVision ? "👁️看图+" : "";
+                    Volatile.Write(ref _lastStatus, $"{vTag}成功({ep.Model}) {sw.Elapsed.TotalMilliseconds:F0}ms");
+                }
+                else
+                {
+                    Interlocked.Increment(ref _failedRequests);
+                    Volatile.Write(ref _lastStatus, "JSON 无有效决策(已降级)");
+                }
+            }
+            finally
+            {
+                fallbackResp?.Dispose();
             }
         }
         catch (OperationCanceledException)
@@ -380,6 +420,19 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            // 解析 @回复对象、图片表情贴纸与视觉观察记录
+            int? replyToId = null;
+            if (TryGetInt(item, "replyToId", out int rId) && rId >= 0 && rId != id)
+                replyToId = rId;
+
+            string stickerId = item.TryGetProperty("sticker", out var stEl) && stEl.ValueKind == JsonValueKind.String
+                ? (stEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                : string.Empty;
+
+            string visualNote = item.TryGetProperty("visualNote", out var vnEl) && vnEl.ValueKind == JsonValueKind.String
+                ? (vnEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+
             float broadcastConf = 0f;
             if (TryGetFloat(item, "broadcastConfidence", out float bc))
                 broadcastConf = Math.Clamp(bc, 0f, 1f);
@@ -395,7 +448,10 @@ public sealed class DualTrackLLMClient : IDisposable
                 ProposedDoctrineName = proposedDoctrine,
                 ProposedManifesto = proposedManifesto,
                 InventedTool = inventedTool,
-                DiplomacyOrder = dipOrder
+                DiplomacyOrder = dipOrder,
+                ReplyToNpcId = replyToId,
+                StickerId = stickerId,
+                VisualObservation = visualNote
             };
         }
     }

@@ -364,4 +364,57 @@ public sealed class EndgameAndDiplomacyTests
         Assert.Equal("ally", dir.DiplomacyOrder!.Value.Action);
         Assert.Equal(10, dir.DiplomacyOrder.Value.TargetKolId);
     }
+
+    [Fact]
+    public async Task DualTrackLLMClient_SendsMultimodalVisionAndFallsBackToTextWhenUnsupported()
+    {
+        int calls = 0;
+        bool sawImageUrl = false;
+        bool secondCallWasTextOnly = false;
+
+        var handler = new VisionFallbackMockHandler(async req =>
+        {
+            calls++;
+            string body = await req.Content!.ReadAsStringAsync();
+            if (calls == 1)
+            {
+                sawImageUrl = body.Contains("\"image_url\"") && body.Contains("data:image/jpeg;base64,ZmFrZV9qcGc=");
+                return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
+            }
+
+            secondCallWasTextOnly = !body.Contains("\"image_url\"");
+            const string okJson = """
+            {"choices":[{"message":{"content":"{\"decisions\":[{\"id\":3,\"replyToId\":0,\"sticker\":\"fire_panic\",\"visualNote\":\"看到路口冒黑烟\",\"speech\":\"@陈志强 前面着火堵死啦！\",\"monologue\":\"必须绕路\",\"broadcastConfidence\":0.9}]}"}}]}
+            """;
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.StringContent(okJson, System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new Core.LLMBridge.DualTrackLLMClient(
+            local: new Core.LLMBridge.LLMTrackEndpoint { BaseUrl = "http://mock.local/v1", Model = "qwen4-35b", Timeout = TimeSpan.FromSeconds(5) },
+            messageHandler: handler);
+
+        var npc = new NPCAgent { Id = 3, Name = "林浩然", Occupation = "外卖骑手" };
+        var res = await client.DecideBatchAsync(
+            new[] { npc }, "城市特大火灾", 4.0f,
+            Core.LLMBridge.LLMTrack.LocalHighFreq,
+            sceneImageBase64: "ZmFrZV9qcGc=");
+
+        Assert.Equal(2, calls);
+        Assert.True(sawImageUrl, "首次请求应携带标准 OpenAI 多模态 image_url");
+        Assert.True(secondCallWasTextOnly, "400 不支持图片时应自动无感降级为纯文本重试");
+        Assert.True(res.TryGetValue(3, out var dir));
+        Assert.Equal(0, dir!.ReplyToNpcId);
+        Assert.Equal("fire_panic", dir.StickerId);
+        Assert.Equal("看到路口冒黑烟", dir.VisualObservation);
+    }
+
+    private sealed class VisionFallbackMockHandler : System.Net.Http.HttpMessageHandler
+    {
+        private readonly Func<System.Net.Http.HttpRequestMessage, Task<System.Net.Http.HttpResponseMessage>> _fn;
+        public VisionFallbackMockHandler(Func<System.Net.Http.HttpRequestMessage, Task<System.Net.Http.HttpResponseMessage>> fn) => _fn = fn;
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken) => _fn(request);
+    }
 }
