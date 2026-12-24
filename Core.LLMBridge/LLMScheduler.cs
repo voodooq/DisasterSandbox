@@ -78,6 +78,7 @@ public sealed class LLMScheduler : IDisposable
     private readonly ConcurrentQueue<(int NpcId, LLMDirective Directive, TriggerPriority Priority, bool IsMock)> _completed = new();
     private readonly List<TriggerRequest> _dequeueBuf = new(8);
     private readonly List<PublicChatEntry> _recentChats = new(24);
+    private readonly List<int> _diverseAwakeningOrder = new(64);
     private readonly float[] _lastConfidenceSnapshot = new float[4096];
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly Random _diplomacyRng = new(2026);
@@ -88,6 +89,7 @@ public sealed class LLMScheduler : IDisposable
     private float _roundRobinTimerSec;
     private int _p1Cursor;
     private int _roundRobinCursor;
+    private int _kolDiplomacyCursor;
     private int _deliveredCount;
 
     public int DeliveredCount => _deliveredCount;
@@ -115,11 +117,69 @@ public sealed class LLMScheduler : IDisposable
         _roundRobinTimerSec = 0;
         _p1Cursor = 0;
         _roundRobinCursor = 0;
+        _kolDiplomacyCursor = 0;
         _deliveredCount = 0;
+
+        BuildDiverseAwakeningOrder(engine);
 
         int n = Math.Min(engine.Agents.Count, _lastConfidenceSnapshot.Length);
         for (int i = 0; i < n; i++)
             _lastConfidenceSnapshot[i] = engine.Agents[i].DisasterConfidence;
+    }
+
+    /// <summary>
+    /// 构建纯 AI 性格多元化首轮唤醒序列：
+    /// 优先交错唤醒不同极端性格（秩序领袖 / 高怀疑反权威 / 极度利己野心 / 独立固守工程 / 易从众听众），
+    /// 彻底打破原下标顺序导致前 10 人全是温和社区领袖的同质化瓶颈，开局快速分化出多派系竞争格局！
+    /// </summary>
+    private void BuildDiverseAwakeningOrder(SimulationEngine engine)
+    {
+        _diverseAwakeningOrder.Clear();
+        var agents = engine.Agents;
+        int n = agents.Count;
+        if (n == 0) return;
+
+        var used = new bool[n];
+        void PickBest(Func<NPCAgent, float> scoreFn)
+        {
+            int bestIdx = -1;
+            float bestVal = float.MinValue;
+            for (int i = 0; i < n; i++)
+            {
+                if (used[i] || !agents[i].IsAlive) continue;
+                float s = scoreFn(agents[i]);
+                if (s > bestVal) { bestVal = s; bestIdx = i; }
+            }
+            if (bestIdx >= 0)
+            {
+                used[bestIdx] = true;
+                _diverseAwakeningOrder.Add(bestIdx);
+            }
+        }
+
+        // 前 8 位覆盖全城最具张力的 6 种人格原型 + 2 位易从众市民，立刻引爆多派系诞生与争抢！
+        PickBest(a => (a.Role == AgentRole.CommunityLeader ? 1.5f : 0f) + a.Traits.Altruism + a.Traits.AuthorityTrust);
+        PickBest(a => a.Traits.Skepticism * 1.6f + (1f - a.Traits.Conformity) * 1.2f + (1f - a.Traits.AuthorityTrust));
+        PickBest(a => (1f - a.Traits.Altruism) * 1.8f + (1f - a.Traits.Conformity) * 1.1f + (1f - a.Traits.RiskAversion) * 0.7f);
+        PickBest(a => (a.Role == AgentRole.Engineer ? 1.2f : 0f) + (1f - a.Traits.Conformity) * 1.2f + a.Traits.RiskAversion);
+        PickBest(a => a.Traits.Conformity * 1.5f + a.Traits.RiskAversion * 0.8f); // 首位易响应站队市民
+        PickBest(a => (a.Role is AgentRole.Doctor or AgentRole.Police ? 1.4f : 0f) + a.Traits.Altruism + (1f - a.Traits.Conformity));
+        PickBest(a => a.Traits.Conformity * 1.4f + a.Traits.Skepticism * 0.7f);   // 次位易响应/摇摆市民
+        PickBest(a => (1f - a.Traits.Altruism) * 1.2f + a.Traits.Skepticism * 1.1f + (1f - a.Traits.Conformity));
+
+        // 其余市民按素数步长穿插排布，避免按职业分段扎堆
+        int stride = n > 7 ? 7 : 1;
+        for (int start = 0; start < stride; start++)
+        {
+            for (int i = start; i < n; i += stride)
+            {
+                if (!used[i])
+                {
+                    used[i] = true;
+                    _diverseAwakeningOrder.Add(i);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -250,18 +310,23 @@ public sealed class LLMScheduler : IDisposable
             return;
         }
 
-        // 收集全城存活 KOL 战略情报摘要（不超过 10 条），供大模型自主制定结盟与权谋暗算决策
+        // 收集全城存活 KOL 战略情报摘要（含派系宣言与当前行动），供市民清晰选边站队、供 KOL 权衡结盟与暗算！
         var activeKolIntel = new List<object>(8);
         var topKols = KolSystem.GetTopKols(engine.Agents, maxCount: 10);
         for (int k = 0; k < topKols.Count; k++)
         {
             var tk = topKols[k];
+            string shortManifesto = string.IsNullOrWhiteSpace(tk.KolManifesto)
+                ? string.Empty
+                : (tk.KolManifesto.Length > 28 ? tk.KolManifesto[..28] : tk.KolManifesto);
             activeKolIntel.Add(new
             {
                 id = tk.Id,
                 name = tk.Name,
-                occupation = tk.Occupation,
+                job = tk.Occupation,
                 doctrine = KolSystem.GetKolDoctrineTitle(tk),
+                manifesto = shortManifesto,
+                action = tk.CurrentAction.ToString(),
                 followers = tk.FollowerCount,
                 supplies = MathF.Round(tk.FactionSupplies, 1),
                 alliedKolId = tk.AlliedKolId
@@ -302,6 +367,7 @@ public sealed class LLMScheduler : IDisposable
 
         float remainingHours = engine.RemainingCountdownHours;
         float simHour = engine.ElapsedSimHours;
+        int maxKols = engine.Kols.MaxKols;
         LLMRunMode modeSnapshot = Mode;
 
         _ = Task.Run(async () =>
@@ -343,7 +409,8 @@ public sealed class LLMScheduler : IDisposable
                     recentChatPayload,
                     visionFrame,
                     remainingHours,
-                    unaffiliatedCount);
+                    unaffiliatedCount,
+                    maxKols);
 
                 foreach (var kv in directives)
                 {
@@ -413,9 +480,10 @@ public sealed class LLMScheduler : IDisposable
             }
 
             // 0.5 纯 AI 模式下由 NPC 自己决定是否站出来成为 KOL，或自己决定追随哪位 KOL / 独立
+            bool becameNewKol = false;
             if (item.Directive.WantBecomeKol && !npc.IsKol)
             {
-                engine.Kols.TryPromoteByAiWill(
+                becameNewKol = engine.Kols.TryPromoteByAiWill(
                     npc,
                     item.Directive.ProposedDoctrineName,
                     item.Directive.ProposedManifesto,
@@ -480,6 +548,15 @@ public sealed class LLMScheduler : IDisposable
                     target.PushMemory(engine.ElapsedSimHours, $"收到 {npc.Occupation}{npc.Name} @回复：「{item.Directive.SpeechBubble}」", 0.72f);
                     if (item.Directive.BroadcastConfidence > 0.05f)
                         BeliefPropagator.ApplyMessage(target, InfoSourceType.SocialChat, item.Directive.BroadcastConfidence, engine.ElapsedSimHours, npc.IsKol ? 0.65f : 0.45f);
+                    // 语义一致性对齐：若非 KOL 市民明确 @回复了一位存活 KOL 且话语表达支持/协同入伙，但模型漏填了 followKolId（null，而非明确拒绝的 -1），自动同步落入其阵营
+                    if (!npc.IsKol && target.IsKol && !item.Directive.WantBecomeKol
+                        && item.Directive.WantFollowKolId == null
+                        && npc.FollowingKolId != target.Id
+                        && npc.CurrentAction != ActionType.LootSupplies
+                        && IsAffirmativeKolReply(item.Directive.SpeechBubble, item.Directive.StickerId))
+                    {
+                        engine.Kols.ApplyAiFollowChoice(npc, target.Id, engine.Agents, engine.ElapsedSimHours);
+                    }
                     // 若是普通市民主动响应某位 KOL，且该 KOL 不是对手，略微增强追随好感
                     if (!npc.IsKol && target.IsKol && npc.FollowingKolId == target.Id)
                         npc.Allegiance = MathF.Min(1f, npc.Allegiance + 0.08f);
@@ -488,6 +565,12 @@ public sealed class LLMScheduler : IDisposable
             else
             {
                 replyToId = null;
+            }
+
+            // 纯 AI 互动拉锯闭环：当 KOL 刚崛起或公开发声号召时，立即邀请周边/散人听众进入思考队列自主表态（站队 / 反驳 / 另立山头）
+            if (engine.Config.PureAiMode && npc.IsKol && (becameNewKol || !string.IsNullOrWhiteSpace(item.Directive.SpeechBubble)))
+            {
+                QueueAudienceReactionsToKol(engine, npc, item.Directive.SpeechBubble, maxListeners: becameNewKol ? 2 : 1);
             }
 
             // 活跃 KOL / 社区领袖 / 医生 / 警员的公开喊话自动向周边市民传播信念
@@ -550,7 +633,79 @@ public sealed class LLMScheduler : IDisposable
     }
 
     /// <summary>
-    /// 纯 AI 独立人格全员轮询调度：优先唤醒尚未初次觉醒的灵魂，并让处于火海/断粮危机中的 NPC 立即插队思考
+    /// 检测市民对 KOL 的 @回复是否表达了明确支持/协同入伙意愿（仅在模型漏填 followKolId==null 时用于语义对齐，绝不覆盖显式拒绝）
+    /// </summary>
+    private static bool IsAffirmativeKolReply(string speech, string stickerId)
+    {
+        if (string.IsNullOrWhiteSpace(speech)) return false;
+
+        // 只要出现明确反对、质疑、嘲讽或拒绝词，一律视为不加入
+        string[] rejectTokens =
+        {
+            "不信", "胡说", "骗", "滚", "别听", "反对", "不跟", "各走各", "自己走",
+            "少来", "蠢", "疯了", "瞎", "没用", "才不", "凭什么", "别忽悠", "闭嘴"
+        };
+        for (int i = 0; i < rejectTokens.Length; i++)
+            if (speech.Contains(rejectTokens[i], StringComparison.Ordinal)) return false;
+
+        string[] joinTokens =
+        {
+            "跟你", "加入", "算我", "听你", "听指挥", "我来负责", "我开车", "我帮", "一起",
+            "入伙", "追随", "支持你", "有我一份", "我带", "我出", "配合", "跟紧", "抱团", "同盟"
+        };
+        for (int i = 0; i < joinTokens.Length; i++)
+            if (speech.Contains(joinTokens[i], StringComparison.Ordinal)) return true;
+
+        return stickerId is "salute_rally" or "ally_shake";
+    }
+
+    /// <summary>
+    /// 当 KOL 刚崛起或公开发声号召时，挑选周边（或全城未站队）听众注入听见号召的记忆并推入队列，由听众自己的 AI 决定追随、反驳或自立门户！
+    /// </summary>
+    private void QueueAudienceReactionsToKol(SimulationEngine engine, NPCAgent kol, string speech, int maxListeners)
+    {
+        if (maxListeners <= 0) return;
+        var agents = engine.Agents;
+        string doctrine = KolSystem.GetKolDoctrineTitle(kol);
+        string msgText = string.IsNullOrWhiteSpace(speech) ? kol.KolManifesto : speech;
+        if (string.IsNullOrWhiteSpace(msgText)) return;
+
+        // 优先从 160m 内挑选未站队市民，若不足再补充全城散人
+        var candidates = new List<(int Id, float DistSq)>(16);
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || a.IsKol || a.FollowingKolId != null || a.Id == kol.Id) continue;
+            float dx = a.X - kol.X;
+            float dz = a.Z - kol.Z;
+            candidates.Add((a.Id, dx * dx + dz * dz));
+        }
+
+        if (candidates.Count == 0) return;
+        candidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
+
+        int added = 0;
+        int inspectLimit = Math.Min(candidates.Count, 12);
+        for (int i = 0; i < inspectLimit && added < maxListeners; i++)
+        {
+            var listener = agents[candidates[i].Id];
+            if (Gate.Enqueue(listener.Id, TriggerPriority.P1_KeyRole, $"听见KOL {kol.Name} 号召后自主表态", _clockSec))
+            {
+                listener.PushMemory(
+                    engine.ElapsedSimHours,
+                    $"听到 {kol.Occupation}{kol.Name}【{doctrine}】公开号召：「{msgText}」",
+                    0.78f);
+                added++;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 纯 AI 独立人格全员轮询调度：
+    /// 1) 优先按性格多元化序列唤醒未觉醒灵魂（开局即引爆多派系崛起与立场分化）；
+    /// 2) 场上 >= 2 名 KOL 时保障 KOL 定期重新研判局势发动结盟、权谋与撤离号令；
+    /// 3) 脚下着火或断粮的灵魂危机插队；
+    /// 4) 全城公平循环轮询。
     /// </summary>
     private void ScanPureAiRoundRobin(SimulationEngine engine)
     {
@@ -558,19 +713,38 @@ public sealed class LLMScheduler : IDisposable
         int count = agents.Count;
         if (count == 0) return;
 
+        if (_diverseAwakeningOrder.Count != count)
+            BuildDiverseAwakeningOrder(engine);
+
         int queued = 0;
 
-        // 1. 优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（每批 3 人以保持本地 35B 在 10~18s 丝滑完成）
-        for (int i = 0; i < count && queued < 3; i++)
+        // 1. 多 KOL 权谋保活：只要场上已有 >= 2 名 KOL，每轮优先让 1 名冷却就绪的 KOL 重新研判竞争对手、发动结盟/陷害或决定撤离
+        var aliveKols = KolSystem.GetTopKols(agents, maxCount: 12);
+        if (aliveKols.Count >= 2)
         {
-            var a = agents[i];
+            for (int k = 0; k < aliveKols.Count; k++)
+            {
+                var kol = aliveKols[(_kolDiplomacyCursor + k) % aliveKols.Count];
+                if (Gate.Enqueue(kol.Id, TriggerPriority.P1_KeyRole, "多派系KOL博弈与外交决策", _clockSec))
+                {
+                    _kolDiplomacyCursor = (_kolDiplomacyCursor + k + 1) % aliveKols.Count;
+                    queued++;
+                    break;
+                }
+            }
+        }
+
+        // 2. 按性格多元化序列优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（每轮最多凑 3 人一批）
+        for (int idx = 0; idx < _diverseAwakeningOrder.Count && queued < 3; idx++)
+        {
+            var a = agents[_diverseAwakeningOrder[idx]];
             if (!a.IsAlive || a.AiDecisionCount > 0) continue;
             if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "首次独立人格觉醒与抉择", _clockSec, bypassCooldown: true))
                 queued++;
         }
         if (queued >= 3) return;
 
-        // 2. 危机插队：脚下着火或断粮的灵魂优先重新思考自救
+        // 3. 危机插队：脚下着火或断粮的灵魂优先重新思考自救
         for (int i = 0; i < count && queued < 3; i++)
         {
             var a = agents[i];
@@ -584,7 +758,7 @@ public sealed class LLMScheduler : IDisposable
         }
         if (queued >= 3) return;
 
-        // 3. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考
+        // 4. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考
         int scanned = 0;
         while (scanned < count && queued < 3)
         {

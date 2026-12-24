@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Core.Simulation.Agents;
 
 namespace Core.LLMBridge;
@@ -67,6 +69,13 @@ public sealed class LLMTrackEndpoint
 /// </summary>
 public sealed class DualTrackLLMClient : IDisposable
 {
+    private static readonly JsonSerializerOptions CompactJsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        // 关键：禁用默认把所有中文转义成 \uXXXX，避免内层 userTextJson 变成字面 \u 乱码导致 Token 暴涨 3 倍且削弱中文理解！
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private LLMTrackEndpoint _local;
@@ -132,7 +141,8 @@ public sealed class DualTrackLLMClient : IDisposable
         IReadOnlyList<object>? recentChats = null,
         string? sceneImageBase64 = null,
         float remainingCountdownHours = 12f,
-        int unaffiliatedCount = 0)
+        int unaffiliatedCount = 0,
+        int maxKols = 5)
     {
         var result = new Dictionary<int, LLMDirective>();
         if (batch.Count == 0) return result;
@@ -171,21 +181,22 @@ public sealed class DualTrackLLMClient : IDisposable
                 {
                     id = n.Id,
                     name = n.Name,
-                    occupation = n.Occupation,
-                    persona = n.PersonaBio,
+                    job = n.Occupation,
+                    traits = BuildTraitSummary(n.Traits, n.Role),
+                    persona = string.IsNullOrWhiteSpace(n.PersonaBio) ? null : n.PersonaBio,
                     isKol = n.IsKol,
-                    doctrine = n.IsKol ? (!string.IsNullOrWhiteSpace(n.CustomDoctrineName) ? n.CustomDoctrineName : n.Ideology.ToString()) : string.Empty,
-                    manifesto = n.IsKol ? n.KolManifesto : string.Empty,
+                    doctrine = n.IsKol ? (!string.IsNullOrWhiteSpace(n.CustomDoctrineName) ? n.CustomDoctrineName : n.Ideology.ToString()) : null,
+                    manifesto = n.IsKol && !string.IsNullOrWhiteSpace(n.KolManifesto) ? n.KolManifesto : null,
                     followingKolId = n.FollowingKolId ?? -1,
-                    followers = n.FollowerCount,
-                    factionSupplies = MathF.Round(n.FactionSupplies, 1),
+                    followers = n.IsKol ? (int?)n.FollowerCount : null,
+                    factionSupplies = n.IsKol ? (float?)MathF.Round(n.FactionSupplies, 1) : null,
                     alliedKolId = n.AlliedKolId,
-                    equippedTool = n.EquippedTool?.Name ?? string.Empty,
-                    suppliesDays = MathF.Round(n.SuppliesDays, 1),
-                    health = MathF.Round(n.Health, 2),
-                    inSafeZone = n.InSafeZone,
+                    tool = n.EquippedTool?.Name,
+                    foodDays = MathF.Round(n.SuppliesDays, 1),
+                    hp = MathF.Round(n.Health, 2),
+                    safe = n.InSafeZone,
                     action = n.CurrentAction.ToString(),
-                    memories = mems
+                    mem = mems.Length > 0 ? mems : null
                 };
             }
 
@@ -193,25 +204,30 @@ public sealed class DualTrackLLMClient : IDisposable
                 ? $"灾前倒计时(距爆发还剩{MathF.Round(remainingCountdownHours, 1)}小时)"
                 : $"灾难已爆发(灾后第{MathF.Round(MathF.Abs(remainingCountdownHours), 1)}小时)";
 
+            int activeKolCount = activeKolIntel?.Count ?? 0;
+            int kolSlotsLeft = Math.Max(0, maxKols - activeKolCount);
+
             string userTextJson = JsonSerializer.Serialize(new
             {
                 disaster = disasterName,
                 phase = phaseDesc,
                 remainingHours = MathF.Round(remainingCountdownHours, 1),
                 unaffiliatedCitizens = unaffiliatedCount,
+                maxKols,
+                kolSlotsLeft,
                 simHour = MathF.Round(currentSimHour, 1),
                 activeKols = activeKolIntel ?? Array.Empty<object>(),
                 recentChats = recentChats ?? Array.Empty<object>(),
                 npcs = compactNpcs
-            });
+            }, CompactJsonOptions);
 
             const string sysPrompt =
-                "灾难沙盒全员独立AI大脑。每个NPC独立思考决策，严格按精简JSON返回(省略未触发的可选字段以极速输出！)。" +
-                "规则:1)persona为空时补一句<=20字独立人格(含性格/弱点)，已有则省略；" +
-                "2)必选chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger)、targetIntent(north_camp/supermarket/hospital/rally_crowd/follow_kol/stay/roam)、sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger)、speech(<=18字)、monologue(<=22字)；" +
-                "3)KOL战略:remainingHours>4且无近火时勿独自Evacuate，先留城选HelpOthers或HoardSupplies+rally_crowd拉拢更多unaffiliatedCitizens，时间紧迫再自己决定Evacuate率众撤离；" +
-                "4)可选字段(仅触发时才写):becomeKol:true+doctrineName+manifesto；followKolId(某KOL的id，-1脱离)；replyToId(回复recentChats中speakerId)；visualNote(有图时写目击)；craftTool:{name,desc,fire,medical,combat,shield,mobility}(不限种类自由发明)；diplomacy:{action(ally/steal_supplies/smear/lure_hazard/backstab),targetId,reason}。" +
-                "仅输出JSON:{\"decisions\":[{\"id\":0,\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"rally_crowd\",\"sticker\":\"salute_rally\",\"speech\":\"\",\"monologue\":\"\"}]}";
+                "灾难沙盒全员独立AI大脑。每个NPC必须按自身job与traits独立思考，严禁千篇一律当好人！严格输出纯JSON。\n" +
+                "1)必写字段:id,chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),targetIntent(north_camp/supermarket/hospital/rally_crowd/follow_kol/stay/roam),followKolId(非KOL必表态:加入或继续追随activeKols中某领袖填其整数id以共享公粮与工具,保持独立或叛逃脱离填-1;KOL写-1;绝不能嘴上响应加入却填-1!),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),speech(<=18字),monologue(<=22字)。persona为空时补<=18字带鲜明性格弱点的人格。\n" +
+                "2)多派系竞争崛起:当kolSlotsLeft>0且isKol=false时,凡traits含怀疑权威/极度利己/极有主见/冒险强硬或具备专业职业威望者,若不认同现有activeKols或想争夺话语权与物资,请果断填\"becomeKol\":true,\"doctrineName\":\"独特派系名\",\"manifesto\":\"20字内鲜明主张\",刻意与现有KOL形成路线对立(主撤/固守囤粮/辟谣/强权掠夺/武装自救等)争抢散人!\n" +
+                "3)KOL争霸与外交:KOL在remainingHours>4且无近险时先留城用HelpOthers/HoardSupplies+rally_crowd拉人囤粮;当activeKols>=2人时,KOL必须权衡利弊积极下达diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}与相容派结盟共享公粮,或对对手舆论挖人/劫粮/祸水东引,活到最后才赢!\n" +
+                "4)自由发明与互动(触发时写):craftTool:{name,desc,fire,medical,combat,shield,mobility}(无tool时按职业自造抗灾装备,KOL可分给全阵营保命);replyToId(回复recentChats中speakerId支持或互怼);visualNote(有图时写目击)。\n" +
+                "示例:{\"decisions\":[{\"id\":1,\"persona\":\"强硬务实且多疑,不信空话\",\"chosenAction\":\"HoardSupplies\",\"targetIntent\":\"rally_crowd\",\"followKolId\":-1,\"becomeKol\":true,\"doctrineName\":\"铁壁固守团\",\"manifesto\":\"盲目撤离必堵死,跟我抢粮固守!\",\"sticker\":\"angry_fight\",\"speech\":\"别信撤离派,跟我囤粮建防线!\",\"monologue\":\"必须趁乱拉起自己队伍\"},{\"id\":2,\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"follow_kol\",\"followKolId\":0,\"replyToId\":0,\"sticker\":\"salute_rally\",\"speech\":\"算我一个,听你指挥!\",\"monologue\":\"抱团分公粮和工具才活得久\"}]}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -243,7 +259,7 @@ public sealed class DualTrackLLMClient : IDisposable
                         max_tokens = 2048,
                         chat_template_kwargs = new { enable_thinking = false },
                         messages
-                    });
+                    }, CompactJsonOptions);
                 }
 
                 return JsonSerializer.Serialize(new
@@ -253,7 +269,7 @@ public sealed class DualTrackLLMClient : IDisposable
                     max_tokens = 1400,
                     response_format = new { type = "json_object" },
                     messages
-                });
+                }, CompactJsonOptions);
             }
 
             async Task<HttpResponseMessage> PostAsync(bool includeImage)
@@ -401,11 +417,19 @@ public sealed class DualTrackLLMClient : IDisposable
                 {
                     if (tName.Length > 18) tName = tName[..18];
                     string tDesc = ct.TryGetProperty("desc", out var td) && td.ValueKind == JsonValueKind.String ? (td.GetString() ?? string.Empty).Trim() : string.Empty;
-                    float fire = TryGetFloat(ct, "fire", out float fv) ? Math.Clamp(fv, 0f, 1f) : 0f;
-                    float med = TryGetFloat(ct, "medical", out float mv) ? Math.Clamp(mv, 0f, 1f) : 0f;
-                    float combat = TryGetFloat(ct, "combat", out float cv) ? Math.Clamp(cv, 0f, 1f) : 0f;
-                    float shield = TryGetFloat(ct, "shield", out float sv) ? Math.Clamp(sv, 0f, 1f) : 0f;
-                    float mob = TryGetFloat(ct, "mobility", out float mbv) ? Math.Clamp(mbv, 0f, 1f) : 0f;
+                    float fire = TryGetFloat(ct, "fire", out float fv) ? MathF.Max(0f, fv) : 0f;
+                    float med = TryGetFloat(ct, "medical", out float mv) ? MathF.Max(0f, mv) : 0f;
+                    float combat = TryGetFloat(ct, "combat", out float cv) ? MathF.Max(0f, cv) : 0f;
+                    float shield = TryGetFloat(ct, "shield", out float sv) ? MathF.Max(0f, sv) : 0f;
+                    float mob = TryGetFloat(ct, "mobility", out float mbv) ? MathF.Max(0f, mbv) : 0f;
+
+                    // 兼容大模型输出 1~5 分制打分：先按最大值等比缩放到 [0,1] 保留真实主次权重，再钳位总强度 <= 1.8
+                    float peak = MathF.Max(fire, MathF.Max(med, MathF.Max(combat, MathF.Max(shield, mob))));
+                    if (peak > 1.0f)
+                    {
+                        float invPeak = 1.0f / peak;
+                        fire *= invPeak; med *= invPeak; combat *= invPeak; shield *= invPeak; mob *= invPeak;
+                    }
 
                     float sum = fire + med + combat + shield + mob;
                     if (sum > 1.8f)
@@ -504,6 +528,34 @@ public sealed class DualTrackLLMClient : IDisposable
                 VisualObservation = visualNote
             };
         }
+    }
+
+    /// <summary>
+    /// 从性格基因提炼 2~3 个鲜明中文性格标签，彻底拉开全城 50 位独立 AI 灵魂的立场光谱（防止全城同质化）
+    /// </summary>
+    private static string BuildTraitSummary(AgentTraits t, AgentRole role)
+    {
+        var tags = new List<string>(4);
+
+        if (t.Skepticism >= 0.65f) tags.Add("怀疑权威");
+        else if (t.AuthorityTrust >= 0.68f) tags.Add("信赖秩序");
+
+        if (t.Altruism <= 0.32f) tags.Add("极度利己");
+        else if (t.Altruism >= 0.72f) tags.Add("热心利他");
+
+        if (t.Conformity <= 0.34f) tags.Add("极有主见");
+        else if (t.Conformity >= 0.70f) tags.Add("易从众抱团");
+
+        if (t.RiskAversion >= 0.68f) tags.Add("警惕避险");
+        else if (t.RiskAversion <= 0.32f) tags.Add("冒险强硬");
+
+        if (role is AgentRole.CommunityLeader or AgentRole.Police or AgentRole.Doctor or AgentRole.Engineer && tags.Count < 3)
+            tags.Add("专业威望");
+
+        if (tags.Count == 0)
+            tags.Add(t.Skepticism >= 0.50f ? "独立务实" : "谨慎观望");
+
+        return string.Join("/", tags.Take(3));
     }
 
     private static string ExtractJsonObject(string text)

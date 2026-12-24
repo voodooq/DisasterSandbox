@@ -149,11 +149,11 @@ public sealed class SimulationEngine
         string descTail = string.IsNullOrWhiteSpace(tool.Description) ? "" : $"（{tool.Description}）";
         inventor.PushMemory(ElapsedSimHours, $"自发造出【{tool.Name}】[{tool.GetPrimaryEffectTag()}]{descTail}", 0.90f);
 
-        // 若发明者是 KOL，立刻向附近同阵营追随者推广该工具蓝图（最多 6 人）
+        // 若发明者是 KOL，立刻向附近及全城同阵营追随者推广该工具蓝图（最多 6 人，大幅提升抱团存活率！）
         int shared = 0;
         if (inventor.IsKol)
         {
-            _spatial.QueryRadius(inventor, 48f, _neighborBuf);
+            _spatial.QueryRadius(inventor, 95f, _neighborBuf);
             for (int i = 0; i < _neighborBuf.Count && shared < 6; i++)
             {
                 var f = _neighborBuf[i];
@@ -161,6 +161,17 @@ public sealed class SimulationEngine
                 f.EquippedTool = tool.CloneForFollower();
                 f.PushMemory(ElapsedSimHours, $"获得领袖 {inventor.Name} 分发的自制工具【{tool.Name}】", 0.80f);
                 shared++;
+            }
+            if (shared < 6)
+            {
+                for (int i = 0; i < Agents.Count && shared < 6; i++)
+                {
+                    var f = Agents[i];
+                    if (!f.IsAlive || f.FollowingKolId != inventor.Id || f.EquippedTool != null) continue;
+                    f.EquippedTool = tool.CloneForFollower();
+                    f.PushMemory(ElapsedSimHours, $"收到领袖 {inventor.Name} 传授的阵营蓝图【{tool.Name}】", 0.80f);
+                    shared++;
+                }
             }
         }
 
@@ -1184,7 +1195,14 @@ public sealed class SimulationEngine
         }
         else if (npc.AiTargetIntent == "follow_kol" && npc.FollowingKolId is int fKid && fKid >= 0 && fKid < Agents.Count && Agents[fKid].IsAlive)
         {
-            int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, Agents[fKid].X, Agents[fKid].Z);
+            var leader = Agents[fKid];
+            // 领袖开始北撤或已经抵达安全区时，跟随者优先沿北山通道同步突围，避免留在原地挨打！
+            if (leader.InSafeZone || leader.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+            {
+                int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+                if (evacEdge >= 0) return evacEdge;
+            }
+            int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, leader.X, leader.Z);
             if (kolEdge >= 0) return kolEdge;
         }
         else if (npc.AiTargetIntent == "hospital")
@@ -1284,6 +1302,20 @@ public sealed class SimulationEngine
             var npc = Agents[i];
             var tool = npc.EquippedTool;
             if (!npc.IsAlive || tool == null) continue;
+
+            // 阵营现场传授蓝图：当持有抗灾工具的 KOL 途中遇到空手的新入伙追随者（28m 内），免费配发一件防灾装备！
+            if (npc.IsKol && tool.Durability > 0.35f)
+            {
+                _spatial.QueryRadius(npc, 28f, _neighborBuf);
+                for (int ni = 0; ni < _neighborBuf.Count; ni++)
+                {
+                    var f = _neighborBuf[ni];
+                    if (!f.IsAlive || f.FollowingKolId != npc.Id || f.EquippedTool != null) continue;
+                    f.EquippedTool = tool.CloneForFollower();
+                    f.PushMemory(ElapsedSimHours, $"与领袖 {npc.Name} 汇合，领到阵营自制装备【{tool.Name}】", 0.82f);
+                    break;
+                }
+            }
 
             bool usedThisStep = false;
 

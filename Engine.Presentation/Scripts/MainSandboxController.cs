@@ -106,13 +106,13 @@ public partial class MainSandboxController : Node3D
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
 			MinBatchSize = 2,
-			MaxBatchSize = 2, // 严格单线队列 + 2人极简稀疏批次：实测 Qwen4-35B-A3B 仅 ~4~7 秒秒回，彻底告别超时断连！
+			MaxBatchSize = 3, // 单线串行 + 2~3 人极简批次：纯文本 Qwen4-35B-A3B 仅 ~5~7s/批，吞吐提升 50% 让 50 人快速觉醒建派争霸！
 			MaxBatchWaitSeconds = 0.6,
 			MaxInFlightRequests = 1,
 			MaxRequestsPerSecond = 2,
 			CooldownP0Seconds = 4.0,
-			CooldownP1Seconds = 16.0,
-			CooldownP2Seconds = 20.0
+			CooldownP1Seconds = 12.0,
+			CooldownP2Seconds = 16.0
 		});
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 
@@ -601,7 +601,10 @@ public partial class MainSandboxController : Node3D
 		{
 			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
 			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 多模态看图:开" : "👁️ 多模态看图:关";
-			if (_llmScheduler.EnableVision) CaptureViewportForVision();
+			if (_llmScheduler.EnableVision)
+				CaptureViewportForVision();
+			else
+				_llmScheduler.LatestSceneImageBase64 = null; // 关闭看图时立刻清空缓存帧，下一批秒切极速纯文本！
 		};
 		visionRow.AddChild(_btnToggleVision);
 
@@ -1358,20 +1361,21 @@ public partial class MainSandboxController : Node3D
 
 			string llmBlock;
 			var dir = n.ActiveDirective;
-			if (dir != null && _engine.ElapsedSimHours <= dir.ActiveUntilHour)
+			if (dir != null)
 			{
-				string biasText = dir.ActionBiases.Count > 0
-					? string.Join(", ", dir.ActionBiases.Select(kv => $"{kv.Key}:{kv.Value:+0.00;-0.00}"))
-					: "无偏置(Utility AI自主)";
+				string intentText = !string.IsNullOrWhiteSpace(n.AiTargetIntent) ? n.AiTargetIntent : "自主巡游";
+				string followDecision = dir.WantFollowKolId is int fk && fk >= 0 && fk < _engine.Agents.Count
+					? $"投靠 {_engine.Agents[fk].Name}"
+					: (n.IsKol ? "领袖自主号召" : "保持独立观望");
 				llmBlock =
-					$"--- AI 实时决策 (有效期至 {dir.ActiveUntilHour:F1}h) ---\n" +
+					$"--- AI 最近独立决策 (累计思考 {n.AiDecisionCount} 次) ---\n" +
 					$"喊话: 「{(string.IsNullOrEmpty(dir.SpeechBubble) ? "沉默观察" : dir.SpeechBubble)}」\n" +
 					$"独白: {(string.IsNullOrEmpty(dir.InnerMonologue) ? "暂无" : dir.InnerMonologue)}\n" +
-					$"偏置: {biasText}";
+					$"意图: {intentText} | 站队态度: {followDecision}";
 			}
 			else
 			{
-				llmBlock = "--- AI 实时决策 ---\n等待大模型响应或处于 Utility AI 自主兜底模式";
+				llmBlock = "--- AI 独立决策 ---\n排队等待 AI 大脑首次灵魂唤醒...";
 			}
 
 			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";

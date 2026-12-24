@@ -288,4 +288,174 @@ public sealed class LLMBridgeTests
         Assert.True(nearCitizen.DisasterConfidence > 0.35f, "45m 内市民应受到社区领袖喊话显著拉动信念");
         Assert.Equal(0.10f, farCitizen.DisasterConfidence, precision: 3);
     }
+
+    [Fact]
+    public async Task DualTrackLLMClient_InjectsTraitsAndKolSlots_IntoRequestPayload()
+    {
+        var validResp = JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { message = new { content = "{\"decisions\":[{\"id\":0,\"chosenAction\":\"HoardSupplies\",\"targetIntent\":\"rally_crowd\",\"followKolId\":-1,\"speech\":\"ok\",\"monologue\":\"ok\"}]}" } } }
+        });
+
+        var handler = new StubHttpHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(validResp, Encoding.UTF8, "application/json")
+        }));
+
+        var skeptic = new NPCAgent
+        {
+            Id = 0,
+            Name = "陈锐",
+            Occupation = "自媒体博主",
+            Traits = new AgentTraits { Skepticism = 0.85f, Altruism = 0.20f, Conformity = 0.15f, RiskAversion = 0.25f }
+        };
+
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+        await client.DecideBatchAsync(
+            new[] { skeptic },
+            "僵尸潮爆发",
+            currentSimHour: 3.0f,
+            LLMTrack.LocalHighFreq,
+            activeKolIntel: new object[] { new { id = 9, name = "任星河", doctrine = "小区自救公约" } },
+            maxKols: 5);
+
+        Assert.Single(handler.CapturedBodies);
+        using var outer = JsonDocument.Parse(handler.CapturedBodies[0]);
+        string userPrompt = outer.RootElement.GetProperty("messages")[1].GetProperty("content").GetString() ?? string.Empty;
+        Assert.Contains("\"maxKols\":5", userPrompt);
+        Assert.Contains("\"kolSlotsLeft\":4", userPrompt);
+        Assert.Contains("怀疑权威", userPrompt);
+        Assert.Contains("极度利己", userPrompt);
+        Assert.DoesNotContain("\\u", userPrompt); // 确认原生中文直出，零 \uXXXX 膨胀！
+    }
+
+    [Fact]
+    public async Task LLMScheduler_PureAiMode_AlignsAffirmativeReply_AndRespectsExplicitReject()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 202, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
+
+        // NPC 0 先通过 AI 自主崛起为 KOL
+        Assert.True(engine.Kols.TryPromoteByAiWill(
+            engine.Agents[0], "小区自救公约", "业委会统一囤货互保！", null, engine.Agents, 1.0f, engine.Grid));
+
+        // NPC 1 明确 @回复 支持但漏填 followKolId (应语义对齐入伙)
+        // NPC 2 明确 @回复 但显式填 followKolId = -1 (应严格尊重保持独立)
+        // NPC 3 明确 @回复 且说出反对词且漏填 followKolId (绝不能强行拉入)
+        var mockResp = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    message = new
+                    {
+                        content = """
+                        {"decisions":[
+                          {"id":1,"chosenAction":"HelpOthers","targetIntent":"follow_kol","replyToId":0,"sticker":"car_go","speech":"任主任，我开车能跑运输！","monologue":"跟着团队更安全"},
+                          {"id":2,"chosenAction":"HoardSupplies","targetIntent":"supermarket","followKolId":-1,"replyToId":0,"sticker":"skeptic_eye","speech":"任主任加油，我先自己囤粮！","monologue":"暂不站队"},
+                          {"id":3,"chosenAction":"LiveNormally","targetIntent":"roam","replyToId":0,"sticker":"angry_fight","speech":"别忽悠了，我不信你那套！","monologue":"全是制造恐慌"}
+                        ]}
+                        """
+                    }
+                }
+            }
+        });
+
+        var handler = new StubHttpHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(mockResp, Encoding.UTF8, "application/json")
+        }));
+
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+        using var scheduler = new LLMScheduler(client, new TriggerGateOptions { MinBatchSize = 3, MaxBatchSize = 3, MaxInFlightRequests = 1 });
+        scheduler.Mode = LLMRunMode.LocalOllama;
+        scheduler.ResetForNewSimulation(engine);
+
+        scheduler.RequestPlayerFocusedNpc(1, "测试响应入伙", forceBypassCooldown: true);
+        scheduler.RequestPlayerFocusedNpc(2, "测试显式独立", forceBypassCooldown: true);
+        scheduler.RequestPlayerFocusedNpc(3, "测试反对回复", forceBypassCooldown: true);
+        scheduler.Tick(engine, "僵尸潮爆发", 0.1f);
+
+        for (int w = 0; w < 20 && engine.Agents[1].AiDecisionCount == 0; w++)
+        {
+            await Task.Delay(25);
+            scheduler.Tick(engine, "僵尸潮爆发", 0.05f);
+        }
+
+        Assert.Equal(0, engine.Agents[1].FollowingKolId);
+        Assert.Null(engine.Agents[2].FollowingKolId);
+        Assert.Null(engine.Agents[3].FollowingKolId);
+        Assert.Equal(1, engine.Agents[0].FollowerCount);
+    }
+
+    [Fact]
+    public async Task LLMScheduler_PureAiMode_MultiKolRivalry_TriggersDiplomacyAndAudienceQueue()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 303, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        // 第 1 批：NPC 0 与 NPC 1 各自通过 AI 自主崛起创立对立派系，NPC 2 站队 NPC 0
+        int callCount = 0;
+        var handler = new StubHttpHandler((_, _) =>
+        {
+            callCount++;
+            string inner = callCount == 1
+                ? """
+                  {"decisions":[
+                    {"id":0,"chosenAction":"HelpOthers","targetIntent":"rally_crowd","followKolId":-1,"becomeKol":true,"doctrineName":"北撤互助盟","manifesto":"趁早沿主干道撤往北山!","sticker":"salute_rally","speech":"大家跟我往北撤!","monologue":"先拉人"},
+                    {"id":1,"chosenAction":"HoardSupplies","targetIntent":"rally_crowd","followKolId":-1,"becomeKol":true,"doctrineName":"铁壁囤粮帮","manifesto":"别去送死，跟我抢粮固守!","sticker":"angry_fight","speech":"跟我囤粮建堡垒!","monologue":"争夺话语权"}
+                  ]}
+                  """
+                : """
+                  {"decisions":[
+                    {"id":1,"chosenAction":"LootSupplies","targetIntent":"supermarket","followKolId":-1,"diplomacy":{"action":"steal_supplies","targetId":0,"reason":"削弱撤离派粮仓"},"sticker":"knife_betray","speech":"趁乱把北撤盟的公粮端了!","monologue":"活到最后才算赢"},
+                    {"id":2,"chosenAction":"HelpOthers","targetIntent":"follow_kol","followKolId":0,"sticker":"salute_rally","speech":"我加入北撤互助盟!","monologue":"跟着靠谱领袖"}
+                  ]}
+                  """;
+
+            string resp = JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = inner } } } });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(resp, Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+        using var scheduler = new LLMScheduler(client, new TriggerGateOptions { MinBatchSize = 2, MaxBatchSize = 2, MaxInFlightRequests = 1 });
+        scheduler.Mode = LLMRunMode.LocalOllama;
+        scheduler.ResetForNewSimulation(engine);
+
+        scheduler.RequestPlayerFocusedNpc(0, "派系1", forceBypassCooldown: true);
+        scheduler.RequestPlayerFocusedNpc(1, "派系2", forceBypassCooldown: true);
+        scheduler.Tick(engine, "城市特大火灾", 0.1f);
+
+        for (int w = 0; w < 20 && !engine.Agents[1].IsKol; w++)
+        {
+            await Task.Delay(25);
+            scheduler.Tick(engine, "城市特大火灾", 0.05f);
+        }
+
+        Assert.True(engine.Agents[0].IsKol);
+        Assert.True(engine.Agents[1].IsKol);
+        Assert.True(scheduler.Gate.PendingCount > 0, "新 KOL 崛起后应立刻唤醒周边未站队听众进入队列");
+
+        // 清空队列后专门派发第 2 批：KOL 1 暗算劫粮 KOL 0 + 市民 2 站队 KOL 0
+        scheduler.Gate.Reset();
+        scheduler.RequestPlayerFocusedNpc(1, "发动外交暗算", forceBypassCooldown: true);
+        scheduler.RequestPlayerFocusedNpc(2, "市民站队", forceBypassCooldown: true);
+        scheduler.Tick(engine, "城市特大火灾", 0.1f);
+
+        for (int w = 0; w < 20 && engine.Kols.TotalSabotagesExecuted == 0; w++)
+        {
+            await Task.Delay(25);
+            scheduler.Tick(engine, "城市特大火灾", 0.05f);
+        }
+
+        Assert.True(engine.Kols.TotalSabotagesExecuted >= 1);
+        Assert.True(engine.Agents[1].SabotageCount >= 1);
+        Assert.True(engine.Agents[0].BetrayedCount >= 1);
+        Assert.Equal(0, engine.Agents[2].FollowingKolId);
+        Assert.Equal(1, engine.Agents[0].FollowerCount);
+    }
 }

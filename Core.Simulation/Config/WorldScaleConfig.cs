@@ -50,7 +50,7 @@ public sealed class WorldScaleConfig
             SpatialBucketSize = 20f,
             GridResolution = 24,
             NavigationResolution = 96,
-            CountdownHours = 24f,
+            CountdownHours = 28f,
             PostDisasterHours = 16f,
             MaxKols = Math.Clamp(maxKols, 1, 15),
             PureAiMode = true
