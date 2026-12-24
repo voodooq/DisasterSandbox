@@ -57,6 +57,7 @@ public partial class MainSandboxController : Node3D
 	private Label _lblNpcDetail = null!;
 	private OptionButton _optDisaster = null!;
 	private OptionButton _optScale = null!;
+	private OptionButton _optMaxKols = null!;
 	private OptionButton _optLlmTrack = null!;
 	private OptionButton _optKolIdeology = null!;
 	private LineEdit _inputKolManifesto = null!;
@@ -182,15 +183,24 @@ public partial class MainSandboxController : Node3D
 		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
 		_bubblePool.ShowBubble(
 			evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
-			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount, evt.Occupation);
+			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount, evt.Occupation, evt.DoctrineTitle);
 		if (evt.NpcId == _selectedNpcId)
 			RefreshHudText();
 	}
 
+	private int GetSelectedMaxKols() => _optMaxKols?.Selected switch
+	{
+		0 => 3,
+		2 => 8,
+		3 => 12,
+		_ => 5
+	};
+
 	private void StartNewSimulation(WorldPreset preset, int disasterIdx)
 	{
 		int seed = Random.Shared.Next(1000, 9999);
-		var cfg = WorldScaleConfig.FromPreset(preset, seed);
+		int maxKols = GetSelectedMaxKols();
+		var cfg = WorldScaleConfig.FromPreset(preset, seed, maxKols);
 
 		IDisasterModule[] modules = disasterIdx switch
 		{
@@ -234,20 +244,21 @@ public partial class MainSandboxController : Node3D
 		switch (idx)
 		{
 			case 0:
-				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.5-flash-lite", timeoutMs: 8000));
+				// 本地大模型（支持 Qwen4-35B-A3B / llama-server / Ollama，自动读 LLM_LOCAL_BASE_URL 与 LLM_LOCAL_MODEL）
+				_llmScheduler.Mode = LLMRunMode.LocalOllama;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.LocalHighFreq, LLMTrackEndpoint.CreateLocalOllama());
 				break;
 			case 1:
 				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.1-flash-lite", timeoutMs: 8000));
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.5-flash-lite", timeoutMs: 12000));
 				break;
 			case 2:
 				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-4-hydrogen", timeoutMs: 10000));
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.1-flash-lite", timeoutMs: 12000));
 				break;
 			case 3:
-				_llmScheduler.Mode = LLMRunMode.LocalOllama;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.LocalHighFreq, LLMTrackEndpoint.CreateLocalOllama(model: "qwen2.5:3b"));
+				_llmScheduler.Mode = LLMRunMode.CloudApi;
+				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-4-hydrogen", timeoutMs: 15000));
 				break;
 			default:
 				_llmScheduler.Mode = LLMRunMode.DemoMock;
@@ -369,6 +380,14 @@ public partial class MainSandboxController : Node3D
 		_optScale.Selected = 1;
 		leftBox.AddChild(_optScale);
 
+		_optMaxKols = new OptionButton { ClipText = true };
+		_optMaxKols.AddItem("每局 KOL 上限: 3人");
+		_optMaxKols.AddItem("每局 KOL 上限: 5人 (默认)");
+		_optMaxKols.AddItem("每局 KOL 上限: 8人");
+		_optMaxKols.AddItem("每局 KOL 上限: 12人");
+		_optMaxKols.Selected = 1;
+		leftBox.AddChild(_optMaxKols);
+
 		var btnApply = new Button { Text = "应用配置并开新局" };
 		btnApply.Pressed += () => StartNewSimulation((WorldPreset)_optScale.Selected, _optDisaster.Selected);
 		leftBox.AddChild(btnApply);
@@ -471,18 +490,20 @@ public partial class MainSandboxController : Node3D
 		kolBtnRow.AddChild(btnEmergeKol);
 		leftBox.AddChild(kolBtnRow);
 
-		// 双轨大模型控制专区（默认最省钱极速档）
-		leftBox.AddChild(new Label { Text = "双轨 LLM 决策大脑 (省钱优先)" });
+		// 单轨本地高智商大模型 / 云端 API / 离线 Mock 切换
+		leftBox.AddChild(new Label { Text = "AI 决策大脑 (支持本地35B/云端)" });
 		_optLlmTrack = new OptionButton { ClipText = true };
+		string localModelLabel = System.Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "本地大模型(环境变量)";
+		_optLlmTrack.AddItem($"本地大模型 ({localModelLabel} · 0成本)");
 		_optLlmTrack.AddItem("云端 Gemini 3.5 Flash-Lite (最省钱)");
 		_optLlmTrack.AddItem("云端 Gemini 3.1 Flash-Lite (超低价)");
 		_optLlmTrack.AddItem("云端 Gemini 4 Hydrogen (均衡)");
-		_optLlmTrack.AddItem("本地 Ollama (qwen2.5:3b · 0成本)");
-		_optLlmTrack.AddItem("离线演示台词 (Mock · 0成本)");
+		_optLlmTrack.AddItem("离线演示台词与自制工具 (Mock)");
 
+		bool hasLocalEnv = !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("LLM_LOCAL_BASE_URL"));
 		bool hasCloudKey = !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("LLM_CLOUD_API_KEY"))
 						   || !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
-		_optLlmTrack.Selected = hasCloudKey ? 0 : 3;
+		_optLlmTrack.Selected = hasLocalEnv ? 0 : (hasCloudKey ? 1 : 0);
 		_optLlmTrack.ItemSelected += idx =>
 		{
 			ApplySelectedLlmTrack((int)idx);
@@ -902,15 +923,24 @@ public partial class MainSandboxController : Node3D
 			_lblEndgameTitle.Text = "🏆 人类文明幸存 — 终局复盘与幸存者名录";
 			_lblEndgameTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.42f));
 			string winnerText = report.TopFactions.Count > 0 && (report.TopFactions[0].IsAlive || report.TopFactions[0].SurvivingFollowers > 0)
-				? $" | 胜出势力：{report.TopFactions[0].Name}[{KolSystem.GetIdeologyName(report.TopFactions[0].Ideology)}]"
+				? $" | 胜出势力：{report.TopFactions[0].Name}[{report.TopFactions[0].DoctrineTitle}]"
 				: "";
 			_lblEndgameSubtitle.Text = $"灾难：{report.DisasterSummary} | 种子 #{report.Seed} | 存活 {report.Survivors}/{report.TotalPopulation} ({report.SurvivalRatePercent:F1}%) | 历时 {report.ElapsedSimHours:F1}h{winnerText}";
 		}
 
-		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 性格存活对比
+		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 发明战绩 + 性格存活对比
 		var leftSb = new StringBuilder();
 		leftSb.AppendLine($"【宏观与死因归因】安全区存活: {report.SafeZoneSurvivors}人 | 峰值死锁路: {report.PeakRoadDeadlockPercent:F1}% | 弃车: {report.AbandonedVehicles}辆");
-		leftSb.AppendLine($"【权谋与物资】结盟: {report.TotalAlliances}次 | 互相陷害: {report.TotalSabotages}次 | 断粮叛逃: {report.TotalStarvationDefections}人次");
+		leftSb.AppendLine($"【权谋与发明】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 断粮叛逃:{report.TotalStarvationDefections} | 自制工具:{report.TotalToolsCrafted}件(生效{report.TotalToolSaves}次)");
+		if (report.NotableInventions.Count > 0)
+		{
+			leftSb.AppendLine("— 代表性自发武器/工具发明 —");
+			for (int i = 0; i < Math.Min(4, report.NotableInventions.Count); i++)
+			{
+				var inv = report.NotableInventions[i];
+				leftSb.AppendLine($"  • 【{inv.Name}】({inv.GetPrimaryEffectTag()}) — {inv.CreatorOccupation} {inv.CreatorName}");
+			}
+		}
 		leftSb.AppendLine("— 遇难死因统计 —");
 		bool anyDeath = false;
 		foreach (var kv in report.DeathsByCause)
@@ -946,7 +976,7 @@ public partial class MainSandboxController : Node3D
 				string roleMark = f.IsPlayerAppointed ? "★玩家册封 " : "";
 				string status = f.IsAlive ? "领袖存活" : "领袖阵亡";
 				string ally = !string.IsNullOrEmpty(f.AlliedKolName) ? $" 🤝盟友:{f.AlliedKolName}" : "";
-				rightSb.AppendLine($"{rank} {roleMark}{f.Name}({f.Occupation})[{KolSystem.GetIdeologyName(f.Ideology)}] ({status})");
+				rightSb.AppendLine($"{rank} {roleMark}{f.Name}({f.Occupation})[{f.DoctrineTitle}] ({status})");
 				rightSb.AppendLine($"    存活信徒: {f.SurvivingFollowers}人 | 剩余公粮: {f.RemainingSupplies:F0} | 陷害:{f.SabotageCount} 被算计:{f.BetrayedCount}{ally}");
 			}
 		}
@@ -971,13 +1001,14 @@ public partial class MainSandboxController : Node3D
 				int npcId = p.Id;
 				string loc = p.InSafeZone ? "📍北山安全区" : "🏙️城区/野外";
 				string roleTag = p.IsKol ? $"👑KOL·{p.Occupation}" : p.Occupation;
+				string toolTag = !string.IsNullOrEmpty(p.EquippedToolName) ? $" · 🛠️{p.EquippedToolName}" : "";
 				var itemBtn = new Button
 				{
 					Alignment = HorizontalAlignment.Left,
 					ClipText = true,
 					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
 					CustomMinimumSize = new Vector2(0, 28),
-					Text = $" #{i + 1,-3} {p.Name} [{roleTag}] · {p.FactionLabel} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
+					Text = $" #{i + 1,-3} {p.Name} [{roleTag}] · {p.FactionLabel}{toolTag} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
 				};
 				itemBtn.AddThemeFontSizeOverride("font_size", 13);
 				if (p.IsKol)
@@ -1066,7 +1097,7 @@ public partial class MainSandboxController : Node3D
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
 		int totalKols = _engine.Agents.Count(a => a.IsAlive && a.IsKol);
 		int totalFollowers = _engine.Agents.Count(a => a.IsAlive && a.FollowingKolId != null);
-		_lblKolHeader.Text = $"=== KOL势力榜 (活:{totalKols} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 害:{_engine.Kols.TotalSabotagesExecuted}) ===";
+		_lblKolHeader.Text = $"=== KOL势力榜 (活:{totalKols}/{_engine.Kols.MaxKols} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 害:{_engine.Kols.TotalSabotagesExecuted} 器:{_engine.Kols.TotalToolsCrafted}) ===";
 
 		for (int i = 0; i < _kolRankButtons.Length; i++)
 		{
@@ -1078,7 +1109,7 @@ public partial class MainSandboxController : Node3D
 				string badge = k.IsPlayerAppointedKol ? "👑" : $"#{i + 1}";
 				string supplyTag = k.FactionSupplies < 3.0f ? "⚠️缺粮" : $"粮{k.FactionSupplies:F0}";
 				string allyTag = k.AlliedKolId.HasValue ? " 🤝" : "";
-				btn.Text = $" {badge} {k.Name}({k.Occupation})[{KolSystem.GetIdeologyName(k.Ideology)}] {k.FollowerCount}人·{supplyTag}{allyTag}";
+				btn.Text = $" {badge} {k.Name}({k.Occupation})[{KolSystem.GetKolDoctrineTitle(k)}] {k.FollowerCount}人·{supplyTag}{allyTag}";
 				Color txtCol = k.IsPlayerAppointedKol
 					? new Color(0.90f, 0.68f, 1.0f)
 					: k.Ideology switch
@@ -1113,13 +1144,13 @@ public partial class MainSandboxController : Node3D
 					? _engine.Agents[aid].Name
 					: "无";
 				kolStatus =
-					$"👑 {(n.IsPlayerAppointedKol ? "玩家册封KOL" : "自然涌现KOL")} [{KolSystem.GetIdeologyName(n.Ideology)}] 追随:{n.FollowerCount}人\n" +
+					$"👑 {(n.IsPlayerAppointedKol ? "玩家册封KOL" : "自然涌现KOL")} [{KolSystem.GetKolDoctrineTitle(n)}] 追随:{n.FollowerCount}人\n" +
 					$"公粮:{n.FactionSupplies:F1} | 盟友:{allyStr} | 陷害:{n.SabotageCount} 被算计:{n.BetrayedCount}\n" +
 					$"宣言: {n.KolManifesto}";
 			}
 			else if (n.FollowingKolId is int kid && kid >= 0 && kid < _engine.Agents.Count)
 			{
-				kolStatus = $"追随 KOL: {_engine.Agents[kid].Name} [{KolSystem.GetIdeologyName(_engine.Agents[kid].Ideology)}] (忠诚:{n.Allegiance * 100:F0}%)";
+				kolStatus = $"追随 KOL: {_engine.Agents[kid].Name} [{KolSystem.GetKolDoctrineTitle(_engine.Agents[kid])}] (忠诚:{n.Allegiance * 100:F0}%)";
 			}
 			else
 			{
@@ -1159,9 +1190,13 @@ public partial class MainSandboxController : Node3D
 				string ramNote = v.ZombiesRammed > 0 ? $" | 💥撞尸:{v.ZombiesRammed}" : "";
 				vehicleLine = $"🚗 乘车中: {vType} | 汽油:{v.FuelRatio * 100:F0}% | 车速:{v.CurrentSpeedMps:F1}m/s{ramNote}\n";
 			}
+			string toolLine = n.EquippedTool != null
+				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
+				: string.Empty;
 			_lblNpcDetail.Text =
 				$"{n.Name} · {n.Occupation} | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
 				vehicleLine +
+				toolLine +
 				$"{kolStatus}\n" +
 				$"动作: {(n.IsAlive ? n.CurrentAction.ToString() : $"遇难({SurvivalReport.GetDeathCauseLabel(n.CauseOfDeath)})")} | 血:{n.Health * 100:F0}% 信:{n.DisasterConfidence * 100:F0}% 恐:{n.Panic * 100:F0}%\n" +
 				$"{llmBlock}\n" +

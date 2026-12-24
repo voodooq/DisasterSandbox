@@ -71,6 +71,60 @@ public sealed class MemoryEntry
     public float Importance { get; init; }
 }
 
+/// <summary>
+/// 开放式 AI 自由发明武器与抗灾工具：不限制具体道具类型，由 AI 自由命名与编写制造原理，
+/// 并映射到 5 维通用物理效应权重（灭火、医疗防护、反击僵尸、防爆护盾、载具加油/机动）在世界中真实生效。
+/// </summary>
+public sealed class CraftedTool
+{
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public string CreatorName { get; init; } = string.Empty;
+    public string CreatorOccupation { get; init; } = string.Empty;
+
+    public float FireSuppression { get; init; }   // [0,1] 扑灭周边火势与浓烟
+    public float MedicalProtection { get; init; } // [0,1] 抗疫防毒与救治附近伤员
+    public float CombatPower { get; init; }       // [0,1] 击退与反杀近身僵尸
+    public float BlastShielding { get; init; }    // [0,1] 战争轰炸与外星光束护盾减伤
+    public float MobilityUtility { get; init; }   // [0,1] 现场给抛锚车辆加油/开路增效
+
+    public float Durability { get; set; } = 1.0f;
+    public int UsesCount { get; set; }
+
+    public string GetPrimaryEffectTag()
+    {
+        float max = MathF.Max(FireSuppression, MathF.Max(MedicalProtection, MathF.Max(CombatPower, MathF.Max(BlastShielding, MobilityUtility))));
+        if (max <= 0.05f) return "通用求生";
+        if (CombatPower >= max) return "⚔️武装防卫";
+        if (FireSuppression >= max) return "🧯灭火阻燃";
+        if (MedicalProtection >= max) return "💉医疗防毒";
+        if (BlastShielding >= max) return "🛡️防爆掩护";
+        return "⛽加油开路";
+    }
+
+    public CraftedTool CloneForFollower() => new()
+    {
+        Name = Name,
+        Description = Description,
+        CreatorName = CreatorName,
+        CreatorOccupation = CreatorOccupation,
+        FireSuppression = FireSuppression * 0.90f,
+        MedicalProtection = MedicalProtection * 0.90f,
+        CombatPower = CombatPower * 0.90f,
+        BlastShielding = BlastShielding * 0.90f,
+        MobilityUtility = MobilityUtility * 0.90f,
+        Durability = 0.85f
+    };
+}
+
+/// <summary>
+/// AI 为 KOL 自主拟定的外交/权谋指令（结盟、劫粮、抹黑、祸水东引、背刺）
+/// </summary>
+public readonly record struct AIDiplomacyOrder(
+    string Action,
+    int TargetKolId,
+    string Reason);
+
 public sealed class LLMDirective
 {
     public float ActiveUntilHour { get; init; }
@@ -79,6 +133,12 @@ public sealed class LLMDirective
     public string InnerMonologue { get; init; } = string.Empty;
     public float BroadcastConfidence { get; init; }
     public Dictionary<ActionType, float> ActionBiases { get; init; } = new();
+
+    // 开放式 AI 自主演化扩展字段：自由创派主张、自由发明工具、自主外交权谋
+    public string? ProposedDoctrineName { get; init; }
+    public string? ProposedManifesto { get; init; }
+    public CraftedTool? InventedTool { get; init; }
+    public AIDiplomacyOrder? DiplomacyOrder { get; init; }
 }
 
 public sealed class NPCAgent
@@ -134,11 +194,19 @@ public sealed class NPCAgent
     // 人车耦合
     public int? VehicleId { get; set; }
 
-    // 意见领袖（KOL）与追随者社会关系、势力物资池与外交权谋状态
+    // 意见领袖（KOL）与追随者社会关系、开放式原创主张、势力物资池与外交权谋状态
     public bool IsKol { get; set; }
     public bool IsPlayerAppointedKol { get; set; }
     public KolIdeology Ideology { get; set; } = KolIdeology.None;
+    /// <summary>
+    /// KOL 结合自身职业、性格与灾情自由提出的原创主张名称（为空时回退至默认派系名）
+    /// </summary>
+    public string CustomDoctrineName { get; set; } = string.Empty;
     public string KolManifesto { get; set; } = string.Empty;
+    /// <summary>
+    /// KOL 由 AI 自由决定的行动偏置向量（驱动追随者切实按其原创主张行动，不局限固定模板）
+    /// </summary>
+    public Dictionary<ActionType, float>? CustomActionBiases { get; set; }
     public float KolInfluenceRadius { get; set; } = 46f;
     public int FollowerCount { get; set; }
     public float FactionSupplies { get; set; } // KOL 势力共享物资池（拉人太多耗尽将引发叛逃与饿死）
@@ -147,6 +215,14 @@ public sealed class NPCAgent
     public int BetrayedCount { get; set; }     // 遭受敌对 KOL 陷害次数
     public int? FollowingKolId { get; set; }
     public float Allegiance { get; set; }
+
+    // 开放式自发制造与装备的抗灾武器/工具
+    public CraftedTool? EquippedTool { get; set; }
+    public int ToolsCraftedCount { get; set; }
+    public int ToolSavesCount { get; set; }
+
+    public float ActiveBlastShield => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.BlastShielding : 0f;
+    public float ActiveMedicalProtection => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.MedicalProtection : 0f;
 
     // 压缩记忆与 LLM 策略覆盖
     public List<MemoryEntry> Memories { get; } = new(6);

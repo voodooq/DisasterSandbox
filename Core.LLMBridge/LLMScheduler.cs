@@ -24,7 +24,8 @@ public sealed record SpeechEventArgs(
     bool IsPlayerAppointedKol = false,
     KolIdeology Ideology = KolIdeology.None,
     int FollowerCount = 0,
-    string Occupation = "市民"
+    string Occupation = "市民",
+    string DoctrineTitle = ""
 );
 
 /// <summary>
@@ -46,6 +47,7 @@ public sealed class LLMScheduler : IDisposable
     private readonly List<TriggerRequest> _dequeueBuf = new(8);
     private readonly float[] _lastConfidenceSnapshot = new float[4096];
     private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly Random _diplomacyRng = new(2026);
 
     private double _clockSec;
     private float _p1ScanTimerSec;
@@ -169,8 +171,12 @@ public sealed class LLMScheduler : IDisposable
                 IsKol = src.IsKol,
                 IsPlayerAppointedKol = src.IsPlayerAppointedKol,
                 Ideology = src.Ideology,
+                CustomDoctrineName = src.CustomDoctrineName,
                 KolManifesto = src.KolManifesto,
                 FollowerCount = src.FollowerCount,
+                FactionSupplies = src.FactionSupplies,
+                AlliedKolId = src.AlliedKolId,
+                EquippedTool = src.EquippedTool,
                 SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
@@ -191,6 +197,24 @@ public sealed class LLMScheduler : IDisposable
             return;
         }
 
+        // 收集全城存活 KOL 战略情报摘要（不超过 10 条），供大模型自主制定结盟与权谋暗算决策
+        var activeKolIntel = new List<object>(8);
+        var topKols = KolSystem.GetTopKols(engine.Agents, maxCount: 10);
+        for (int k = 0; k < topKols.Count; k++)
+        {
+            var tk = topKols[k];
+            activeKolIntel.Add(new
+            {
+                id = tk.Id,
+                name = tk.Name,
+                occupation = tk.Occupation,
+                doctrine = KolSystem.GetKolDoctrineTitle(tk),
+                followers = tk.FollowerCount,
+                supplies = MathF.Round(tk.FactionSupplies, 1),
+                alliedKolId = tk.AlliedKolId
+            });
+        }
+
         float simHour = engine.ElapsedSimHours;
         LLMRunMode modeSnapshot = Mode;
 
@@ -200,7 +224,7 @@ public sealed class LLMScheduler : IDisposable
             {
                 if (modeSnapshot == LLMRunMode.DemoMock)
                 {
-                    // 模拟轻度异步延迟，演示 100% 离线气泡与策略偏置链路
+                    // 模拟轻度异步延迟，演示 100% 离线气泡、自由发明工具与策略偏置链路
                     await Task.Delay(120, _lifetimeCts.Token);
                     foreach (var (snap, prio) in batchSnapshots)
                     {
@@ -227,7 +251,8 @@ public sealed class LLMScheduler : IDisposable
                     disasterName,
                     simHour,
                     track,
-                    _lifetimeCts.Token);
+                    _lifetimeCts.Token,
+                    activeKolIntel);
 
                 foreach (var kv in directives)
                 {
@@ -263,6 +288,45 @@ public sealed class LLMScheduler : IDisposable
             if (!string.IsNullOrWhiteSpace(item.Directive.InnerMonologue))
                 npc.PushMemory(engine.ElapsedSimHours, $"[思考] {item.Directive.InnerMonologue}", 0.7f);
 
+            // 1. 开放式 KOL 原创主张与行动偏置应用（不限死 4 派系，由大模型结合职业与性格自由演化！）
+            if (npc.IsKol && !npc.IsPlayerAppointedKol &&
+                (!string.IsNullOrWhiteSpace(item.Directive.ProposedDoctrineName) || !string.IsNullOrWhiteSpace(item.Directive.ProposedManifesto)))
+            {
+                engine.Kols.ApplyAiDoctrine(
+                    npc,
+                    item.Directive.ProposedDoctrineName,
+                    item.Directive.ProposedManifesto,
+                    item.Directive.ActionBiases,
+                    engine.ElapsedSimHours,
+                    engine.Grid);
+            }
+
+            // 2. 开放式自由发明武器与工具落地（不限制类型，只要尚无工具或耐久低于 30% 即装备并生效）
+            if (item.Directive.InventedTool != null && (npc.EquippedTool == null || npc.EquippedTool.Durability < 0.30f))
+            {
+                var rawTool = item.Directive.InventedTool;
+                var boundTool = new CraftedTool
+                {
+                    Name = rawTool.Name,
+                    Description = rawTool.Description,
+                    CreatorName = npc.Name,
+                    CreatorOccupation = npc.Occupation,
+                    FireSuppression = rawTool.FireSuppression,
+                    MedicalProtection = rawTool.MedicalProtection,
+                    CombatPower = rawTool.CombatPower,
+                    BlastShielding = rawTool.BlastShielding,
+                    MobilityUtility = rawTool.MobilityUtility,
+                    Durability = 1.0f
+                };
+                engine.EquipAndBroadcastTool(npc, boundTool);
+            }
+
+            // 3. 大模型驱动 KOL 自主外交与权谋暗算
+            if (npc.IsKol && item.Directive.DiplomacyOrder is AIDiplomacyOrder dip)
+            {
+                engine.Kols.ApplyAiDiplomacyOrder(npc, dip, engine.Agents, engine.Grid, engine.ElapsedSimHours, _diplomacyRng);
+            }
+
             // 活跃 KOL / 社区领袖 / 医生 / 警员的公开喊话自动向周边市民传播信念
             if ((npc.IsKol || npc.Role is AgentRole.CommunityLeader or AgentRole.Doctor or AgentRole.Police)
                 && item.Directive.BroadcastConfidence > 0.05f)
@@ -284,7 +348,8 @@ public sealed class LLMScheduler : IDisposable
                     npc.IsPlayerAppointedKol,
                     npc.Ideology,
                     npc.FollowerCount,
-                    npc.Occupation));
+                    npc.Occupation,
+                    npc.IsKol ? KolSystem.GetKolDoctrineTitle(npc) : string.Empty));
             }
         }
     }
@@ -484,6 +549,41 @@ public sealed class LLMScheduler : IDisposable
             broadcastConf = 0.52f;
         }
 
+        // 离线演示模式下同样支持按职业与灾情自发发明贴合身份的防灾工具（零 API 时也可体验）
+        CraftedTool? mockTool = null;
+        if (npc.EquippedTool == null && (npc.IsKol || npc.DisasterConfidence >= 0.45f))
+        {
+            mockTool = npc.Occupation switch
+            {
+                "急诊科医生" or "外科主任" or "社区护士" or "药剂师" or "疾控研究员" => new CraftedTool
+                {
+                    Name = "活性炭急救防护包", Description = "纱布+活性炭滤芯与应急抗菌药剂",
+                    MedicalProtection = 0.85f, FireSuppression = 0.20f
+                },
+                "消防指挥员" or "建筑工人" or "餐馆老板" => new CraftedTool
+                {
+                    Name = "加压苏打干粉灭火罐", Description = "利用厨房干粉与耐压瓶改装的应急灭火器",
+                    FireSuppression = 0.88f, BlastShielding = 0.25f
+                },
+                "退伍军人" or "刑警" or "特警队员" or "健身教练" or "物业保安" => new CraftedTool
+                {
+                    Name = "焊管强化防身长矛", Description = "脚手架钢管绑扎刃口制成的近战防尸武器",
+                    CombatPower = 0.88f, BlastShielding = 0.20f
+                },
+                "结构工程师" or "退伍工兵" or "建筑设计师" => new CraftedTool
+                {
+                    Name = "折叠钢板防爆盾", Description = "工地复合钢板加铆钉加固的便携防破片护盾",
+                    BlastShielding = 0.90f, CombatPower = 0.30f
+                },
+                "货车司机" or "网约车司机" or "外卖骑手" or "电网调度员" => new CraftedTool
+                {
+                    Name = "应急虹吸补油套件", Description = "耐油软管配便携储备油壶，可抢救抛锚车辆",
+                    MobilityUtility = 0.90f, FireSuppression = 0.15f
+                },
+                _ => null
+            };
+        }
+
         return new LLMDirective
         {
             ActiveUntilHour = simHour + 6.0f,
@@ -491,7 +591,8 @@ public sealed class LLMScheduler : IDisposable
             SpeechBubble = speech,
             InnerMonologue = monologue,
             BroadcastConfidence = broadcastConf,
-            ActionBiases = biases
+            ActionBiases = biases,
+            InventedTool = mockTool
         };
     }
 

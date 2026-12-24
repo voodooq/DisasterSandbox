@@ -279,4 +279,89 @@ public sealed class EndgameAndDiplomacyTests
         Assert.True(origEdge >= 0);
         Assert.Equal(-1, npc.WalkEdgeId);
     }
+
+    [Fact]
+    public void KolSystem_RespectsConfiguredMaxKolsLimit()
+    {
+        // 默认上限为 5，自定义上限为 3 时严格不超限
+        var defaultCfg = WorldScaleConfig.FromPreset(WorldPreset.MediumCity, seed: 5001);
+        Assert.Equal(5, defaultCfg.MaxKols);
+
+        var cfg3 = WorldScaleConfig.FromPreset(WorldPreset.MediumCity, seed: 5001, maxKols: 3);
+        var engine = new SimulationEngine(cfg3, new FireDisasterModule());
+        for (int i = 0; i < 120; i++)
+            engine.Step(dtSec: 1.0f);
+
+        int aliveKols = engine.Agents.Count(a => a.IsAlive && a.IsKol);
+        Assert.InRange(aliveKols, 1, 3);
+    }
+
+    [Fact]
+    public void CraftedTool_ExtinguishesFireAndRefuelsStrandedVehicle()
+    {
+        var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 5002);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        var npc = engine.Agents[5];
+        npc.VehicleId = null;
+        int cell = engine.Grid.ToCellIndex(npc.X, npc.Z);
+        engine.Grid.FireIntensity[cell] = 0.70f;
+
+        // 安排一辆没油抛锚车停在 NPC 旁边（并将其他车设为满员避免测试期间 NPC 顺手搭走别的车）
+        for (int i = 1; i < engine.Vehicles.Count; i++) engine.Vehicles[i].IsAbandoned = true;
+        var v = engine.Vehicles[0];
+        v.X = npc.X + 2f;
+        v.Z = npc.Z + 2f;
+        v.Fuel = 0f;
+        v.OutOfFuel = true;
+        v.IsAbandoned = true;
+        v.IsDestroyed = false;
+
+        // AI 自由发明任意名称的工具（含灭火与现场补油物理效应）
+        var customTool = new CraftedTool
+        {
+            Name = "自制苏打灭火兼抽油泵",
+            Description = "利用高压容器与耐油软管改装的多用途应急装置",
+            CreatorName = npc.Name,
+            CreatorOccupation = npc.Occupation,
+            FireSuppression = 0.90f,
+            MobilityUtility = 0.85f
+        };
+        Assert.True(engine.EquipAndBroadcastTool(npc, customTool));
+
+        engine.Step(dtSec: 1.0f);
+
+        Assert.True(engine.Grid.FireIntensity[cell] < 0.70f, "自制灭火工具应显著压低脚下火势");
+        Assert.False(v.OutOfFuel, "自制补油工具应成功给附近抛锚车辆现场加油重启");
+        Assert.False(v.IsAbandoned);
+        Assert.True(v.Fuel > 10f);
+        Assert.True(engine.Kols.TotalToolsCrafted >= 1);
+    }
+
+    [Fact]
+    public void DualTrackLLMClient_ParsesOpenDoctrineCraftToolAndDiplomacyJson()
+    {
+        const string fakeResp = """
+        {
+          "choices": [{
+            "message": {
+              "content": "{\"decisions\":[{\"id\":0,\"speech\":\"大家跟我造防爆盾！\",\"monologue\":\"必须靠技术自救\",\"broadcastConfidence\":0.9,\"evacuateBias\":0.2,\"fortifyBias\":0.5,\"doctrineName\":\"铁壁工程自救社\",\"manifesto\":\"以工代赈，筑墙抗灾！\",\"craftTool\":{\"name\":\"铆接钢板防爆盾\",\"desc\":\"废钢板配水管握把\",\"fire\":0.2,\"medical\":0.1,\"combat\":0.4,\"shield\":0.95,\"mobility\":0.0},\"diplomacy\":{\"action\":\"ally\",\"targetId\":10,\"reason\":\"互补物资\"}}]}"
+            }
+          }]
+        }
+        """;
+
+        var parsed = new Dictionary<int, LLMDirective>();
+        Core.LLMBridge.DualTrackLLMClient.ParseCompletionJson(fakeResp, 5.0f, parsed);
+
+        Assert.True(parsed.TryGetValue(0, out var dir));
+        Assert.Equal("铁壁工程自救社", dir!.ProposedDoctrineName);
+        Assert.Equal("以工代赈，筑墙抗灾！", dir.ProposedManifesto);
+        Assert.NotNull(dir.InventedTool);
+        Assert.Equal("铆接钢板防爆盾", dir.InventedTool!.Name);
+        Assert.True(dir.InventedTool.BlastShielding > 0.75f);
+        Assert.NotNull(dir.DiplomacyOrder);
+        Assert.Equal("ally", dir.DiplomacyOrder!.Value.Action);
+        Assert.Equal(10, dir.DiplomacyOrder.Value.TargetKolId);
+    }
 }

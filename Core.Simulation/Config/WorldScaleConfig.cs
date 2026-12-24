@@ -23,8 +23,12 @@ public sealed class WorldScaleConfig
     public int NavigationResolution { get; init; } = 128;
     public float CountdownHours { get; init; } = 24f;
     public float PostDisasterHours { get; init; } = 16f;
+    /// <summary>
+    /// 每局自动涌现的最大 KOL 数量上限（可配置，默认不超过 5 人）
+    /// </summary>
+    public int MaxKols { get; set; } = 5;
 
-    public static WorldScaleConfig FromPreset(WorldPreset preset, int seed = 42) => preset switch
+    public static WorldScaleConfig FromPreset(WorldPreset preset, int seed = 42, int maxKols = 5) => preset switch
     {
         WorldPreset.SmallTown => new WorldScaleConfig
         {
@@ -37,7 +41,8 @@ public sealed class WorldScaleConfig
             GridResolution = 24,
             NavigationResolution = 96,
             CountdownHours = 24f,
-            PostDisasterHours = 16f
+            PostDisasterHours = 16f,
+            MaxKols = Math.Clamp(maxKols, 1, 15)
         },
         WorldPreset.LargeMetropolis => new WorldScaleConfig
         {
@@ -51,7 +56,8 @@ public sealed class WorldScaleConfig
             NavigationResolution = 128,
             // 放宽倒计时以匹配 1.44km 大都会区的真实步行撤离距离
             CountdownHours = 30f,
-            PostDisasterHours = 18f
+            PostDisasterHours = 18f,
+            MaxKols = Math.Clamp(maxKols, 1, 15)
         },
         _ => new WorldScaleConfig
         {
@@ -64,7 +70,8 @@ public sealed class WorldScaleConfig
             GridResolution = 32,
             NavigationResolution = 128,
             CountdownHours = 24f,
-            PostDisasterHours = 16f
+            PostDisasterHours = 16f,
+            MaxKols = Math.Clamp(maxKols, 1, 15)
         }
     };
 }

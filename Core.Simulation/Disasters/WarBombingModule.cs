@@ -130,8 +130,15 @@ public sealed class WarBombingModule : IDisasterModule
                 float d2 = (n.X - bx) * (n.X - bx) + (n.Z - bz) * (n.Z - bz);
                 if (d2 <= blastR2)
                 {
-                    // 加固掩体（FortifyShelter）提供 72% 极强防护，露天避难则极脆弱
+                    // 加固掩体（FortifyShelter）与自制防爆护盾工具均可提供高额免伤防护
                     float dmg = n.CurrentAction == ActionType.FortifyShelter ? 0.22f : 0.85f;
+                    float shield = n.ActiveBlastShield;
+                    if (shield > 0.1f && n.EquippedTool != null)
+                    {
+                        dmg *= MathF.Max(0.25f, 1f - shield * 0.68f);
+                        n.EquippedTool.Durability = MathF.Max(0f, n.EquippedTool.Durability - 0.18f);
+                        n.ToolSavesCount++;
+                    }
                     n.Health -= dmg;
                     if (n.Health <= 0f)
                     {

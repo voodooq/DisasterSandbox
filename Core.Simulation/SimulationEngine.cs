@@ -92,30 +92,64 @@ public sealed class SimulationEngine
 
     private void SeedInitialKols()
     {
-        if (Agents.Count == 0) return;
+        if (Agents.Count == 0 || Config.MaxKols <= 0) return;
 
-        // 首位社区领袖成为初期秩序撤离派 KOL
+        // 首位社区领袖成为初期种子 KOL（不超过 MaxKols）
         Kols.PromoteToKol(Agents[0], KolIdeology.OrderlyEvacuation, null, ElapsedSimHours, isPlayerAppointed: false);
+        if (Config.MaxKols <= 1) return;
 
-        // 寻找一位高怀疑论市民作为早期否认辟谣派草根 KOL
+        // 寻找一位不同性格与职业的市民作为第 2 名初期种子 KOL，后续在演化中自然涌现至 MaxKols 上限（默认 <= 5）
         for (int i = 10; i < Agents.Count; i++)
         {
-            if (!Agents[i].IsKol && Agents[i].Traits.Skepticism >= 0.72f && Agents[i].Traits.Conformity <= 0.48f)
+            if (!Agents[i].IsKol && Agents[i].Traits.Skepticism >= 0.70f && Agents[i].Traits.Conformity <= 0.50f)
             {
                 Kols.PromoteToKol(Agents[i], KolIdeology.Denialist, null, ElapsedSimHours, isPlayerAppointed: false);
                 break;
             }
         }
+    }
 
-        // 寻找一位独立务实派市民/工程师作为早期囤货固守派 KOL，促成多派系物资博弈与结盟/陷害
-        for (int i = 15; i < Agents.Count; i++)
+    /// <summary>
+    /// 装备并广播由 AI 或 NPC 自发发明的任意武器/抗灾工具（消耗少量物资，KOL 还会分发给周围同阵营成员）
+    /// </summary>
+    public bool EquipAndBroadcastTool(NPCAgent inventor, CraftedTool tool)
+    {
+        if (!inventor.IsAlive || string.IsNullOrWhiteSpace(tool.Name)) return false;
+
+        // 消耗少量个人物资或势力公粮作为制作原材料（若极度缺粮则仅允许免费捡废料应急制作 1 次）
+        if (inventor.IsKol && inventor.FactionSupplies >= 0.6f)
+            inventor.FactionSupplies -= 0.6f;
+        else if (inventor.SuppliesDays >= 0.65f)
+            inventor.SuppliesDays -= 0.35f;
+
+        inventor.EquippedTool = tool;
+        inventor.ToolsCraftedCount++;
+        Kols.RecordInvention(tool);
+
+        string descTail = string.IsNullOrWhiteSpace(tool.Description) ? "" : $"（{tool.Description}）";
+        inventor.PushMemory(ElapsedSimHours, $"自发造出【{tool.Name}】[{tool.GetPrimaryEffectTag()}]{descTail}", 0.90f);
+
+        // 若发明者是 KOL，立刻向附近同阵营追随者推广该工具蓝图（最多 6 人）
+        int shared = 0;
+        if (inventor.IsKol)
         {
-            if (!Agents[i].IsKol && Agents[i].Traits.Conformity <= 0.42f && Agents[i].Traits.RiskAversion >= 0.45f)
+            _spatial.QueryRadius(inventor, 48f, _neighborBuf);
+            for (int i = 0; i < _neighborBuf.Count && shared < 6; i++)
             {
-                Kols.PromoteToKol(Agents[i], KolIdeology.FortifyAndHoard, null, ElapsedSimHours, isPlayerAppointed: false);
-                break;
+                var f = _neighborBuf[i];
+                if (!f.IsAlive || f.FollowingKolId != inventor.Id || f.EquippedTool != null) continue;
+                f.EquippedTool = tool.CloneForFollower();
+                f.PushMemory(ElapsedSimHours, $"获得领袖 {inventor.Name} 分发的自制工具【{tool.Name}】", 0.80f);
+                shared++;
             }
         }
+
+        string shareNote = shared > 0 ? $"，并分发给 {shared} 名同阵营成员" : "";
+        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+            NewsAlertSeverity.Info,
+            $"🛠️ 自发发明：{inventor.Occupation} {inventor.Name} 造出【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}！",
+            inventor.X, inventor.Z));
+        return true;
     }
 
     /// <summary>
@@ -348,19 +382,22 @@ public sealed class SimulationEngine
                 float hazard = Grid.SampleHazardAt(npc.X, npc.Z);
                 KolIdeology activeIdeology = KolIdeology.None;
                 float ideologyWeight = 0f;
+                IReadOnlyDictionary<ActionType, float>? customKolBiases = null;
 
                 if (npc.IsKol)
                 {
                     activeIdeology = npc.Ideology;
                     ideologyWeight = 1.0f;
+                    customKolBiases = npc.CustomActionBiases;
                 }
                 else if (npc.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count && Agents[kid].IsAlive && Agents[kid].IsKol)
                 {
                     activeIdeology = Agents[kid].Ideology;
                     ideologyWeight = npc.Allegiance;
+                    customKolBiases = Agents[kid].CustomActionBiases;
                 }
 
-                var nextAction = UtilityEvaluator.Evaluate(npc, hazard, SocialChaosLevel, ElapsedSimHours, activeIdeology, ideologyWeight);
+                var nextAction = UtilityEvaluator.Evaluate(npc, hazard, SocialChaosLevel, ElapsedSimHours, activeIdeology, ideologyWeight, customKolBiases);
                 if (nextAction != npc.CurrentAction)
                 {
                     npc.CurrentAction = nextAction;
@@ -379,6 +416,9 @@ public sealed class SimulationEngine
 
         // 5. 行人默认沿人行道顺滑行进，近身遇火/遇尸灵活跨路切线逃生
         StepAgents(dtSec);
+
+        // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
+        StepCraftedTools(dtSec);
 
         // 6. 灾难实体伤害结算
         foreach (var d in Disasters)
@@ -1171,6 +1211,136 @@ public sealed class SimulationEngine
                 return outs[i];
         }
         return -1;
+    }
+
+    /// <summary>
+    /// 开放式自制武器/工具的实时物理抗灾结算：不限制任何工具名，按 5 维物理效果在世界中真实生效！
+    /// </summary>
+    private void StepCraftedTools(float dtSec)
+    {
+        float half = Config.MapSizeMeters * 0.48f;
+        int res = Grid.Resolution;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var npc = Agents[i];
+            var tool = npc.EquippedTool;
+            if (!npc.IsAlive || tool == null) continue;
+
+            bool usedThisStep = false;
+
+            // 1. 灭火阻燃效应：扑灭自身及周边 1 格烈火与浓烟，开辟安全防火通道
+            if (tool.FireSuppression > 0.25f)
+            {
+                int cIdx = Grid.ToCellIndex(npc.X, npc.Z);
+                if (Grid.FireIntensity[cIdx] > 0.14f || Grid.SmokeDensity[cIdx] > 0.35f)
+                {
+                    int cx = cIdx % res;
+                    int cz = cIdx / res;
+                    float power = tool.FireSuppression * 0.24f * dtSec;
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int nx = cx + dx, nz = cz + dz;
+                            if (nx < 0 || nx >= res || nz < 0 || nz >= res) continue;
+                            int nIdx = nz * res + nx;
+                            Grid.FireIntensity[nIdx] = MathF.Max(0f, Grid.FireIntensity[nIdx] - power);
+                            Grid.SmokeDensity[nIdx] = MathF.Max(0f, Grid.SmokeDensity[nIdx] - power * 1.1f);
+                        }
+                    }
+                    usedThisStep = true;
+                }
+            }
+
+            // 2. 医疗防毒效应：为自身止损回血，并救治附近 12m 内受伤或感染的同伴
+            if (tool.MedicalProtection > 0.25f)
+            {
+                if (npc.Health < 0.95f)
+                {
+                    npc.Health = MathF.Min(1.0f, npc.Health + tool.MedicalProtection * 0.04f * dtSec);
+                    usedThisStep = true;
+                }
+                if (npc.InfectionState == HealthInfectionState.Infected && _rng.NextDouble() < 0.05f * tool.MedicalProtection * dtSec)
+                {
+                    npc.InfectionState = HealthInfectionState.Recovered;
+                    npc.PushMemory(ElapsedSimHours, $"依靠自制的【{tool.Name}】成功压制体内感染康复！", 0.90f);
+                    usedThisStep = true;
+                }
+            }
+
+            // 3. 武装防卫效应：遭遇近身丧尸主动反击击退甚至反杀！
+            if (tool.CombatPower > 0.25f && _aliveZombieIndices.Count > 0)
+            {
+                const float fightR2 = 8.0f * 8.0f;
+                for (int zi = 0; zi < _aliveZombieIndices.Count; zi++)
+                {
+                    var z = Agents[_aliveZombieIndices[zi]];
+                    if (!z.IsZombie) continue;
+                    float dx = z.X - npc.X;
+                    float dz = z.Z - npc.Z;
+                    float d2 = dx * dx + dz * dz;
+                    if (d2 > fightR2) continue;
+
+                    float d = MathF.Max(0.1f, MathF.Sqrt(d2));
+                    float pushX = dx / d;
+                    float pushZ = dz / d;
+                    (z.X, z.Z) = Layout.PushOutOfBuildings(
+                        Math.Clamp(z.X + pushX * 7.5f, -half, half),
+                        Math.Clamp(z.Z + pushZ * 7.5f, -half, half), radius: 0.7f);
+
+                    if (_rng.NextDouble() < 0.45f * tool.CombatPower)
+                    {
+                        z.IsZombie = false;
+                        z.Health = 0f;
+                        z.CurrentAction = ActionType.Dead;
+                        z.CauseOfDeath = DeathCause.ChaosTrample;
+                        npc.PushMemory(ElapsedSimHours, $"挥舞自制武器【{tool.Name}】果断反杀近身丧尸！", 0.92f);
+                    }
+                    usedThisStep = true;
+                    break;
+                }
+            }
+
+            // 4. 加油/机动效应：遇到附近 18m 内没油抛锚的逃生车辆，现场应急加油重启！
+            if (tool.MobilityUtility > 0.30f && npc.VehicleId == null)
+            {
+                for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
+                {
+                    var v = Vehicles[vIdx];
+                    if (!v.OutOfFuel || v.IsDestroyed) continue;
+                    float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
+                    if (d2 <= 324f)
+                    {
+                        v.Fuel = v.MaxFuel * (0.35f + 0.30f * tool.MobilityUtility);
+                        v.OutOfFuel = false;
+                        v.IsAbandoned = false;
+                        v.StuckSeconds = 0f;
+                        npc.PushMemory(ElapsedSimHours, $"用自制的【{tool.Name}】给抛锚逃生车现场加油重启！", 0.90f);
+                        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                            NewsAlertSeverity.Info,
+                            $"⛽ 现场抢修：{npc.Occupation} {npc.Name} 用【{tool.Name}】给抛锚车辆补油重启，恢复车队突围！",
+                            v.X, v.Z));
+                        tool.Durability -= 0.40f;
+                        usedThisStep = true;
+                        break;
+                    }
+                }
+            }
+
+            if (usedThisStep)
+            {
+                tool.UsesCount++;
+                npc.ToolSavesCount++;
+                Kols.RecordToolSave();
+                tool.Durability -= 0.025f * dtSec;
+                if (tool.Durability <= 0f)
+                {
+                    npc.PushMemory(ElapsedSimHours, $"自制工具【{tool.Name}】经过多次抗灾使用已损耗报废", 0.65f);
+                    npc.EquippedTool = null;
+                }
+            }
+        }
     }
 
     private void EnforceZombieBuildingCollision()

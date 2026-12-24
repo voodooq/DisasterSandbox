@@ -19,39 +19,42 @@ public sealed class LLMTrackEndpoint
     public string Model { get; init; } = "qwen2.5:3b";
     public TimeSpan Timeout { get; init; } = TimeSpan.FromMilliseconds(2500);
 
-    public static LLMTrackEndpoint CreateLocalOllama(string? model = null, string? baseUrl = null, int timeoutMs = 2500) => new()
+    public static LLMTrackEndpoint CreateLocalOllama(string? model = null, string? baseUrl = null, int? timeoutMs = null)
     {
-        BaseUrl = string.IsNullOrWhiteSpace(baseUrl)
-            ? (Environment.GetEnvironmentVariable("LLM_LOCAL_BASE_URL") ?? "http://localhost:11434/v1")
-            : baseUrl,
-        ApiKey = "ollama",
-        Model = string.IsNullOrWhiteSpace(model)
-            ? (Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "qwen2.5:3b")
-            : model,
-        Timeout = TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 500, 15000))
-    };
+        int resolvedTimeout = timeoutMs ?? (int.TryParse(Environment.GetEnvironmentVariable("LLM_LOCAL_TIMEOUT_MS"), out int envMs) ? envMs : 15000);
+        return new()
+        {
+            BaseUrl = string.IsNullOrWhiteSpace(baseUrl)
+                ? (Environment.GetEnvironmentVariable("LLM_LOCAL_BASE_URL") ?? "http://localhost:11434/v1")
+                : baseUrl,
+            ApiKey = Environment.GetEnvironmentVariable("LLM_LOCAL_API_KEY") ?? "ollama",
+            Model = string.IsNullOrWhiteSpace(model)
+                ? (Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "qwen2.5:3b")
+                : model,
+            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 60000))
+        };
+    }
 
-    public static LLMTrackEndpoint CreateCloudFromEnvironment(string? modelOverride = null, int timeoutMs = 8000)
+    public static LLMTrackEndpoint CreateCloudFromEnvironment(string? modelOverride = null, int? timeoutMs = null)
     {
         string cloudKey = Environment.GetEnvironmentVariable("LLM_CLOUD_API_KEY")
                           ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY")
                           ?? string.Empty;
 
-        string defaultBase = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY"))
-            ? "https://generativelanguage.googleapis.com/v1beta/openai"
-            : "https://generativelanguage.googleapis.com/v1beta/openai";
-
+        string defaultBase = "https://generativelanguage.googleapis.com/v1beta/openai";
         string baseUrl = Environment.GetEnvironmentVariable("LLM_CLOUD_BASE_URL") ?? defaultBase;
         string model = !string.IsNullOrWhiteSpace(modelOverride)
             ? modelOverride
             : (Environment.GetEnvironmentVariable("LLM_CLOUD_MODEL") ?? "gemini-3.5-flash-lite");
+
+        int resolvedTimeout = timeoutMs ?? (int.TryParse(Environment.GetEnvironmentVariable("LLM_CLOUD_TIMEOUT_MS"), out int envMs) ? envMs : 15000);
 
         return new LLMTrackEndpoint
         {
             BaseUrl = baseUrl,
             ApiKey = cloudKey,
             Model = model,
-            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 500, 20000))
+            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 60000))
         };
     }
 }
@@ -117,14 +120,15 @@ public sealed class DualTrackLLMClient : IDisposable
         track == LLMTrack.LocalHighFreq ? _local : _cloud;
 
     /// <summary>
-    /// 异步批量决策接口：将 1~6 名 NPC 打包进一次请求，超时 2.5s 自动静默熔断返回空字典
+    /// 异步批量决策接口：将 1~6 名 NPC 打包进一次请求，支持自由创派主张、开放式武器/工具发明与 KOL 自主外交权谋
     /// </summary>
     public async Task<Dictionary<int, LLMDirective>> DecideBatchAsync(
         IReadOnlyList<NPCAgent> batch,
         string disasterName,
         float currentSimHour,
         LLMTrack track = LLMTrack.LocalHighFreq,
-        CancellationToken externalCt = default)
+        CancellationToken externalCt = default,
+        IReadOnlyList<object>? activeKolIntel = null)
     {
         var result = new Dictionary<int, LLMDirective>();
         if (batch.Count == 0) return result;
@@ -164,11 +168,20 @@ public sealed class DualTrackLLMClient : IDisposable
                     id = n.Id,
                     name = n.Name,
                     occupation = n.Occupation,
-                    role = n.Role.ToString(),
+                    traits = new
+                    {
+                        risk = MathF.Round(n.Traits.RiskAversion, 2),
+                        altruism = MathF.Round(n.Traits.Altruism, 2),
+                        skeptic = MathF.Round(n.Traits.Skepticism, 2),
+                        conform = MathF.Round(n.Traits.Conformity, 2)
+                    },
                     isKol = n.IsKol,
-                    ideology = n.IsKol ? n.Ideology.ToString() : "None",
+                    doctrine = n.IsKol ? (!string.IsNullOrWhiteSpace(n.CustomDoctrineName) ? n.CustomDoctrineName : n.Ideology.ToString()) : string.Empty,
                     manifesto = n.IsKol ? n.KolManifesto : string.Empty,
                     followers = n.FollowerCount,
+                    factionSupplies = MathF.Round(n.FactionSupplies, 1),
+                    alliedKolId = n.AlliedKolId,
+                    equippedTool = n.EquippedTool?.Name ?? string.Empty,
                     suppliesDays = MathF.Round(n.SuppliesDays, 1),
                     action = n.CurrentAction.ToString(),
                     panic = MathF.Round(n.Panic, 2),
@@ -180,15 +193,15 @@ public sealed class DualTrackLLMClient : IDisposable
             var payload = new
             {
                 model = ep.Model,
-                temperature = 0.50,
-                max_tokens = 420, // Token 成本护栏：4~6人精简JSON严格控制在低Token开销
+                temperature = 0.60,
+                max_tokens = 960,
                 response_format = new { type = "json_object" },
                 messages = new object[]
                 {
                     new
                     {
                         role = "system",
-                        content = "你是灾难沙盒NPC大脑。必须严格贴合每位NPC的occupation职业口吻、专业视角与处境发言(如医生关心伤员防护、外卖骑手熟悉小路拥堵、超市老板盘算物资囤货、自媒体博主爱拍热点带节奏、交警疏导交通、退休大爷凭阅历评判)；若isKol=true须紧扣ideology与manifesto煽动号召。仅输出JSON:{\"decisions\":[{\"id\":0,\"speech\":\"<=20字中文喊话\",\"monologue\":\"<=30字内心独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0}]}"
+                        content = "你是高智商灾难社会沙盒AI大脑。1)严格贴合每位NPC的occupation职业、traits性格与处境发言；2)若isKol=true且非固定口号，可结合职业性格自由原创独特主张doctrineName(<=12字)与manifesto(<=24字)，并参考activeKols情报决定diplomacy(action:ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；3)不限制道具类型！若equippedTool为空且遇危机，NPC可自发利用身边材料构思发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,按物理原理填fire/medical/combat/shield/mobility五项0~1效应权重)。仅输出严格JSON:{\"decisions\":[{\"id\":0,\"speech\":\"<=20字喊话\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.3,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}"
                     },
                     new
                     {
@@ -197,6 +210,7 @@ public sealed class DualTrackLLMClient : IDisposable
                         {
                             disaster = disasterName,
                             simHour = MathF.Round(currentSimHour, 1),
+                            activeKols = activeKolIntel ?? Array.Empty<object>(),
                             npcs = compactNpcs
                         })
                     }
@@ -307,6 +321,65 @@ public sealed class DualTrackLLMClient : IDisposable
                 ? (gt.GetString() ?? string.Empty).Trim()
                 : string.Empty;
 
+            string? proposedDoctrine = item.TryGetProperty("doctrineName", out var dn) && dn.ValueKind == JsonValueKind.String
+                ? (dn.GetString() ?? string.Empty).Trim()
+                : null;
+            if (string.IsNullOrWhiteSpace(proposedDoctrine)) proposedDoctrine = null;
+
+            string? proposedManifesto = item.TryGetProperty("manifesto", out var mf) && mf.ValueKind == JsonValueKind.String
+                ? (mf.GetString() ?? string.Empty).Trim()
+                : null;
+            if (string.IsNullOrWhiteSpace(proposedManifesto)) proposedManifesto = null;
+
+            // 解析自由发明的武器/工具（自动归一化防止超模，总物理权重 <= 1.8）
+            CraftedTool? inventedTool = null;
+            if (item.TryGetProperty("craftTool", out var ct) && ct.ValueKind == JsonValueKind.Object)
+            {
+                string tName = ct.TryGetProperty("name", out var tn) && tn.ValueKind == JsonValueKind.String ? (tn.GetString() ?? string.Empty).Trim() : string.Empty;
+                if (!string.IsNullOrWhiteSpace(tName))
+                {
+                    if (tName.Length > 18) tName = tName[..18];
+                    string tDesc = ct.TryGetProperty("desc", out var td) && td.ValueKind == JsonValueKind.String ? (td.GetString() ?? string.Empty).Trim() : string.Empty;
+                    float fire = TryGetFloat(ct, "fire", out float fv) ? Math.Clamp(fv, 0f, 1f) : 0f;
+                    float med = TryGetFloat(ct, "medical", out float mv) ? Math.Clamp(mv, 0f, 1f) : 0f;
+                    float combat = TryGetFloat(ct, "combat", out float cv) ? Math.Clamp(cv, 0f, 1f) : 0f;
+                    float shield = TryGetFloat(ct, "shield", out float sv) ? Math.Clamp(sv, 0f, 1f) : 0f;
+                    float mob = TryGetFloat(ct, "mobility", out float mbv) ? Math.Clamp(mbv, 0f, 1f) : 0f;
+
+                    float sum = fire + med + combat + shield + mob;
+                    if (sum > 1.8f)
+                    {
+                        float scale = 1.8f / sum;
+                        fire *= scale; med *= scale; combat *= scale; shield *= scale; mob *= scale;
+                    }
+                    if (sum > 0.10f)
+                    {
+                        inventedTool = new CraftedTool
+                        {
+                            Name = tName,
+                            Description = tDesc,
+                            FireSuppression = fire,
+                            MedicalProtection = med,
+                            CombatPower = combat,
+                            BlastShielding = shield,
+                            MobilityUtility = mob
+                        };
+                    }
+                }
+            }
+
+            // 解析 AI 自主外交指令
+            AIDiplomacyOrder? dipOrder = null;
+            if (item.TryGetProperty("diplomacy", out var dp) && dp.ValueKind == JsonValueKind.Object)
+            {
+                string dAct = dp.TryGetProperty("action", out var da) && da.ValueKind == JsonValueKind.String ? (da.GetString() ?? string.Empty).Trim() : string.Empty;
+                if (!string.IsNullOrWhiteSpace(dAct) && !dAct.Equals("none", StringComparison.OrdinalIgnoreCase) && TryGetInt(dp, "targetId", out int targetId) && targetId >= 0)
+                {
+                    string dReason = dp.TryGetProperty("reason", out var dr) && dr.ValueKind == JsonValueKind.String ? (dr.GetString() ?? string.Empty).Trim() : string.Empty;
+                    dipOrder = new AIDiplomacyOrder(dAct, targetId, dReason);
+                }
+            }
+
             float broadcastConf = 0f;
             if (TryGetFloat(item, "broadcastConfidence", out float bc))
                 broadcastConf = Math.Clamp(bc, 0f, 1f);
@@ -318,7 +391,11 @@ public sealed class DualTrackLLMClient : IDisposable
                 SpeechBubble = speech,
                 InnerMonologue = monologue,
                 BroadcastConfidence = broadcastConf,
-                ActionBiases = biases
+                ActionBiases = biases,
+                ProposedDoctrineName = proposedDoctrine,
+                ProposedManifesto = proposedManifesto,
+                InventedTool = inventedTool,
+                DiplomacyOrder = dipOrder
             };
         }
     }

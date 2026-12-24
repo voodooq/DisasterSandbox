@@ -18,9 +18,13 @@ public sealed class KolSystem
     private readonly List<NPCAgent> _aliveKolBuf = new(24);
 
     public Queue<int> NewlyEmergedKolIds { get; } = new();
+    public int MaxKols => _maxAutoKols;
     public int TotalAlliancesFormed { get; private set; }
     public int TotalSabotagesExecuted { get; private set; }
     public int TotalStarvationDefections { get; private set; }
+    public int TotalToolsCrafted { get; private set; }
+    public int TotalToolSaves { get; private set; }
+    public List<CraftedTool> NotableInventions { get; } = new(24);
 
     private float _influenceTimerSec;
     private float _emergenceTimerSec;
@@ -28,12 +32,204 @@ public sealed class KolSystem
 
     public KolSystem(WorldScaleConfig config)
     {
-        _maxAutoKols = config.Preset switch
+        // 严格遵守每局可配置的 KOL 数量上限（默认 <= 5）
+        _maxAutoKols = Math.Clamp(config.MaxKols, 1, 15);
+    }
+
+    public void RecordInvention(CraftedTool tool)
+    {
+        TotalToolsCrafted++;
+        if (NotableInventions.Count < 24 && !NotableInventions.Exists(t => t.Name == tool.Name && t.CreatorName == tool.CreatorName))
+            NotableInventions.Add(tool);
+    }
+
+    public void RecordToolSave() => TotalToolSaves++;
+
+    /// <summary>
+    /// 获取 KOL 展示用主张名称：优先展示 AI 结合职业与性格自由原创的主张名，未设定时回退基础派系名
+    /// </summary>
+    public static string GetKolDoctrineTitle(NPCAgent kol) =>
+        !string.IsNullOrWhiteSpace(kol.CustomDoctrineName)
+            ? kol.CustomDoctrineName
+            : GetIdeologyName(kol.Ideology);
+
+    /// <summary>
+    /// 结合职业、性格与基础路线，在 KOL 觉醒瞬间先生成贴合身份的原创主张（后续由高智商 LLM 进一步自由演化）
+    /// </summary>
+    public static string GenerateOccupationDoctrineName(NPCAgent npc, KolIdeology fallback)
+    {
+        return npc.Occupation switch
         {
-            WorldPreset.SmallTown => 4,
-            WorldPreset.LargeMetropolis => 12,
-            _ => 8
+            "急诊科医生" or "外科主任" or "社区护士" or "疾控研究员" or "药剂师"
+                => fallback == KolIdeology.Denialist ? "医学实证辟谣会" : "战地生命互助团",
+            "交警队长" or "刑警" or "消防指挥员" or "社区片警" or "特警队员" or "退伍军人"
+                => fallback == KolIdeology.AnarchistLooter ? "铁血强权自卫军" : "秩序铁壁护卫队",
+            "结构工程师" or "电网调度员" or "通信维修工" or "退伍工兵" or "建筑设计师"
+                => "工程防灾堡垒社",
+            "超市老板" or "餐馆老板" or "药店老板" or "便利店店员"
+                => fallback == KolIdeology.AnarchistLooter ? "黑市物资掠夺帮" : "物资统筹互济社",
+            "自媒体博主" or "财经记者"
+                => fallback == KolIdeology.Denialist ? "现场真相查证盟" : "全城情报播报团",
+            "外卖骑手" or "网约车司机" or "货车司机" or "户外领队"
+                => "机动突围车队盟",
+            "大学教授" or "高中教师" or "退休老校长" or "心理咨询师"
+                => "理性自救互助会",
+            _ => GetIdeologyName(fallback)
         };
+    }
+
+    /// <summary>
+    /// 接收大模型为 KOL 自由创造的原创主张、口号与行动倾向向量
+    /// </summary>
+    public void ApplyAiDoctrine(
+        NPCAgent kol,
+        string? doctrineName,
+        string? manifesto,
+        Dictionary<ActionType, float>? actionBiases,
+        float simHour,
+        WorldGridState grid)
+    {
+        if (!kol.IsAlive || !kol.IsKol || kol.IsPlayerAppointedKol) return;
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(doctrineName))
+        {
+            string trimmed = doctrineName.Trim();
+            if (trimmed.Length > 16) trimmed = trimmed[..16];
+            if (trimmed != kol.CustomDoctrineName)
+            {
+                kol.CustomDoctrineName = trimmed;
+                changed = true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(manifesto))
+            kol.KolManifesto = manifesto.Trim();
+
+        if (actionBiases != null && actionBiases.Count > 0)
+        {
+            kol.CustomActionBiases = new Dictionary<ActionType, float>(actionBiases);
+            // 同步映射视觉色彩分类（仅用于 3D 光环与排行着色，不限制其行动向量）
+            ActionType topAct = ActionType.Evacuate;
+            float maxBias = float.MinValue;
+            foreach (var kv in actionBiases)
+            {
+                if (kv.Value > maxBias) { maxBias = kv.Value; topAct = kv.Key; }
+            }
+            kol.Ideology = topAct switch
+            {
+                ActionType.Evacuate or ActionType.HelpOthers => KolIdeology.OrderlyEvacuation,
+                ActionType.HoardSupplies or ActionType.FortifyShelter => KolIdeology.FortifyAndHoard,
+                ActionType.LootSupplies => KolIdeology.AnarchistLooter,
+                _ => KolIdeology.Denialist
+            };
+        }
+
+        if (changed)
+        {
+            string msg = $"💡 原创主张：{kol.Occupation} {kol.Name} 结合自身经历提出【{kol.CustomDoctrineName}】——「{kol.KolManifesto}」";
+            kol.PushMemory(simHour, msg, 0.92f);
+            grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, msg, kol.X, kol.Z));
+        }
+    }
+
+    /// <summary>
+    /// 执行大模型为 KOL 自主拍板的外交或权谋指令（结盟 / 暗夜劫粮 / 舆论抹黑 / 祸水东引 / 背刺盟友）
+    /// </summary>
+    public bool ApplyAiDiplomacyOrder(
+        NPCAgent actor,
+        AIDiplomacyOrder order,
+        IReadOnlyList<NPCAgent> agents,
+        WorldGridState grid,
+        float simHour,
+        Random rng)
+    {
+        if (!actor.IsAlive || !actor.IsKol) return false;
+        string act = (order.Action ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(act) || act == "none") return false;
+        if (order.TargetKolId < 0 || order.TargetKolId >= agents.Count || order.TargetKolId == actor.Id) return false;
+
+        var target = agents[order.TargetKolId];
+        if (!target.IsAlive || !target.IsKol) return false;
+
+        string reasonTail = string.IsNullOrWhiteSpace(order.Reason) ? "" : $"（{order.Reason.Trim()}）";
+
+        if (act == "ally")
+        {
+            if (actor.AlliedKolId == target.Id) return false;
+            // 解除旧盟约
+            if (actor.AlliedKolId is int oldA && oldA >= 0 && oldA < agents.Count) agents[oldA].AlliedKolId = null;
+            if (target.AlliedKolId is int oldB && oldB >= 0 && oldB < agents.Count) agents[oldB].AlliedKolId = null;
+
+            actor.AlliedKolId = target.Id;
+            target.AlliedKolId = actor.Id;
+            TotalAlliancesFormed++;
+
+            float avgPool = (actor.FactionSupplies + target.FactionSupplies) * 0.5f;
+            actor.FactionSupplies = MathF.Max(actor.FactionSupplies * 0.72f, avgPool);
+            target.FactionSupplies = MathF.Max(target.FactionSupplies * 0.72f, avgPool);
+
+            string msg = $"🤝 AI战略结盟：{actor.Name}[{GetKolDoctrineTitle(actor)}] 主动联合 {target.Name}[{GetKolDoctrineTitle(target)}]{reasonTail}";
+            actor.PushMemory(simHour, msg, 0.90f);
+            target.PushMemory(simHour, msg, 0.90f);
+            grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, msg, actor.X, actor.Z));
+            return true;
+        }
+
+        // 敌对权谋行动
+        bool isBackstab = act == "backstab" || actor.AlliedKolId == target.Id;
+        if (isBackstab)
+        {
+            actor.AlliedKolId = null;
+            if (target.AlliedKolId == actor.Id) target.AlliedKolId = null;
+        }
+
+        actor.SabotageCount++;
+        target.BetrayedCount++;
+        TotalSabotagesExecuted++;
+
+        string headline;
+        if (act is "steal_supplies" or "backstab" && target.FactionSupplies > 1.5f)
+        {
+            float stolen = target.FactionSupplies * 0.36f;
+            target.FactionSupplies = MathF.Max(0f, target.FactionSupplies - stolen);
+            actor.FactionSupplies += stolen * 0.85f;
+            string tag = isBackstab ? "🗡️ AI盟友背刺" : "🗡️ AI暗夜劫粮";
+            headline = $"{tag}：{actor.Name} 劫走 {target.Name} 势力 {stolen:F0} 份公粮{reasonTail}";
+        }
+        else if (act == "smear")
+        {
+            int defected = 0;
+            for (int i = 0; i < agents.Count; i++)
+            {
+                var c = agents[i];
+                if (!c.IsAlive || c.FollowingKolId != target.Id) continue;
+                if (rng.NextDouble() < 0.34)
+                {
+                    c.FollowingKolId = null;
+                    c.Allegiance = 0f;
+                    c.Panic = Math.Clamp(c.Panic + 0.22f, 0f, 1f);
+                    c.PushMemory(simHour, $"受 {actor.Name} 舆论揭露影响，脱离 {target.Name} 阵营！", 0.82f);
+                    defected++;
+                }
+            }
+            target.FollowerCount = Math.Max(0, target.FollowerCount - defected);
+            headline = $"🗡️ AI舆论攻势：{actor.Name} 针对性瓦解 {target.Name} 阵营 {defected} 名追随者{reasonTail}";
+        }
+        else
+        {
+            int vCell = grid.ToCellIndex(target.X, target.Z);
+            grid.NoiseDensity[vCell] = 1.0f;
+            grid.ThermalDensity[vCell] += 18.0f;
+            grid.FireIntensity[vCell] = MathF.Min(1f, grid.FireIntensity[vCell] + 0.55f);
+            grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, target.X, target.Z, grid.CellSize * 0.9f, 0.75f));
+            headline = $"🗡️ AI祸水东引：{actor.Name} 向 {target.Name} 营地引火/制造噪音热源{reasonTail}";
+        }
+
+        actor.PushMemory(simHour, headline, 0.92f);
+        target.PushMemory(simHour, headline, 0.95f);
+        grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, headline, target.X, target.Z));
+        return true;
     }
 
     public static string GetIdeologyName(KolIdeology ideology) => ideology switch
@@ -103,6 +299,9 @@ public sealed class KolSystem
         npc.IsKol = true;
         npc.IsPlayerAppointedKol = isPlayerAppointed;
         npc.Ideology = ideology;
+        npc.CustomDoctrineName = isPlayerAppointed
+            ? GetIdeologyName(ideology)
+            : GenerateOccupationDoctrineName(npc, ideology);
         npc.KolManifesto = string.IsNullOrWhiteSpace(customManifesto)
             ? GetDefaultManifesto(ideology)
             : customManifesto.Trim();
@@ -115,8 +314,8 @@ public sealed class KolSystem
 
         SyncBeliefToIdeology(npc, ideology, strength: 0.85f);
 
-        string tag = isPlayerAppointed ? "接受天命启示成为" : "在人群中觉醒为";
-        npc.PushMemory(simHour, $"{tag}【{GetIdeologyName(ideology)}】KOL：{npc.KolManifesto}", 0.95f);
+        string tag = isPlayerAppointed ? "接受天命启示成为" : "结合自身经历觉醒为";
+        npc.PushMemory(simHour, $"{tag}【{GetKolDoctrineTitle(npc)}】KOL：{npc.KolManifesto}", 0.95f);
 
         NewlyEmergedKolIds.Enqueue(npc.Id);
         return true;
@@ -390,7 +589,7 @@ public sealed class KolSystem
                     }
 
                     SyncBeliefToIdeology(citizen, kol.Ideology, strength: 0.52f);
-                    citizen.PushMemory(simHour, $"认同KOL {kol.Name}（{GetIdeologyName(kol.Ideology)}）的主张，加入其阵营", 0.72f);
+                    citizen.PushMemory(simHour, $"认同KOL {kol.Name}（{GetKolDoctrineTitle(kol)}）的主张，加入其阵营", 0.72f);
                 }
             }
         }
@@ -482,7 +681,7 @@ public sealed class KolSystem
                 actor.FactionSupplies = MathF.Max(actor.FactionSupplies * 0.7f, avgPool);
                 partner.FactionSupplies = MathF.Max(partner.FactionSupplies * 0.7f, avgPool);
 
-                string msg = $"🤝 势力结盟：{actor.Name}[{GetIdeologyName(actor.Ideology)}] 与 {partner.Name}[{GetIdeologyName(partner.Ideology)}] 缔结同盟，共享物资互不挖角！";
+                string msg = $"🤝 势力结盟：{actor.Name}[{GetKolDoctrineTitle(actor)}] 与 {partner.Name}[{GetKolDoctrineTitle(partner)}] 缔结同盟，共享物资互不挖角！";
                 actor.PushMemory(simHour, msg, 0.85f);
                 partner.PushMemory(simHour, msg, 0.85f);
                 grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, msg, actor.X, actor.Z));

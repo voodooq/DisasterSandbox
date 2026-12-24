@@ -119,7 +119,8 @@ public partial class SpeechBubblePool : Control
 		bool isPlayerKol = false,
 		KolIdeology ideology = KolIdeology.None,
 		int followerCount = 0,
-		string occupation = "")
+		string occupation = "",
+		string doctrineTitle = "")
 	{
 		if (string.IsNullOrWhiteSpace(speech)) return;
 
@@ -175,7 +176,8 @@ public partial class SpeechBubblePool : Control
 		if (isKol)
 		{
 			string prefix = isPlayerKol ? "👑玩家KOL" : "👑KOL";
-			headerTag = $"{npcName}({occLabel}) · {prefix}[{KolSystem.GetIdeologyName(ideology)} · {followerCount}人]";
+			string docLabel = !string.IsNullOrWhiteSpace(doctrineTitle) ? doctrineTitle : KolSystem.GetIdeologyName(ideology);
+			headerTag = $"{npcName}({occLabel}) · {prefix}[{docLabel} · {followerCount}人]";
 			border = isPlayerKol
 				? new Color(0.82f, 0.35f, 1.0f, 0.98f)
 				: ideology switch

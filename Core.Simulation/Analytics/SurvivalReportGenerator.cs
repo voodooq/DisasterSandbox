@@ -13,6 +13,7 @@ public readonly record struct KolFactionSummary(
     string Name,
     string Occupation,
     KolIdeology Ideology,
+    string DoctrineTitle,
     bool IsPlayerAppointed,
     bool IsAlive,
     int SurvivingFollowers,
@@ -33,6 +34,7 @@ public readonly record struct SurvivorProfile(
     bool IsKol,
     KolIdeology Ideology,
     string FactionLabel,
+    string EquippedToolName,
     float Health,
     float SuppliesDays,
     bool InSafeZone,
@@ -58,6 +60,9 @@ public sealed class SurvivalReport
     public int TotalAlliances { get; init; }
     public int TotalSabotages { get; init; }
     public int TotalStarvationDefections { get; init; }
+    public int TotalToolsCrafted { get; init; }
+    public int TotalToolSaves { get; init; }
+    public List<CraftedTool> NotableInventions { get; init; } = new();
     public List<KolFactionSummary> TopFactions { get; init; } = new();
     public List<SurvivorProfile> SurvivorProfiles { get; init; } = new();
     public List<SurvivorProfile> FinalCasualties { get; init; } = new();
@@ -90,7 +95,7 @@ public sealed class SurvivalReport
         sb.AppendLine($"总人口: {TotalPopulation} | 存活: {Survivors} ({SurvivalRatePercent:F1}%) | 安全区存活: {SafeZoneSurvivors}");
         sb.AppendLine($"性能压测: 平均单步模拟耗时 {AvgTickMilliseconds:F3} ms");
         sb.AppendLine($"道路压力: 峰值死锁路段占比 {PeakRoadDeadlockPercent:F1}% | 全城弃车数: {AbandonedVehicles} 辆");
-        sb.AppendLine($"阵营博弈: 结盟 {TotalAlliances} 次 | 互相陷害 {TotalSabotages} 次 | 断粮叛逃 {TotalStarvationDefections} 人次");
+        sb.AppendLine($"阵营博弈: 结盟 {TotalAlliances} 次 | 互相陷害 {TotalSabotages} 次 | 断粮叛逃 {TotalStarvationDefections} 人次 | 自发发明工具 {TotalToolsCrafted} 件(抗灾生效 {TotalToolSaves} 次)");
 
         if (TopFactions.Count > 0)
         {
@@ -101,7 +106,7 @@ public sealed class SurvivalReport
                 string crown = i == 0 && (f.IsAlive || f.SurvivingFollowers > 0) ? "🏆胜出" : $"#{i + 1}";
                 string aliveTag = f.IsAlive ? "领袖存活" : "领袖已故";
                 string allyTag = !string.IsNullOrEmpty(f.AlliedKolName) ? $" | 盟友:{f.AlliedKolName}" : "";
-                sb.AppendLine($"  {crown} {f.Name}({f.Occupation}) [{KolSystem.GetIdeologyName(f.Ideology)}] ({aliveTag}) | 存活信徒:{f.SurvivingFollowers} | 余粮:{f.RemainingSupplies:F0} | 陷害:{f.SabotageCount}{allyTag}");
+                sb.AppendLine($"  {crown} {f.Name}({f.Occupation}) [{f.DoctrineTitle}] ({aliveTag}) | 存活信徒:{f.SurvivingFollowers} | 余粮:{f.RemainingSupplies:F0} | 陷害:{f.SabotageCount}{allyTag}");
             }
         }
 
@@ -180,6 +185,7 @@ public static class SurvivalReportGenerator
                 n.Name,
                 n.Occupation,
                 n.Ideology,
+                KolSystem.GetKolDoctrineTitle(n),
                 n.IsPlayerAppointedKol,
                 n.IsAlive,
                 liveFollowers,
@@ -209,12 +215,12 @@ public static class SurvivalReportGenerator
             if (n.IsKol)
             {
                 ideology = n.Ideology;
-                factionLabel = $"👑领袖·{KolSystem.GetIdeologyName(n.Ideology)}";
+                factionLabel = $"👑领袖·{KolSystem.GetKolDoctrineTitle(n)}";
             }
             else if (n.FollowingKolId is int kid && kid >= 0 && kid < npcs.Count)
             {
                 ideology = npcs[kid].Ideology;
-                factionLabel = $"{npcs[kid].Name}({KolSystem.GetIdeologyName(ideology)})";
+                factionLabel = $"{npcs[kid].Name}({KolSystem.GetKolDoctrineTitle(npcs[kid])})";
             }
             else
             {
@@ -224,6 +230,7 @@ public static class SurvivalReportGenerator
             string lastMem = n.Memories.Count > 0 ? n.Memories[0].Summary : "历经灾难挣扎求生";
             var profile = new SurvivorProfile(
                 n.Id, n.Name, n.Role, n.Occupation, n.IsKol, ideology, factionLabel,
+                n.EquippedTool?.Name ?? string.Empty,
                 n.Health, n.SuppliesDays, n.InSafeZone, n.CauseOfDeath, lastMem);
 
             if (n.IsAlive)
@@ -267,6 +274,9 @@ public static class SurvivalReportGenerator
             TotalAlliances = kols?.TotalAlliancesFormed ?? 0,
             TotalSabotages = kols?.TotalSabotagesExecuted ?? 0,
             TotalStarvationDefections = kols?.TotalStarvationDefections ?? 0,
+            TotalToolsCrafted = kols?.TotalToolsCrafted ?? 0,
+            TotalToolSaves = kols?.TotalToolSaves ?? 0,
+            NotableInventions = kols != null ? new List<CraftedTool>(kols.NotableInventions) : new List<CraftedTool>(),
             TopFactions = factions,
             SurvivorProfiles = survivorProfiles,
             FinalCasualties = casualtyProfiles

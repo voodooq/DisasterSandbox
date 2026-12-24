@@ -11,7 +11,8 @@ public static class UtilityEvaluator
         float socialChaos,
         float currentSimHour,
         KolIdeology activeIdeology = KolIdeology.None,
-        float ideologyWeight = 0f)
+        float ideologyWeight = 0f,
+        IReadOnlyDictionary<ActionType, float>? customKolBiases = null)
     {
         if (!npc.IsAlive) return ActionType.Dead;
 
@@ -55,9 +56,19 @@ public static class UtilityEvaluator
             if (hasDirective && directive!.ActionBiases.TryGetValue(action, out float bias))
                 score += bias;
 
-            // 叠加自身或所追随 KOL 的思想行动指令（使追随者切实按 KOL 思想执行）
-            if (activeIdeology != KolIdeology.None && ideologyWeight > 0.01f)
-                score += KolSystem.GetIdeologyActionBias(activeIdeology, action) * ideologyWeight;
+            // 叠加自身或所追随 KOL 的开放式原创主张偏置（优先使用 AI 原创偏置，无自定义时回退基础模板）
+            if (ideologyWeight > 0.01f)
+            {
+                if (customKolBiases != null && customKolBiases.Count > 0)
+                {
+                    if (customKolBiases.TryGetValue(action, out float customBias))
+                        score += customBias * ideologyWeight;
+                }
+                else if (activeIdeology != KolIdeology.None)
+                {
+                    score += KolSystem.GetIdeologyActionBias(activeIdeology, action) * ideologyWeight;
+                }
+            }
 
             // 防抖迟滞（Hysteresis）：避免 NPC 每帧在两个动作间抽搐
             if (action == npc.CurrentAction)
