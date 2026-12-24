@@ -202,8 +202,9 @@ public partial class MainSandboxController : Node3D
 			}
 		}
 
-		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯
+		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯 + 底部广场实时死讯与争斗事件
 		UpdateNewsBanner(dt);
+		DrainWorldFeedToChatPlaza();
 
 		// 检测到终局状态（全员覆灭灾难获胜 / 时间走完人类幸存）：自动弹出终局总结画面
 		if (_engine.IsCompleted && !_endgameShown)
@@ -714,7 +715,7 @@ public partial class MainSandboxController : Node3D
 		_chatFeedPanel.AnchorBottom = 1.0f;
 		_chatFeedPanel.OffsetLeft = 0f;
 		_chatFeedPanel.OffsetRight = 0f;
-		_chatFeedPanel.OffsetTop = -176f;
+		_chatFeedPanel.OffsetTop = -208f;
 		_chatFeedPanel.OffsetBottom = -10f;
 		_chatFeedPanel.ClipContents = true;
 		canvas.AddChild(_chatFeedPanel);
@@ -730,7 +731,7 @@ public partial class MainSandboxController : Node3D
 		var header = new HBoxContainer();
 		var lblTitle = new Label
 		{
-			Text = "💬 全城 NPC / KOL 实时互动广场（含图片表情 · 点击条目飞镜头定位）",
+			Text = "💬 全城实时动态·互动·争斗与死讯广场（点击定位 · 画面与AI同步可见）",
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		lblTitle.AddThemeFontSizeOverride("font_size", 12);
@@ -743,7 +744,7 @@ public partial class MainSandboxController : Node3D
 		{
 			_chatFeedExpanded = !_chatFeedExpanded;
 			_chatFeedList.GetParent<Control>().Visible = _chatFeedExpanded;
-			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -176f : -42f;
+			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -208f : -42f;
 			_btnToggleChatFeed.Text = _chatFeedExpanded ? "收起" : "展开";
 		};
 		header.AddChild(_btnToggleChatFeed);
@@ -801,7 +802,82 @@ public partial class MainSandboxController : Node3D
 		_chatFeedList.AddChild(row);
 		_chatFeedList.MoveChild(row, 0);
 
-		while (_chatFeedList.GetChildCount() > 12)
+		TrimChatFeedRows();
+	}
+
+	private void DrainWorldFeedToChatPlaza()
+	{
+		if (_engine == null || _chatFeedList == null) return;
+		while (_engine.PendingUiFeedEvents.Count > 0)
+		{
+			var evt = _engine.PendingUiFeedEvents.Dequeue();
+			AppendWorldEventRow(evt);
+		}
+	}
+
+	private void AppendWorldEventRow(WorldFeedEvent evt)
+	{
+		if (_chatFeedList == null) return;
+
+		var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		row.AddThemeConstantOverride("separation", 6);
+
+		var icon = new TextureRect
+		{
+			Texture = StickerTextureLibrary.GetSticker(evt.StickerId),
+			CustomMinimumSize = new Vector2(26, 26),
+			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+			SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+		};
+		row.AddChild(icon);
+
+		var btn = new Button
+		{
+			Alignment = HorizontalAlignment.Left,
+			ClipText = true,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(0, 26),
+			Text = $" {evt.Text}"
+		};
+		btn.AddThemeFontSizeOverride("font_size", 12);
+		Color rowColor = evt.Kind switch
+		{
+			WorldFeedKind.Death     => new Color(1.0f, 0.48f, 0.46f), // 死讯/尸变：醒目珊瑚红
+			WorldFeedKind.Conflict  => new Color(1.0f, 0.68f, 0.34f), // 争斗/抢粮/暗算：亮橙红
+			WorldFeedKind.Alliance  => new Color(0.54f, 0.96f, 0.74f), // 结盟/入伙：亮青绿
+			_                       => new Color(0.68f, 0.90f, 1.0f)  // 造物/进馆/建派：天蓝
+		};
+		btn.AddThemeColorOverride("font_color", rowColor);
+
+		int targetNpcId = evt.PrimaryNpcId;
+		float wx = evt.WorldX;
+		float wz = evt.WorldZ;
+		btn.Pressed += () =>
+		{
+			if (targetNpcId >= 0 && _engine != null && targetNpcId < _engine.Agents.Count)
+			{
+				FocusNpcById(targetNpcId);
+			}
+			else if (_engine != null)
+			{
+				_followSelectedNpc = false;
+				float sy = _engine.Layout.SampleTerrainHeight(wx, wz);
+				_camera.FocusTarget = new Vector3(wx, sy + 1f, wz);
+				_camera.Distance = Mathf.Min(_camera.Distance, 70f);
+				_camera.UpdateTransform();
+			}
+		};
+		row.AddChild(btn);
+
+		_chatFeedList.AddChild(row);
+		_chatFeedList.MoveChild(row, 0);
+		TrimChatFeedRows();
+	}
+
+	private void TrimChatFeedRows()
+	{
+		while (_chatFeedList.GetChildCount() > 18)
 		{
 			var oldest = _chatFeedList.GetChild(_chatFeedList.GetChildCount() - 1);
 			_chatFeedList.RemoveChild(oldest);

@@ -359,6 +359,15 @@ public sealed class LLMScheduler : IDisposable
             });
         }
 
+        // 收集全城最新死讯（含死因）与帮派争斗/结盟事件（硬截断最多 5 条，严守 8K 预算，让所有 AI 及时知情趋利避害！）
+        var recentEventPayload = new List<string>(5);
+        int evtTake = Math.Min(5, engine.RecentWorldEvents.Count);
+        for (int e = 0; e < evtTake; e++)
+        {
+            string txt = engine.RecentWorldEvents[e].Text;
+            recentEventPayload.Add(txt.Length > 48 ? txt[..48] : txt);
+        }
+
         // 仅消费最新一帧新截图一次，用后置空避免连续多批重复发送同一张旧图拖慢 35B 预填充！
         string? visionFrame = null;
         if (EnableVision && !string.IsNullOrWhiteSpace(LatestSceneImageBase64))
@@ -419,7 +428,8 @@ public sealed class LLMScheduler : IDisposable
                     remainingHours,
                     unaffiliatedCount,
                     maxKols,
-                    archiveCatalogHint);
+                    archiveCatalogHint,
+                    recentEventPayload);
 
                 foreach (var kv in directives)
                 {
@@ -502,11 +512,39 @@ public sealed class LLMScheduler : IDisposable
                     engine.ElapsedSimHours,
                     engine.Grid);
                 if (becameNewKol)
-                    engine.RecordTimelineStep("KOL崛起", $"{npc.Occupation}{npc.Name}自主创立【{KolSystem.GetKolDoctrineTitle(npc)}】：{npc.KolManifesto}");
+                {
+                    string docTitle = KolSystem.GetKolDoctrineTitle(npc);
+                    engine.RecordTimelineStep("KOL崛起", $"{npc.Occupation}{npc.Name}自主创立【{docTitle}】：{npc.KolManifesto}");
+                    engine.PushWorldFeedEvent(
+                        Core.Simulation.Disasters.WorldFeedKind.Milestone,
+                        "salute_rally",
+                        $"👑 建派：{npc.Occupation}{npc.Name} 创立【{docTitle}】——「{npc.KolManifesto}」",
+                        npc.Id, npc.X, npc.Z);
+                }
             }
             else if (!npc.IsKol && item.Directive.WantFollowKolId is int desiredKol)
             {
-                engine.Kols.ApplyAiFollowChoice(npc, desiredKol, engine.Agents, engine.ElapsedSimHours);
+                int? beforeKol = npc.FollowingKolId;
+                if (engine.Kols.ApplyAiFollowChoice(npc, desiredKol, engine.Agents, engine.ElapsedSimHours))
+                {
+                    if (desiredKol >= 0 && desiredKol < agents.Count)
+                    {
+                        var leader = agents[desiredKol];
+                        engine.PushWorldFeedEvent(
+                            Core.Simulation.Disasters.WorldFeedKind.Alliance,
+                            "salute_rally",
+                            $"🚩 入伙：{npc.Occupation}{npc.Name} 加入 {leader.Name}【{KolSystem.GetKolDoctrineTitle(leader)}】(现有{leader.FollowerCount}人)",
+                            npc.Id, npc.X, npc.Z);
+                    }
+                    else if (beforeKol is int oldId && oldId >= 0 && oldId < agents.Count)
+                    {
+                        engine.PushWorldFeedEvent(
+                            Core.Simulation.Disasters.WorldFeedKind.Conflict,
+                            "angry_fight",
+                            $"💔 脱离：{npc.Occupation}{npc.Name} 脱离 {agents[oldId].Name} 阵营自行求生",
+                            npc.Id, npc.X, npc.Z);
+                    }
+                }
             }
 
             // 1. 开放式 KOL 原创主张与行动偏置应用（不限死 4 派系，由大模型结合职业与性格自由演化！）
@@ -548,8 +586,24 @@ public sealed class LLMScheduler : IDisposable
                 if (engine.Kols.ApplyAiDiplomacyOrder(npc, dip, engine.Agents, engine.Grid, engine.ElapsedSimHours, _diplomacyRng))
                 {
                     string targetName = dip.TargetKolId >= 0 && dip.TargetKolId < agents.Count ? agents[dip.TargetKolId].Name : $"#{dip.TargetKolId}";
-                    string dipLabel = dip.Action.Equals("ally", StringComparison.OrdinalIgnoreCase) ? "结盟" : $"权谋({dip.Action})";
+                    bool isAlly = dip.Action.Equals("ally", StringComparison.OrdinalIgnoreCase);
+                    string dipLabel = dip.Action.ToLowerInvariant() switch
+                    {
+                        "ally"           => "战略结盟",
+                        "steal_supplies" => "暗夜劫粮",
+                        "smear"          => "舆论抹黑",
+                        "lure_hazard"    => "祸水东引",
+                        "backstab"       => "背刺盟友",
+                        _                => $"权谋({dip.Action})"
+                    };
                     engine.RecordTimelineStep("阵营外交", $"{npc.Name}对{targetName}发动{dipLabel}：{dip.Reason}");
+                    engine.PushWorldFeedEvent(
+                        isAlly ? Core.Simulation.Disasters.WorldFeedKind.Alliance : Core.Simulation.Disasters.WorldFeedKind.Conflict,
+                        isAlly ? "ally_shake" : "knife_betray",
+                        isAlly
+                            ? $"🤝 结盟：{npc.Name} 与 {targetName} 结成同盟共享物资（{dip.Reason}）"
+                            : $"🗡️ 争斗：{npc.Name} 对 {targetName} 发动【{dipLabel}】（{dip.Reason}）",
+                        npc.Id, npc.X, npc.Z);
                 }
             }
 
@@ -572,7 +626,14 @@ public sealed class LLMScheduler : IDisposable
                         && npc.CurrentAction != ActionType.LootSupplies
                         && IsAffirmativeKolReply(item.Directive.SpeechBubble, item.Directive.StickerId))
                     {
-                        engine.Kols.ApplyAiFollowChoice(npc, target.Id, engine.Agents, engine.ElapsedSimHours);
+                        if (engine.Kols.ApplyAiFollowChoice(npc, target.Id, engine.Agents, engine.ElapsedSimHours))
+                        {
+                            engine.PushWorldFeedEvent(
+                                Core.Simulation.Disasters.WorldFeedKind.Alliance,
+                                "salute_rally",
+                                $"🚩 入伙：{npc.Occupation}{npc.Name} 响应加入 {target.Name}【{KolSystem.GetKolDoctrineTitle(target)}】(现有{target.FollowerCount}人)",
+                                npc.Id, npc.X, npc.Z);
+                        }
                     }
                     // 若是普通市民主动响应某位 KOL，且该 KOL 不是对手，略微增强追随好感
                     if (!npc.IsKol && target.IsKol && npc.FollowingKolId == target.Id)

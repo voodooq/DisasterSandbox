@@ -299,4 +299,64 @@ public sealed class ArchiveLibraryTests
         Assert.False(npcs[1].TryGetProperty("gen", out _));
         Assert.False(npcs[1].TryGetProperty("pastLessons", out _));
     }
+
+    [Fact]
+    public void SimulationEngine_DetectsNpcDeathsWithCause_AndLootConflicts_IntoWorldFeed()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 808, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        // 1. 触发 NPC #0 断粮饿死，验证零遗漏自动播报精确死因
+        var victimStarve = engine.Agents[0];
+        victimStarve.SuppliesDays = 0f;
+        victimStarve.Health = 0.001f;
+
+        // 2. 安排掠夺者 #1 近距离遭遇带粮的 #2，触发抢粮争斗事件
+        var looter = engine.Agents[1];
+        var target = engine.Agents[2];
+        looter.VehicleId = null;
+        target.VehicleId = null;
+        looter.CurrentAction = ActionType.LootSupplies;
+        target.CurrentAction = ActionType.FortifyShelter; // 受害者原地固守，避免提前走离 12m 交互半径
+        target.SuppliesDays = 3.0f;
+
+        // 推进 5 秒：每步让目标保持在掠夺者 4m 范围内，确保 4.5s 冲突周期精准触发
+        for (int s = 0; s < 10; s++)
+        {
+            target.X = looter.X + 3f;
+            target.Z = looter.Z + 2f;
+            engine.Step(0.5f);
+        }
+
+        Assert.Contains(engine.RecentWorldEvents, e => e.Kind == WorldFeedKind.Death && e.Text.Contains("断粮饿死"));
+        Assert.Contains(engine.RecentWorldEvents, e => e.Kind == WorldFeedKind.Conflict && e.Text.Contains("抢粮"));
+        Assert.True(engine.PendingUiFeedEvents.Count >= 2);
+    }
+
+    [Fact]
+    public async Task DualTrackLLMClient_InjectsRecentEventsForOtherNpcs()
+    {
+        var handler = new CaptureHandler();
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+
+        var npc = new NPCAgent { Id = 0, Name = "陈明", Occupation = "急诊科医生" };
+        var events = new[]
+        {
+            "☠️ 遇难：疾控研究员戴建国 在城区因【战争轰炸/流弹】身亡！",
+            "⚔️ 抢粮冲突：超市老板马金宝 暴力抢走 大学生李明 0.6天口粮！"
+        };
+
+        await client.DecideBatchAsync(
+            new[] { npc },
+            "战争与城区轰炸",
+            currentSimHour: 12f,
+            LLMTrack.LocalHighFreq,
+            recentEvents: events);
+
+        using var outer = JsonDocument.Parse(handler.LastBody);
+        string userPrompt = outer.RootElement.GetProperty("messages")[1].GetProperty("content").GetString() ?? string.Empty;
+        Assert.Contains("recentEvents", userPrompt);
+        Assert.Contains("战争轰炸/流弹", userPrompt);
+        Assert.Contains("抢粮冲突", userPrompt);
+    }
 }

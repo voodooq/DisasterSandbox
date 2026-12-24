@@ -32,6 +32,30 @@ public readonly record struct NewsAlertEvent(
     float WorldZ
 );
 
+/// <summary>
+/// 全城实时广场动态类型：死亡/尸变、争斗/抢粮/暗算、结盟/站队、工具/资料馆里程碑
+/// </summary>
+public enum WorldFeedKind : byte
+{
+    Death = 0,
+    Conflict = 1,
+    Alliance = 2,
+    Milestone = 3
+}
+
+/// <summary>
+/// 同步渲染至底部互动广场并按硬截断窗口反馈给其他 AI 大脑的全城实时事件
+/// </summary>
+public sealed record WorldFeedEvent(
+    WorldFeedKind Kind,
+    string StickerId,
+    string Text,
+    int PrimaryNpcId,
+    float WorldX,
+    float WorldZ,
+    float SimHour
+);
+
 public sealed class WorldGridState
 {
     public int Resolution { get; }

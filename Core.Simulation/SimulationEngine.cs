@@ -62,7 +62,18 @@ public sealed class SimulationEngine
     public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
+    /// <summary>
+    /// 供表现层底部互动广场实时消费的事件队列（含 NPC 死因、争斗、抢粮、结盟、站队与造物）
+    /// </summary>
+    public Queue<WorldFeedEvent> PendingUiFeedEvents { get; } = new();
+    /// <summary>
+    /// 全城最近关键动态滚动缓存（最新在前，供 AI 决策感知他人死因与争斗，严格硬上限 16 条）
+    /// </summary>
+    public List<WorldFeedEvent> RecentWorldEvents { get; } = new(16);
+
     private bool _loggedFirstSafeArrival;
+    private readonly bool[] _wasAlive;
+    private float _lootConflictTimerSec;
 
     private readonly Random _rng;
     private readonly SpatialHashGrid _spatial;
@@ -107,6 +118,8 @@ public sealed class SimulationEngine
         Disasters.AddRange(disasters);
         Kols = new KolSystem(config);
         Agents = SpawnAgents(config, lineageStore?.GetActiveVeteransSnapshot());
+        _wasAlive = new bool[Agents.Count];
+        for (int i = 0; i < _wasAlive.Length; i++) _wasAlive[i] = Agents[i].IsAlive;
         AliveCount = Agents.Count;
         AppearanceGenes = GenerateAppearanceGenes(config.Seed, Agents);
         Vehicles = SpawnVehicles(config);
@@ -123,6 +136,23 @@ public sealed class SimulationEngine
 
     public string GetDisasterSummary() =>
         Disasters.Count > 0 ? string.Join(" + ", Disasters.Select(d => d.Name)) : "未知灾难";
+
+    /// <summary>
+    /// 推送一条全城实时事件：同步进入底部互动广场展示，并进入 RecentWorldEvents 供其他 AI 大脑感知趋利避害
+    /// </summary>
+    public void PushWorldFeedEvent(WorldFeedKind kind, string stickerId, string text, int primaryNpcId, float x, float z)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        var evt = new WorldFeedEvent(kind, stickerId, text.Trim(), primaryNpcId, x, z, ElapsedSimHours);
+
+        RecentWorldEvents.Insert(0, evt);
+        if (RecentWorldEvents.Count > 16)
+            RecentWorldEvents.RemoveAt(RecentWorldEvents.Count - 1);
+
+        PendingUiFeedEvents.Enqueue(evt);
+        while (PendingUiFeedEvents.Count > 48)
+            PendingUiFeedEvents.Dequeue();
+    }
 
     /// <summary>
     /// 记录本局演化流程关键时间轴节点（终局高存活时自动沉淀至城市抗灾资料馆供后续 AI 学习）
@@ -225,6 +255,11 @@ public sealed class SimulationEngine
 
         string shareNote = shared > 0 ? $"，并分发给 {shared} 名同阵营成员" : "";
         RecordTimelineStep("工具发明", $"{inventor.Occupation}{inventor.Name}造出【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}");
+        PushWorldFeedEvent(
+            WorldFeedKind.Milestone,
+            "craft_idea",
+            $"🛠️ 造物：{inventor.Occupation}{inventor.Name} 自制【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}",
+            inventor.Id, inventor.X, inventor.Z);
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Info,
             $"🛠️ 自发发明：{inventor.Occupation} {inventor.Name} 造出【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}！",
@@ -548,9 +583,12 @@ public sealed class SimulationEngine
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
         StepCraftedTools(dtSec);
 
-        // 6. 灾难实体伤害结算
+        // 6. 灾难实体伤害结算 + 掠夺者抢粮冲突互动
         foreach (var d in Disasters)
             d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
+
+        StepLootConflicts(dtSec);
+        DetectAndBroadcastDeaths();
 
         EnforceZombieBuildingCollision();
         Roads.SampleMetrics();
@@ -852,6 +890,11 @@ public sealed class SimulationEngine
         Grid.FireIntensity[vCell] = MathF.Max(Grid.FireIntensity[vCell], 0.95f);
         Grid.SmokeDensity[vCell] = MathF.Min(1f, Grid.SmokeDensity[vCell] + 0.65f);
         Grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, v.X, v.Z, Grid.CellSize * 1.1f, 0.92f));
+        PushWorldFeedEvent(
+            WorldFeedKind.Conflict,
+            "fire_panic",
+            $"💥 车辆殉爆：逃生车辆被大火烤爆油箱炸毁（车内{v.PassengerIds.Count}人受波及）！",
+            v.PassengerIds.Count > 0 ? v.PassengerIds[0] : -1, v.X, v.Z);
 
         for (int i = 0; i < v.PassengerIds.Count; i++)
         {
@@ -1501,6 +1544,11 @@ public sealed class SimulationEngine
                         z.CurrentAction = ActionType.Dead;
                         z.CauseOfDeath = DeathCause.ChaosTrample;
                         npc.PushMemory(ElapsedSimHours, $"挥舞自制武器【{tool.Name}】果断反杀近身丧尸！", 0.92f);
+                        PushWorldFeedEvent(
+                            WorldFeedKind.Conflict,
+                            "angry_fight",
+                            $"⚔️ 激战：{npc.Occupation}{npc.Name} 挥舞自制【{tool.Name}】反杀近身丧尸！",
+                            npc.Id, npc.X, npc.Z);
                     }
                     usedThisStep = true;
                     break;
@@ -1568,6 +1616,11 @@ public sealed class SimulationEngine
 
         npc.PushMemory(ElapsedSimHours, $"走进抗灾资料馆研读《{title}》：{brief}", 0.94f);
         RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}研读《{title}》汲取历史抗灾流程");
+        PushWorldFeedEvent(
+            WorldFeedKind.Milestone,
+            "craft_idea",
+            $"📚 进馆研读：{npc.Occupation}{npc.Name} 研读《{title}》学习前代高存活经验",
+            npc.Id, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
 
         if (ArchiveStudiesThisRun <= 6)
         {
@@ -1586,6 +1639,100 @@ public sealed class SimulationEngine
             LastArchiveOutcome = ArchiveLibrary.TryArchiveRun(report, TimelineLog);
         if (LineageStore != null)
             LastGenerationMetric = LineageStore.RecordCompletedRun(this, report);
+    }
+
+    /// <summary>
+    /// 实时检测全城新增遇难与尸变：100% 零遗漏播报精确死因与地点至底部广场和 AI 感知通道
+    /// </summary>
+    private void DetectAndBroadcastDeaths()
+    {
+        for (int i = 0; i < Agents.Count && i < _wasAlive.Length; i++)
+        {
+            var a = Agents[i];
+            if (_wasAlive[i] && !a.IsAlive)
+            {
+                _wasAlive[i] = false;
+                string loc = a.InSafeZone ? "北山安全区" : "城区";
+                string factionTag = a.IsKol
+                    ? $"[👑{KolSystem.GetKolDoctrineTitle(a)}领袖]"
+                    : (a.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count ? $"[{Agents[kid].Name}阵营]" : string.Empty);
+
+                if (a.IsZombie)
+                {
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Death,
+                        "skull_danger",
+                        $"🧟 尸变：{a.Occupation}{a.Name}{factionTag} 在{loc}被咬转化为丧尸，威胁周边！",
+                        a.Id, a.X, a.Z);
+                }
+                else
+                {
+                    string causeLabel = SurvivalReport.GetDeathCauseLabel(a.CauseOfDeath);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Death,
+                        "skull_danger",
+                        $"☠️ 遇难：{a.Occupation}{a.Name}{factionTag} 在{loc}因【{causeLabel}】身亡！",
+                        a.Id, a.X, a.Z);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 真实抢粮冲突结算：当选择 LootSupplies 的掠夺者近身遇到携带余粮的非同阵营/非盟友市民时爆发资源争斗
+    /// </summary>
+    private void StepLootConflicts(float dtSec)
+    {
+        _lootConflictTimerSec += dtSec;
+        if (_lootConflictTimerSec < 4.5f) return;
+        _lootConflictTimerSec = 0f;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var looter = Agents[i];
+            if (!looter.IsAlive || looter.CurrentAction != ActionType.LootSupplies || looter.VehicleId != null) continue;
+
+            _spatial.QueryRadius(looter, 12f, _neighborBuf);
+            for (int j = 0; j < _neighborBuf.Count; j++)
+            {
+                var victim = _neighborBuf[j];
+                if (!victim.IsAlive || victim.Id == looter.Id || victim.VehicleId != null || victim.SuppliesDays < 1.0f) continue;
+
+                // 不抢同阵营或盟友
+                if (looter.FollowingKolId != null && looter.FollowingKolId == victim.FollowingKolId) continue;
+                if (looter.IsKol && victim.FollowingKolId == looter.Id) continue;
+                if (victim.IsKol && looter.FollowingKolId == victim.Id) continue;
+
+                // 若受害者持有强近战防卫武器，可能成功击退掠夺者！
+                if (victim.EquippedTool != null && victim.EquippedTool.CombatPower >= 0.45f && _rng.NextDouble() < 0.60)
+                {
+                    looter.Health = MathF.Max(0.15f, looter.Health - 0.12f);
+                    looter.PushMemory(ElapsedSimHours, $"试图强抢 {victim.Name} 口粮，被对方【{victim.EquippedTool.Name}】打退！", 0.85f);
+                    victim.PushMemory(ElapsedSimHours, $"用自制【{victim.EquippedTool.Name}】击退了企图抢粮的 {looter.Name}！", 0.88f);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Conflict,
+                        "angry_fight",
+                        $"⚔️ 抢粮反击：{looter.Occupation}{looter.Name} 试图强抢 {victim.Name}，被对方【{victim.EquippedTool.Name}】击退！",
+                        victim.Id, victim.X, victim.Z);
+                }
+                else
+                {
+                    float stolen = MathF.Min(0.65f, victim.SuppliesDays * 0.40f);
+                    victim.SuppliesDays = MathF.Max(0f, victim.SuppliesDays - stolen);
+                    looter.SuppliesDays += stolen;
+                    victim.Panic = Math.Clamp(victim.Panic + 0.25f, 0f, 1f);
+                    victim.Health = MathF.Max(0.10f, victim.Health - 0.08f);
+                    looter.PushMemory(ElapsedSimHours, $"趁乱从 {victim.Occupation}{victim.Name} 手中强抢了 {stolen:F1} 天口粮！", 0.86f);
+                    victim.PushMemory(ElapsedSimHours, $"遭 {looter.Occupation}{looter.Name} 趁乱暴力抢走 {stolen:F1} 天口粮！", 0.90f);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Conflict,
+                        "knife_betray",
+                        $"⚔️ 抢粮冲突：{looter.Occupation}{looter.Name} 暴力抢走 {victim.Occupation}{victim.Name} {stolen:F1}天口粮！",
+                        looter.Id, looter.X, looter.Z);
+                }
+                break;
+            }
+        }
     }
 
     private void EnforceZombieBuildingCollision()
