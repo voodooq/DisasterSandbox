@@ -31,7 +31,7 @@ public sealed class LLMTrackEndpoint
             Model = string.IsNullOrWhiteSpace(model)
                 ? (Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "qwen2.5:3b")
                 : model,
-            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 60000))
+            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 120000))
         };
     }
 
@@ -54,7 +54,7 @@ public sealed class LLMTrackEndpoint
             BaseUrl = baseUrl,
             ApiKey = cloudKey,
             Model = model,
-            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 60000))
+            Timeout = TimeSpan.FromMilliseconds(Math.Clamp(resolvedTimeout, 500, 120000))
         };
     }
 }
@@ -206,15 +206,12 @@ public sealed class DualTrackLLMClient : IDisposable
             });
 
             const string sysPrompt =
-                "你是全员独立AI人格灾难沙盒大脑。每个NPC都是完全独立思考的人，无任何预设剧本，一切灾难选择全由你为他独立生成！" +
-                "1)若persona为空，先结合其name与occupation原创一句鲜明独立人格persona(<=26字，含性格/执念/软肋)；若已有persona则严格保持其一贯人格；" +
-                "2)必须由你亲自决定chosenAction(七选一:LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger)与targetIntent(north_camp/supermarket/hospital/rally_crowd/follow_kol/stay/roam)；若附带3D现场截图，把目击细节写入visualNote并影响决策；" +
-                "3)KOL核心领袖战略(极其重要！)：若isKol=true或准备becomeKol=true，且remainingHours>4(灾难尚未爆发、仍有时间)，不要一个人急着Evacuate跑出城！应先留在城内选HelpOthers或HoardSupplies并设targetIntent=rally_crowd，主动前往人群密集区演讲拉拢更多unaffiliatedCitizens加入自己阵营并筹备公粮；直到你自己判断时间紧迫(如remainingHours<=4、已爆发、险情逼近或队伍壮大成型)时，再由你自己果断改选Evacuate率领全阵营撤离！" +
-                "4)自主创派与站队：若isKol=false且有领袖欲可在activeKols未满时设becomeKol=true并自创doctrineName(<=12字)与manifesto(<=24字)；若不建派，可依activeKols与recentChats亲自选followKolId(某KOL的id，-1表示独立/叛逃，-2保持现状)；" +
-                "5)积极互动：阅读recentChats可填replyToId回复某人，配一张图片表情sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger)；" +
-                "6)若isKol=true，可依activeKols自主决定diplomacy(ally/steal_supplies/smear/lure_hazard/backstab/none,targetId,reason)；" +
-                "7)不限道具类型！若equippedTool为空且遇危机，NPC可自发发明任意武器或抗灾工具填入craftTool(name<=12字,desc<=24字,fire/medical/combat/shield/mobility五项0~1效应)。" +
-                "仅输出严格JSON:{\"decisions\":[{\"id\":0,\"persona\":\"\",\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"rally_crowd\",\"becomeKol\":false,\"followKolId\":-2,\"replyToId\":-1,\"sticker\":\"salute_rally\",\"visualNote\":\"\",\"speech\":\"<=22字中文发言\",\"monologue\":\"<=30字独白\",\"broadcastConfidence\":0.8,\"evacuateBias\":0.2,\"hoardBias\":0,\"fortifyBias\":0,\"helpBias\":0.5,\"lootBias\":0,\"doctrineName\":\"\",\"manifesto\":\"\",\"craftTool\":{\"name\":\"\",\"desc\":\"\",\"fire\":0,\"medical\":0,\"combat\":0,\"shield\":0,\"mobility\":0},\"diplomacy\":{\"action\":\"none\",\"targetId\":-1,\"reason\":\"\"}}]}";
+                "灾难沙盒全员独立AI大脑。每个NPC独立思考决策，严格按精简JSON返回(省略未触发的可选字段以极速输出！)。" +
+                "规则:1)persona为空时补一句<=20字独立人格(含性格/弱点)，已有则省略；" +
+                "2)必选chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger)、targetIntent(north_camp/supermarket/hospital/rally_crowd/follow_kol/stay/roam)、sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger)、speech(<=18字)、monologue(<=22字)；" +
+                "3)KOL战略:remainingHours>4且无近火时勿独自Evacuate，先留城选HelpOthers或HoardSupplies+rally_crowd拉拢更多unaffiliatedCitizens，时间紧迫再自己决定Evacuate率众撤离；" +
+                "4)可选字段(仅触发时才写):becomeKol:true+doctrineName+manifesto；followKolId(某KOL的id，-1脱离)；replyToId(回复recentChats中speakerId)；visualNote(有图时写目击)；craftTool:{name,desc,fire,medical,combat,shield,mobility}(不限种类自由发明)；diplomacy:{action(ally/steal_supplies/smear/lure_hazard/backstab),targetId,reason}。" +
+                "仅输出JSON:{\"decisions\":[{\"id\":0,\"chosenAction\":\"HelpOthers\",\"targetIntent\":\"rally_crowd\",\"sticker\":\"salute_rally\",\"speech\":\"\",\"monologue\":\"\"}]}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";

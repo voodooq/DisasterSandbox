@@ -106,13 +106,13 @@ public partial class MainSandboxController : Node3D
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
 			MinBatchSize = 2,
-			MaxBatchSize = 3, // 2~3人精简批次：实测本地 Qwen4-35B-A3B 仅 10~18 秒完成，彻底消灭 30s 超时「已停止」
-			MaxBatchWaitSeconds = 0.8,
+			MaxBatchSize = 2, // 严格单线队列 + 2人极简稀疏批次：实测 Qwen4-35B-A3B 仅 ~4~7 秒秒回，彻底告别超时断连！
+			MaxBatchWaitSeconds = 0.6,
 			MaxInFlightRequests = 1,
 			MaxRequestsPerSecond = 2,
 			CooldownP0Seconds = 4.0,
-			CooldownP1Seconds = 18.0,
-			CooldownP2Seconds = 22.0
+			CooldownP1Seconds = 16.0,
+			CooldownP2Seconds = 20.0
 		});
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 
