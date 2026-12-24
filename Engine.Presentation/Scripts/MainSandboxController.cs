@@ -68,8 +68,6 @@ public partial class MainSandboxController : Node3D
 	private OptionButton _optScale = null!;
 	private OptionButton _optMaxKols = null!;
 	private OptionButton _optLlmTrack = null!;
-	private OptionButton _optKolIdeology = null!;
-	private LineEdit _inputKolManifesto = null!;
 	private float _uiScaleFactor = 1.0f;
 	private Button _btnPause = null!;
 	private Button _btnSpeed = null!;
@@ -284,13 +282,14 @@ public partial class MainSandboxController : Node3D
 		int maxKols = GetSelectedMaxKols();
 		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols);
 
-		IDisasterModule[] modules = disasterIdx switch
+		int resolvedDisasterIdx = disasterIdx == 0 ? Random.Shared.Next(1, 7) : disasterIdx;
+		IDisasterModule[] modules = resolvedDisasterIdx switch
 		{
-			1 => new IDisasterModule[] { new PlagueDisasterModule() },
-			2 => new IDisasterModule[] { new ZombieDisasterModule() },
-			3 => new IDisasterModule[] { new AlienInvasionModule() },
-			4 => new IDisasterModule[] { new WarBombingModule() },
-			5 => new IDisasterModule[] { new FireDisasterModule(), new PlagueDisasterModule() },
+			2 => new IDisasterModule[] { new PlagueDisasterModule() },
+			3 => new IDisasterModule[] { new ZombieDisasterModule() },
+			4 => new IDisasterModule[] { new AlienInvasionModule() },
+			5 => new IDisasterModule[] { new WarBombingModule() },
+			6 => new IDisasterModule[] { new FireDisasterModule(), new PlagueDisasterModule() },
 			_ => new IDisasterModule[] { new FireDisasterModule() }
 		};
 		_activeDisasterTitle = string.Join(" + ", modules.Select(m => m.Name));
@@ -323,8 +322,7 @@ public partial class MainSandboxController : Node3D
 		_worldRenderer.RebuildStaticWorld(_engine);
 		_camera.ResetView(cfg.MapSizeMeters);
 
-		// 开局主动唤醒社区领袖（NPC #0）率先发声
-		_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "开局焦点领袖", forceBypassCooldown: true);
+		// 零玩家干预模式：开局完全交由全员多元轮询调度自然觉醒，绝不人为指定或强推任何 NPC
 		RefreshHudText();
 	}
 
@@ -374,7 +372,7 @@ public partial class MainSandboxController : Node3D
 
 		if (bestId >= 0)
 		{
-			FocusNpcById(bestId, triggerLlm: true, zoomDistance: Mathf.Min(_camera.Distance, 68f));
+			FocusNpcById(bestId, zoomDistance: Mathf.Min(_camera.Distance, 68f));
 		}
 	}
 
@@ -450,14 +448,16 @@ public partial class MainSandboxController : Node3D
 		leftBox.AddThemeConstantOverride("separation", 5);
 		leftPanel.AddChild(leftBox);
 
-		leftBox.AddChild(new Label { Text = "灾难与纯 AI 人格社区设置" });
+		leftBox.AddChild(new Label { Text = "🔭 零干预 AI 灾难自救实验设定" });
 		_optDisaster = new OptionButton { ClipText = true };
+		_optDisaster.AddItem("🎲 随机灾难（每局自动抽取）");
 		_optDisaster.AddItem("城市特大火灾");
 		_optDisaster.AddItem("未知致命瘟疫");
 		_optDisaster.AddItem("僵尸潮爆发");
 		_optDisaster.AddItem("外星人入侵");
 		_optDisaster.AddItem("战争城区轰炸");
 		_optDisaster.AddItem("复合: 火灾 + 瘟疫");
+		_optDisaster.Selected = 0;
 		leftBox.AddChild(_optDisaster);
 
 		_optScale = new OptionButton { ClipText = true };
@@ -479,98 +479,27 @@ public partial class MainSandboxController : Node3D
 		btnApply.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
 		leftBox.AddChild(btnApply);
 
-		leftBox.AddChild(new Label { Text = "上帝干预与特效" });
-		var godRow1 = new HBoxContainer();
-		godRow1.AddThemeConstantOverride("separation", 6);
-		var btnWarn = new Button { Text = "📢 官方预警", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnWarn.Pressed += () =>
+		var lblObserverRule = new Label
 		{
-			_engine.BroadcastIntervention(InfoSourceType.OfficialBroadcast, 0.92f, "收到政府紧急撤离广播");
-			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
+			Text = "🔒 零干预原则：单打独斗、抱团、建派、抢粮、结盟或互斗完全由 AI 自主推理，玩家仅做观察。",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			CustomMinimumSize = new Vector2(280, 0)
 		};
-		godRow1.AddChild(btnWarn);
+		lblObserverRule.AddThemeFontSizeOverride("font_size", 12);
+		lblObserverRule.AddThemeColorOverride("font_color", new Color(0.76f, 0.90f, 0.78f));
+		leftBox.AddChild(lblObserverRule);
 
-		var btnRumor = new Button { Text = "🗣️ 投放谣言", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnRumor.Pressed += () =>
-		{
-			foreach (var n in _engine.Agents)
-			{
-				BeliefPropagator.ApplyMessage(n, InfoSourceType.SocialChat, 0.95f, _engine.ElapsedSimHours, 0.7f);
-				n.Panic = Math.Clamp(n.Panic + 0.25f * n.Traits.Conformity, 0f, 1f);
-			}
-			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
-		};
-		godRow1.AddChild(btnRumor);
-		leftBox.AddChild(godRow1);
-
-		var godRow2 = new HBoxContainer();
-		godRow2.AddThemeConstantOverride("separation", 6);
+		leftBox.AddChild(new Label { Text = "观察图层（仅视觉显示，不干预AI）" });
+		var viewLayerRow = new HBoxContainer();
+		viewLayerRow.AddThemeConstantOverride("separation", 6);
 		var btnRings = new Button { Text = "👁️ 状态光环", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		btnRings.Pressed += () => _crowdRenderer.ShowTacticalRings = !_crowdRenderer.ShowTacticalRings;
-		godRow2.AddChild(btnRings);
+		viewLayerRow.AddChild(btnRings);
 
 		var btnHeatmap = new Button { Text = "🛣️ 路况热力", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		btnHeatmap.Pressed += () => _worldRenderer.ShowFullRoadHeatmap = !_worldRenderer.ShowFullRoadHeatmap;
-		godRow2.AddChild(btnHeatmap);
-		leftBox.AddChild(godRow2);
-
-		var vfxRow = new HBoxContainer();
-		vfxRow.AddThemeConstantOverride("separation", 6);
-		var btnTestBomb = new Button { Text = "💥 引爆/引火", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnTestBomb.Pressed += () =>
-		{
-			_worldRenderer.TriggerManualExplosion(_engine, _camera.FocusTarget.X, _camera.FocusTarget.Z, orbitalBeam: false);
-		};
-		vfxRow.AddChild(btnTestBomb);
-
-		var btnTestBeam = new Button { Text = "⚡ 轨道光束", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnTestBeam.Pressed += () =>
-		{
-			_worldRenderer.TriggerManualExplosion(_engine, _camera.FocusTarget.X, _camera.FocusTarget.Z, orbitalBeam: true);
-		};
-		vfxRow.AddChild(btnTestBeam);
-		leftBox.AddChild(vfxRow);
-
-		// 意见领袖（KOL）思想操控专区：册封任意 NPC 按用户思想号召全城
-		leftBox.AddChild(new Label { Text = "👑 意见领袖 (KOL) 思想册封" });
-		_optKolIdeology = new OptionButton { ClipText = true };
-		_optKolIdeology.AddItem("秩序撤离派 (号召有序北撤)");
-		_optKolIdeology.AddItem("囤货固守派 (抢囤后固守家园)");
-		_optKolIdeology.AddItem("否认辟谣派 (宣称谣言照常生活)");
-		_optKolIdeology.AddItem("末日掠夺派 (煽动暴徒洗劫物资)");
-		leftBox.AddChild(_optKolIdeology);
-
-		_inputKolManifesto = new LineEdit
-		{
-			PlaceholderText = "输入自定义思想/口号(可留空)"
-		};
-		leftBox.AddChild(_inputKolManifesto);
-
-		var kolBtnRow = new HBoxContainer();
-		kolBtnRow.AddThemeConstantOverride("separation", 6);
-		var btnAppointKol = new Button { Text = "👑 册封选中为KOL", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnAppointKol.Pressed += () =>
-		{
-			var ideology = (KolIdeology)(_optKolIdeology.Selected + 1);
-			if (_engine.AppointPlayerKol(_selectedNpcId, ideology, _inputKolManifesto.Text))
-			{
-				_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家册封自定义KOL", forceBypassCooldown: true);
-				RefreshHudText();
-			}
-		};
-		kolBtnRow.AddChild(btnAppointKol);
-
-		var btnEmergeKol = new Button { Text = "⚡ 涌现KOL" };
-		btnEmergeKol.Pressed += () =>
-		{
-			var emerged = _engine.ForceEmergeKol();
-			if (emerged != null)
-			{
-				FocusNpcById(emerged.Id, triggerLlm: true, zoomDistance: 65f);
-			}
-		};
-		kolBtnRow.AddChild(btnEmergeKol);
-		leftBox.AddChild(kolBtnRow);
+		viewLayerRow.AddChild(btnHeatmap);
+		leftBox.AddChild(viewLayerRow);
 
 		// 单轨本地高智商大模型 / 云端 API / 离线 Mock 切换
 		leftBox.AddChild(new Label { Text = "AI 决策大脑 (支持本地35B/云端)" });
@@ -589,44 +518,21 @@ public partial class MainSandboxController : Node3D
 		_optLlmTrack.ItemSelected += idx =>
 		{
 			ApplySelectedLlmTrack((int)idx);
-			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "切换AI轨道测试", forceBypassCooldown: true);
 			RefreshHudText();
 		};
 		leftBox.AddChild(_optLlmTrack);
 
-		var visionRow = new HBoxContainer();
-		visionRow.AddThemeConstantOverride("separation", 6);
-		_btnToggleVision = new Button { Text = "👁️ 多模态看图:开", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_btnToggleVision = new Button { Text = "👁️ 多模态自动看图:开" };
 		_btnToggleVision.Pressed += () =>
 		{
 			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
-			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 多模态看图:开" : "👁️ 多模态看图:关";
+			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 多模态自动看图:开" : "👁️ 多模态自动看图:关";
 			if (_llmScheduler.EnableVision)
 				CaptureViewportForVision();
 			else
 				_llmScheduler.LatestSceneImageBase64 = null; // 关闭看图时立刻清空缓存帧，下一批秒切极速纯文本！
 		};
-		visionRow.AddChild(_btnToggleVision);
-
-		var btnSnapVision = new Button { Text = "📷 拍现场" };
-		btnSnapVision.Pressed += () =>
-		{
-			CaptureViewportForVision();
-			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家拍摄现场画面触发多模态观察", forceBypassCooldown: true);
-			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 2);
-			RefreshHudText();
-		};
-		visionRow.AddChild(btnSnapVision);
-		leftBox.AddChild(visionRow);
-
-		var btnSpeakNow = new Button { Text = "💬 触发选中与领袖互动发言" };
-		btnSpeakNow.Pressed += () =>
-		{
-			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "手动触发焦点发言", forceBypassCooldown: true);
-			_llmScheduler.TriggerKeyRolesNow(_engine, maxCount: 4);
-			RefreshHudText();
-		};
-		leftBox.AddChild(btnSpeakNow);
+		leftBox.AddChild(_btnToggleVision);
 
 		_lblLlmStats = new Label
 		{
@@ -660,7 +566,7 @@ public partial class MainSandboxController : Node3D
 				? topKols[0]
 				: _engine.Agents.FirstOrDefault(a => a.IsAlive && a.Role == AgentRole.CommunityLeader);
 			if (target != null)
-				FocusNpcById(target.Id, triggerLlm: true, zoomDistance: 58f);
+				FocusNpcById(target.Id, zoomDistance: 58f);
 		};
 		focusRow.AddChild(btnFocusLeader);
 
@@ -671,7 +577,7 @@ public partial class MainSandboxController : Node3D
 			if (alive.Count > 0)
 			{
 				int randId = alive[Random.Shared.Next(alive.Count)].Id;
-				FocusNpcById(randId, triggerLlm: true, zoomDistance: 40f);
+				FocusNpcById(randId, zoomDistance: 40f);
 			}
 		};
 		focusRow.AddChild(btnRandNpc);
@@ -707,7 +613,7 @@ public partial class MainSandboxController : Node3D
 				CustomMinimumSize = new Vector2(336, 26)
 			};
 			btn.AddThemeFontSizeOverride("font_size", 13);
-			btn.Pressed += () => FocusNpcById(_kolRankNpcIds[slotIndex], triggerLlm: true);
+			btn.Pressed += () => FocusNpcById(_kolRankNpcIds[slotIndex]);
 			_kolRankButtons[slotIndex] = btn;
 			kolListBox.AddChild(btn);
 		}
@@ -813,7 +719,7 @@ public partial class MainSandboxController : Node3D
 		btn.AddThemeFontSizeOverride("font_size", 12);
 		if (evt.IsKol)
 			btn.AddThemeColorOverride("font_color", new Color(1.0f, 0.90f, 0.56f));
-		btn.Pressed += () => FocusNpcById(speakerId, triggerLlm: false);
+		btn.Pressed += () => FocusNpcById(speakerId);
 		row.AddChild(btn);
 
 		_chatFeedList.AddChild(row);
@@ -1216,7 +1122,7 @@ public partial class MainSandboxController : Node3D
 				itemBtn.Pressed += () =>
 				{
 					_endgameBackdrop.Visible = false;
-					FocusNpcById(npcId, triggerLlm: false);
+					FocusNpcById(npcId);
 				};
 				_endgameListBox.AddChild(itemBtn);
 			}
@@ -1243,7 +1149,7 @@ public partial class MainSandboxController : Node3D
 				itemBtn.Pressed += () =>
 				{
 					_endgameBackdrop.Visible = false;
-					FocusNpcById(npcId, triggerLlm: false);
+					FocusNpcById(npcId);
 				};
 				_endgameListBox.AddChild(itemBtn);
 			}
@@ -1252,7 +1158,10 @@ public partial class MainSandboxController : Node3D
 		_endgameBackdrop.Visible = true;
 	}
 
-	private void FocusNpcById(int npcId, bool triggerLlm, float zoomDistance = 52f)
+	/// <summary>
+	/// 纯观察者聚焦跟拍：仅移动并锁定观察镜头，绝不干涉该 NPC 的思考顺序或自主意志
+	/// </summary>
+	private void FocusNpcById(int npcId, float zoomDistance = 52f)
 	{
 		if (npcId < 0 || npcId >= _engine.Agents.Count) return;
 		var target = _engine.Agents[npcId];
@@ -1262,8 +1171,6 @@ public partial class MainSandboxController : Node3D
 		_camera.FocusTarget = new Vector3(target.X, sy + 0.8f, target.Z);
 		_camera.Distance = Mathf.Min(_camera.Distance, zoomDistance);
 		_camera.UpdateTransform();
-		if (triggerLlm && target.IsAlive)
-			_llmScheduler.RequestPlayerFocusedNpc(target.Id, "聚焦跟踪观察", forceBypassCooldown: true);
 		RefreshHudText();
 	}
 
@@ -1293,7 +1200,7 @@ public partial class MainSandboxController : Node3D
 			? $"T-{_engine.RemainingCountdownHours:F1}h"
 			: $"T+{MathF.Abs(_engine.RemainingCountdownHours):F1}h";
 
-		_lblTopStats.Text = $"🧠纯AI | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		_lblTopStats.Text = $"🔭零干预·{_activeDisasterTitle} | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
 		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
@@ -1356,7 +1263,7 @@ public partial class MainSandboxController : Node3D
 			}
 			else
 			{
-				kolStatus = "阵营: 独立自由市民（可点左侧册封为KOL）";
+				kolStatus = "阵营: 独立求生者（单打独斗，未加入任何派系）";
 			}
 
 			string llmBlock;

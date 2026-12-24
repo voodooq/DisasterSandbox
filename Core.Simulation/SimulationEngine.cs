@@ -1359,10 +1359,10 @@ public sealed class SimulationEngine
                 }
             }
 
-            // 3. 武装防卫效应：遭遇近身丧尸主动反击击退甚至反杀！
+            // 3. 武装防卫效应：遭遇近身丧尸主动反击击退甚至反杀（11.5m 警戒阻击半径）！
             if (tool.CombatPower > 0.25f && _aliveZombieIndices.Count > 0)
             {
-                const float fightR2 = 8.0f * 8.0f;
+                const float fightR2 = 11.5f * 11.5f;
                 for (int zi = 0; zi < _aliveZombieIndices.Count; zi++)
                 {
                     var z = Agents[_aliveZombieIndices[zi]];

@@ -251,6 +251,8 @@ public static class SurvivalReportGenerator
 
         var traitGroups = new Dictionary<string, (int, int)>
         {
+            ["单打独斗(独立求生者)"] = CountGroup(npcs, n => !n.IsKol && n.FollowingKolId == null),
+            ["派系抱团(KOL与追随者)"] = CountGroup(npcs, n => n.IsKol || n.FollowingKolId != null),
             ["高风险厌恶(提前撤离)"] = CountGroup(npcs, n => n.Traits.RiskAversion > 0.65f),
             ["高怀疑论者(观望不信)"] = CountGroup(npcs, n => n.Traits.Skepticism > 0.65f),
             ["高利他性格(互助协作)"] = CountGroup(npcs, n => n.Traits.Altruism > 0.65f),
