@@ -13,6 +13,10 @@ namespace Engine.Presentation.Camera;
 public partial class GodCameraController : Camera3D
 {
 	public event Action<Vector3>? OnGroundClicked;
+	/// <summary>
+	/// 当玩家按住左键主动拖拽地图平移时触发，用于自动解除对单个 NPC/KOL 的镜头跟随锁定
+	/// </summary>
+	public event Action? OnManualPanStarted;
 
 	public Vector3 FocusTarget { get; set; } = Vector3.Zero;
 	public float Distance { get; set; } = 360f;
@@ -81,7 +85,10 @@ public partial class GodCameraController : Camera3D
 			else if (_leftPressed)
 			{
 				if (!_isDraggingPan && mm.Position.DistanceTo(_pressPos) >= 6f)
+				{
 					_isDraggingPan = true;
+					OnManualPanStarted?.Invoke();
+				}
 
 				if (_isDraggingPan)
 				{

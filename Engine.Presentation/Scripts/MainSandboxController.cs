@@ -38,6 +38,7 @@ public partial class MainSandboxController : Node3D
 	private bool _paused;
 	private float _speedMultiplier = 1.0f;
 	private int _selectedNpcId = 0;
+	private bool _followSelectedNpc;
 	private float _uiRefreshAccum;
 	private float _simAccum;
 	private float _visionCaptureAccum;
@@ -98,6 +99,7 @@ public partial class MainSandboxController : Node3D
 		_worldRenderer = GetNode<WorldAndTrafficRenderer>("WorldAndTraffic");
 		_crowdRenderer = GetNode<CrowdMultiMeshRenderer>("CrowdRenderer");
 		_camera.OnGroundClicked += HandleGroundClick;
+		_camera.OnManualPanStarted += () => _followSelectedNpc = false;
 
 		EnableAtmosphericGlow();
 
@@ -197,6 +199,7 @@ public partial class MainSandboxController : Node3D
 
 		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid);
 		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt);
+		UpdateCameraFollow(dt);
 		_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
 
 		_uiRefreshAccum += dt;
@@ -205,6 +208,26 @@ public partial class MainSandboxController : Node3D
 			_uiRefreshAccum = 0f;
 			RefreshHudText();
 		}
+	}
+
+	/// <summary>
+	/// 镜头平滑跟拍锁定目标（步行与乘车高速行驶均丝滑跟踪，同时保持右键旋转与滚轮缩放自由）
+	/// </summary>
+	private void UpdateCameraFollow(float dt)
+	{
+		if (!_followSelectedNpc || _engine == null) return;
+		if (_selectedNpcId < 0 || _selectedNpcId >= _engine.Agents.Count)
+		{
+			_followSelectedNpc = false;
+			return;
+		}
+
+		var target = _engine.Agents[_selectedNpcId];
+		float groundY = WorldAndTrafficRenderer.SampleNpcFootY(target, _engine.Layout, _engine.NavGrid);
+		Vector3 desired = new(target.X, groundY + 0.8f, target.Z);
+		float alpha = 1f - Mathf.Exp(-12f * Mathf.Max(dt, 0.001f));
+		_camera.FocusTarget = _camera.FocusTarget.Lerp(desired, alpha);
+		_camera.UpdateTransform();
 	}
 
 	private void HandleNpcSpeech(SpeechEventArgs evt)
@@ -275,6 +298,7 @@ public partial class MainSandboxController : Node3D
 		_engine = new SimulationEngine(cfg, modules);
 		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
 		_selectedNpcId = 0;
+		_followSelectedNpc = false;
 		_endgameShown = false;
 		_paused = false;
 		_simAccum = 0f;
@@ -350,10 +374,7 @@ public partial class MainSandboxController : Node3D
 
 		if (bestId >= 0)
 		{
-			_selectedNpcId = bestId;
-			// 玩家左键点击任意 NPC：以 P0 最高优先级立即入队触发实时 AI 思考与喊话！
-			_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "玩家左键点击透视", forceBypassCooldown: true);
-			RefreshHudText();
+			FocusNpcById(bestId, triggerLlm: true, zoomDistance: Mathf.Min(_camera.Distance, 68f));
 		}
 	}
 
@@ -545,12 +566,7 @@ public partial class MainSandboxController : Node3D
 			var emerged = _engine.ForceEmergeKol();
 			if (emerged != null)
 			{
-				_selectedNpcId = emerged.Id;
-				float sy = _engine.Layout.SampleTerrainHeight(emerged.X, emerged.Z);
-				_camera.FocusTarget = new Vector3(emerged.X, sy, emerged.Z);
-				_camera.Distance = Mathf.Min(_camera.Distance, 65f);
-				_camera.UpdateTransform();
-				RefreshHudText();
+				FocusNpcById(emerged.Id, triggerLlm: true, zoomDistance: 65f);
 			}
 		};
 		kolBtnRow.AddChild(btnEmergeKol);
@@ -641,15 +657,7 @@ public partial class MainSandboxController : Node3D
 				? topKols[0]
 				: _engine.Agents.FirstOrDefault(a => a.IsAlive && a.Role == AgentRole.CommunityLeader);
 			if (target != null)
-			{
-				_selectedNpcId = target.Id;
-				float sy = _engine.Layout.SampleTerrainHeight(target.X, target.Z);
-				_camera.FocusTarget = new Vector3(target.X, sy, target.Z);
-				_camera.Distance = Mathf.Min(_camera.Distance, 58f);
-				_camera.UpdateTransform();
-				_llmScheduler.RequestPlayerFocusedNpc(target.Id, "聚焦头号KOL", forceBypassCooldown: true);
-				RefreshHudText();
-			}
+				FocusNpcById(target.Id, triggerLlm: true, zoomDistance: 58f);
 		};
 		focusRow.AddChild(btnFocusLeader);
 
@@ -659,14 +667,8 @@ public partial class MainSandboxController : Node3D
 			var alive = _engine.Agents.Where(a => a.IsAlive).ToList();
 			if (alive.Count > 0)
 			{
-				_selectedNpcId = alive[Random.Shared.Next(alive.Count)].Id;
-				var sel = _engine.Agents[_selectedNpcId];
-				float sy = _engine.Layout.SampleTerrainHeight(sel.X, sel.Z);
-				_camera.FocusTarget = new Vector3(sel.X, sy, sel.Z);
-				_camera.Distance = Mathf.Min(_camera.Distance, 38f);
-				_camera.UpdateTransform();
-				_llmScheduler.RequestPlayerFocusedNpc(_selectedNpcId, "随机聚焦透视", forceBypassCooldown: true);
-				RefreshHudText();
+				int randId = alive[Random.Shared.Next(alive.Count)].Id;
+				FocusNpcById(randId, triggerLlm: true, zoomDistance: 40f);
 			}
 		};
 		focusRow.AddChild(btnRandNpc);
@@ -1247,17 +1249,18 @@ public partial class MainSandboxController : Node3D
 		_endgameBackdrop.Visible = true;
 	}
 
-	private void FocusNpcById(int npcId, bool triggerLlm)
+	private void FocusNpcById(int npcId, bool triggerLlm, float zoomDistance = 52f)
 	{
 		if (npcId < 0 || npcId >= _engine.Agents.Count) return;
 		var target = _engine.Agents[npcId];
 		_selectedNpcId = target.Id;
-		float sy = _engine.Layout.SampleTerrainHeight(target.X, target.Z);
-		_camera.FocusTarget = new Vector3(target.X, sy, target.Z);
-		_camera.Distance = Mathf.Min(_camera.Distance, 52f);
+		_followSelectedNpc = true;
+		float sy = WorldAndTrafficRenderer.SampleNpcFootY(target, _engine.Layout, _engine.NavGrid);
+		_camera.FocusTarget = new Vector3(target.X, sy + 0.8f, target.Z);
+		_camera.Distance = Mathf.Min(_camera.Distance, zoomDistance);
 		_camera.UpdateTransform();
 		if (triggerLlm && target.IsAlive)
-			_llmScheduler.RequestPlayerFocusedNpc(target.Id, "排行榜点击定位KOL", forceBypassCooldown: true);
+			_llmScheduler.RequestPlayerFocusedNpc(target.Id, "聚焦跟踪观察", forceBypassCooldown: true);
 		RefreshHudText();
 	}
 
@@ -1392,8 +1395,10 @@ public partial class MainSandboxController : Node3D
 			string toolLine = n.EquippedTool != null
 				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
 				: string.Empty;
+			string followTag = _followSelectedNpc ? " [🎯镜头跟拍中·左键拖拽解除]" : "";
 			_lblNpcDetail.Text =
-				$"{n.Name} · {n.Occupation} | {(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
+				$"{n.Name} · {n.Occupation}{followTag}\n" +
+				$"{(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
 				personaLine +
 				vehicleLine +
 				toolLine +
