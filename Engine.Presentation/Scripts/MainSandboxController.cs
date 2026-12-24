@@ -105,10 +105,10 @@ public partial class MainSandboxController : Node3D
 
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
-			MinBatchSize = 4,
-			MaxBatchSize = 5,
+			MinBatchSize = 2,
+			MaxBatchSize = 3, // 2~3人精简批次：实测本地 Qwen4-35B-A3B 仅 10~18 秒完成，彻底消灭 30s 超时「已停止」
 			MaxBatchWaitSeconds = 0.8,
-			MaxInFlightRequests = 1, // 适配本地单槽位 Qwen4-35B-A3B 连续不拥堵流式推理
+			MaxInFlightRequests = 1,
 			MaxRequestsPerSecond = 2,
 			CooldownP0Seconds = 4.0,
 			CooldownP1Seconds = 18.0,

@@ -287,7 +287,20 @@ public sealed class LLMScheduler : IDisposable
             });
         }
 
-        string? visionFrame = EnableVision ? LatestSceneImageBase64 : null;
+        // 仅消费最新一帧新截图一次，用后置空避免连续多批重复发送同一张旧图拖慢 35B 预填充！
+        string? visionFrame = null;
+        if (EnableVision && !string.IsNullOrWhiteSpace(LatestSceneImageBase64))
+        {
+            visionFrame = LatestSceneImageBase64;
+            LatestSceneImageBase64 = null;
+        }
+
+        int unaffiliatedCount = 0;
+        for (int a = 0; a < engine.Agents.Count; a++)
+            if (engine.Agents[a].IsAlive && !engine.Agents[a].IsKol && engine.Agents[a].FollowingKolId == null)
+                unaffiliatedCount++;
+
+        float remainingHours = engine.RemainingCountdownHours;
         float simHour = engine.ElapsedSimHours;
         LLMRunMode modeSnapshot = Mode;
 
@@ -328,7 +341,9 @@ public sealed class LLMScheduler : IDisposable
                     _lifetimeCts.Token,
                     activeKolIntel,
                     recentChatPayload,
-                    visionFrame);
+                    visionFrame,
+                    remainingHours,
+                    unaffiliatedCount);
 
                 foreach (var kv in directives)
                 {
@@ -370,6 +385,7 @@ public sealed class LLMScheduler : IDisposable
                 npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
 
             // 0. 纯 AI 直接行动执行：由该 NPC 自己的大模型亲口拍板动作与去向（零数学公式干涉！）
+            ActionType prevAction = npc.CurrentAction;
             if (item.Directive.ChosenAction is ActionType aiChosen)
             {
                 engine.ApplyAiActionDecision(npc, aiChosen, item.Directive.TargetIntent);
@@ -377,6 +393,23 @@ public sealed class LLMScheduler : IDisposable
             else if (engine.Config.PureAiMode)
             {
                 npc.AiDecisionCount++;
+            }
+
+            // 当 KOL 亲自判断撤离时机已到、首次改选 Evacuate/FleeDanger 时，立刻向全阵营发送集结撤离号令并唤醒追随者思考跟随！
+            if (npc.IsKol && prevAction != npc.CurrentAction && npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+            {
+                int notified = 0;
+                for (int fi = 0; fi < agents.Count; fi++)
+                {
+                    var f = agents[fi];
+                    if (!f.IsAlive || f.FollowingKolId != npc.Id) continue;
+                    f.PushMemory(engine.ElapsedSimHours, $"领袖 {npc.Name} 判断时机已到，下令全阵营立刻开始撤离！", 0.94f);
+                    if (notified < 4)
+                    {
+                        Gate.Enqueue(f.Id, TriggerPriority.P1_KeyRole, "响应领袖撤离总动员", _clockSec, bypassCooldown: true);
+                        notified++;
+                    }
+                }
             }
 
             // 0.5 纯 AI 模式下由 NPC 自己决定是否站出来成为 KOL，或自己决定追随哪位 KOL / 独立
@@ -527,18 +560,18 @@ public sealed class LLMScheduler : IDisposable
 
         int queued = 0;
 
-        // 1. 优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（最快速度让全城 50 人全部苏醒）
-        for (int i = 0; i < count && queued < 4; i++)
+        // 1. 优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（每批 3 人以保持本地 35B 在 10~18s 丝滑完成）
+        for (int i = 0; i < count && queued < 3; i++)
         {
             var a = agents[i];
             if (!a.IsAlive || a.AiDecisionCount > 0) continue;
             if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "首次独立人格觉醒与抉择", _clockSec, bypassCooldown: true))
                 queued++;
         }
-        if (queued >= 4) return;
+        if (queued >= 3) return;
 
         // 2. 危机插队：脚下着火或断粮的灵魂优先重新思考自救
-        for (int i = 0; i < count && queued < 4; i++)
+        for (int i = 0; i < count && queued < 3; i++)
         {
             var a = agents[i];
             if (!a.IsAlive) continue;
@@ -549,11 +582,11 @@ public sealed class LLMScheduler : IDisposable
                     queued++;
             }
         }
-        if (queued >= 4) return;
+        if (queued >= 3) return;
 
         // 3. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考
         int scanned = 0;
-        while (scanned < count && queued < 4)
+        while (scanned < count && queued < 3)
         {
             var a = agents[_roundRobinCursor % count];
             _roundRobinCursor = (_roundRobinCursor + 1) % count;

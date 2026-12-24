@@ -1163,8 +1163,26 @@ public sealed class SimulationEngine
 
     private int SelectNextWalkEdge(NPCAgent npc, int currentNode, int prevNode)
     {
-        // 支持 AI 亲定的精细目的地意图（例如：朝追随的 KOL 汇合 / 前往医院救治）
-        if (npc.AiTargetIntent == "follow_kol" && npc.FollowingKolId is int fKid && fKid >= 0 && fKid < Agents.Count && Agents[fKid].IsAlive)
+        // 支持 AI 亲定的精细目的地意图：rally_crowd（KOL 主动巡游前往未站队散人最密集区演讲拉人！）
+        if (npc.AiTargetIntent == "rally_crowd" || (npc.IsKol && npc.CurrentAction == ActionType.HelpOthers && RemainingCountdownHours > 3f))
+        {
+            float sumX = 0f, sumZ = 0f;
+            int cnt = 0;
+            for (int i = 0; i < Agents.Count; i++)
+            {
+                var a = Agents[i];
+                if (!a.IsAlive || a.IsKol || a.FollowingKolId != null || a.InSafeZone) continue;
+                sumX += a.X;
+                sumZ += a.Z;
+                cnt++;
+            }
+            if (cnt > 0)
+            {
+                int crowdEdge = PickEdgeTowardPoint(currentNode, prevNode, sumX / cnt, sumZ / cnt);
+                if (crowdEdge >= 0) return crowdEdge;
+            }
+        }
+        else if (npc.AiTargetIntent == "follow_kol" && npc.FollowingKolId is int fKid && fKid >= 0 && fKid < Agents.Count && Agents[fKid].IsAlive)
         {
             int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, Agents[fKid].X, Agents[fKid].Z);
             if (kolEdge >= 0) return kolEdge;
