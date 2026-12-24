@@ -79,6 +79,7 @@ public sealed class CityLayout
     public List<TreePlacement> Trees { get; } = new();
 
     public (float X, float Z) CentralParkCenter { get; private set; }
+    public (float X, float Z) LibraryPoint { get; private set; }
     public (float X, float Z) SupermarketPoint { get; private set; }
     public (float X, float Z) HospitalPoint { get; private set; }
     public List<(float X, float Z)> SafeZoneCamps { get; } = new();
@@ -277,9 +278,10 @@ public sealed class CityLayout
             }
         }
 
-        // 记录市中心商业超市（东侧中环旁）与市中心医院（西侧中环旁）
+        // 记录市中心商业超市（东侧中环旁）、市中心医院（西侧中环旁）与城市抗灾资料馆（中心环岛广场正中）
         SupermarketPoint = (midRx * 0.85f, UrbanCenterZ - 14f);
         HospitalPoint = (-midRx * 0.85f, UrbanCenterZ - 14f);
+        LibraryPoint = (CentralParkCenter.X, CentralParkCenter.Z);
 
         // ============================================================
         // 4. 郊区与乡村蜿蜒公路（从外环向东、西、南柔和弯曲延展，并有弯曲郊区外联络线）
@@ -587,11 +589,12 @@ public sealed class CityLayout
 
     private void BuildTrees(WorldScaleConfig config, Random rng)
     {
-        // 1. 中央环岛公园内林木环绕
+        // 1. 中央环岛公园内林木环绕（中心留出 14.5m 半径给城市抗灾资料馆广场与建筑）
         for (int i = 0; i < 24; i++)
         {
             float ang = (float)(rng.NextDouble() * Math.PI * 2);
-            float rad = 6f + (float)rng.NextDouble() * (RoundaboutRadius - 18f);
+            float maxRad = MathF.Max(16f, RoundaboutRadius - 12f);
+            float rad = 14.5f + (float)rng.NextDouble() * MathF.Max(2f, maxRad - 14.5f);
             float tx = CentralParkCenter.X + MathF.Cos(ang) * rad;
             float tz = CentralParkCenter.Z + MathF.Sin(ang) * rad;
             Trees.Add(new TreePlacement(tx, SampleTerrainHeight(tx, tz), tz, 11f + (float)rng.NextDouble() * 5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.65));

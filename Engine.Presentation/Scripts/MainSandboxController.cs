@@ -32,6 +32,7 @@ public partial class MainSandboxController : Node3D
 
 	private SimulationEngine _engine = null!;
 	private LLMScheduler _llmScheduler = null!;
+	private DisasterArchiveLibrary _archiveLibrary = null!;
 	private AppearanceGene[] _genes = Array.Empty<AppearanceGene>();
 	private string _activeDisasterTitle = "城市特大火灾";
 
@@ -72,7 +73,13 @@ public partial class MainSandboxController : Node3D
 	private Button _btnPause = null!;
 	private Button _btnSpeed = null!;
 	private Button _btnUiScale = null!;
+	private Button _btnOpenLibrary = null!;
 	private Button _btnShowEndgame = null!;
+
+	// 城市抗灾资料馆阅览大屏控件（纯观察只读，查阅跨局高存活案例与演化流程）
+	private ColorRect _libraryBackdrop = null!;
+	private Label _lblLibrarySubtitle = null!;
+	private VBoxContainer _libraryCasesBox = null!;
 
 	// 突发快讯横幅控件
 	private PanelContainer _newsBannerPanel = null!;
@@ -100,6 +107,12 @@ public partial class MainSandboxController : Node3D
 		_camera.OnManualPanStarted += () => _followSelectedNpc = false;
 
 		EnableAtmosphericGlow();
+
+		// 跨局持久化「城市抗灾资料馆」：独立发布版存放在 exe 同级目录，编辑器开发态存放在项目根目录旁，持久积累高存活流程
+		string archivePath = OS.HasFeature("standalone")
+			? System.IO.Path.Combine(OS.GetExecutablePath().GetBaseDir(), "DisasterArchiveLibrary.json")
+			: ProjectSettings.GlobalizePath("res://../DisasterArchiveLibrary.json");
+		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(archivePath);
 
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
@@ -141,12 +154,20 @@ public partial class MainSandboxController : Node3D
 
 	public override void _Input(InputEvent @event)
 	{
-		// 终局弹窗打开时支持按 ESC 一键关闭
-		if (_endgameBackdrop != null && _endgameBackdrop.Visible
-			&& @event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
+		// 终局或资料馆弹窗打开时支持按 ESC 一键关闭
+		if (@event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
 		{
-			_endgameBackdrop.Visible = false;
-			GetViewport().SetInputAsHandled();
+			if (_libraryBackdrop != null && _libraryBackdrop.Visible)
+			{
+				_libraryBackdrop.Visible = false;
+				GetViewport().SetInputAsHandled();
+				return;
+			}
+			if (_endgameBackdrop != null && _endgameBackdrop.Visible)
+			{
+				_endgameBackdrop.Visible = false;
+				GetViewport().SetInputAsHandled();
+			}
 		}
 	}
 
@@ -294,7 +315,10 @@ public partial class MainSandboxController : Node3D
 		};
 		_activeDisasterTitle = string.Join(" + ", modules.Select(m => m.Name));
 
-		_engine = new SimulationEngine(cfg, modules);
+		_engine = new SimulationEngine(cfg, modules)
+		{
+			ArchiveLibrary = _archiveLibrary
+		};
 		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
 		_selectedNpcId = 0;
 		_followSelectedNpc = false;
@@ -431,6 +455,11 @@ public partial class MainSandboxController : Node3D
 			_btnUiScale.Text = _uiScaleFactor < 1.1f ? "字号:标准" : (_uiScaleFactor < 1.4f ? "字号:大" : "字号:特大");
 		};
 		topRow.AddChild(_btnUiScale);
+
+		_btnOpenLibrary = new Button { Text = $"📚 资料馆({_archiveLibrary.Count})" };
+		_btnOpenLibrary.AddThemeColorOverride("font_color", new Color(0.58f, 0.90f, 1.0f));
+		_btnOpenLibrary.Pressed += OpenArchiveLibraryViewer;
+		topRow.AddChild(_btnOpenLibrary);
 
 		_btnShowEndgame = new Button { Text = "📊 终局总结", Visible = false };
 		_btnShowEndgame.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.40f));
@@ -625,8 +654,9 @@ public partial class MainSandboxController : Node3D
 		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
 		BuildLiveChatFeed(canvas, hudTheme);
 
-		// 顶层构建终局总结大屏弹窗（覆盖在所有 HUD 之上，初始隐藏）
+		// 顶层构建终局总结大屏与抗灾资料馆阅览大屏（覆盖在所有 HUD 之上，初始隐藏）
 		BuildEndgameOverlay(canvas, hudTheme);
+		BuildArchiveLibraryOverlay(canvas, hudTheme);
 	}
 
 	private void BuildLiveChatFeed(CanvasLayer canvas, Theme hudTheme)
@@ -1010,6 +1040,186 @@ public partial class MainSandboxController : Node3D
 		footerRow.AddChild(btnInspectWorld);
 	}
 
+	private void BuildArchiveLibraryOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_libraryBackdrop = new ColorRect
+		{
+			Visible = false,
+			Color = new Color(0.02f, 0.03f, 0.07f, 0.72f),
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f
+		};
+		_libraryBackdrop.GuiInput += @event =>
+		{
+			if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+				_libraryBackdrop.Visible = false;
+		};
+		canvas.AddChild(_libraryBackdrop);
+
+		var panel = new PanelContainer
+		{
+			Theme = hudTheme,
+			ClipContents = true,
+			AnchorLeft = 0.08f, AnchorRight = 0.92f,
+			AnchorTop = 0.05f, AnchorBottom = 0.95f,
+			OffsetLeft = 0f, OffsetRight = 0f,
+			OffsetTop = 0f, OffsetBottom = 0f
+		};
+		var style = new StyleBoxFlat
+		{
+			BgColor = new Color(0.04f, 0.08f, 0.15f, 0.97f),
+			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
+			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
+			BorderColor = new Color(0.38f, 0.80f, 1.0f, 0.90f),
+			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
+			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 14, ContentMarginBottom = 14
+		};
+		panel.AddThemeStyleboxOverride("panel", style);
+		_libraryBackdrop.AddChild(panel);
+
+		var root = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		root.AddThemeConstantOverride("separation", 8);
+		panel.AddChild(root);
+
+		var headerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		headerRow.AddThemeConstantOverride("separation", 10);
+		root.AddChild(headerRow);
+
+		var btnLocateLib = new Button { Text = "📍 定位市中心资料馆", CustomMinimumSize = new Vector2(150, 34) };
+		btnLocateLib.Pressed += () =>
+		{
+			_libraryBackdrop.Visible = false;
+			_followSelectedNpc = false;
+			if (_engine != null)
+			{
+				float lx = _engine.Layout.LibraryPoint.X;
+				float lz = _engine.Layout.LibraryPoint.Z;
+				float ly = _engine.Layout.SampleTerrainHeight(lx, lz);
+				_camera.FocusTarget = new Vector3(lx, ly + 2f, lz);
+				_camera.Distance = Mathf.Min(_camera.Distance, 78f);
+				_camera.UpdateTransform();
+			}
+		};
+		headerRow.AddChild(btnLocateLib);
+
+		var titleBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		titleBox.AddThemeConstantOverride("separation", 3);
+		headerRow.AddChild(titleBox);
+
+		var lblTitle = new Label
+		{
+			Text = "📚 城市抗灾资料馆 — 历代高存活案例与演化流程档案",
+			HorizontalAlignment = HorizontalAlignment.Center
+		};
+		lblTitle.AddThemeFontSizeOverride("font_size", 20);
+		lblTitle.AddThemeColorOverride("font_color", new Color(0.56f, 0.90f, 1.0f));
+		titleBox.AddChild(lblTitle);
+
+		_lblLibrarySubtitle = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblLibrarySubtitle.AddThemeFontSizeOverride("font_size", 13);
+		_lblLibrarySubtitle.AddThemeColorOverride("font_color", new Color(0.78f, 0.88f, 0.98f));
+		titleBox.AddChild(_lblLibrarySubtitle);
+
+		var btnClose = new Button { Text = "✖ 关闭", CustomMinimumSize = new Vector2(76, 34) };
+		btnClose.AddThemeColorOverride("font_color", new Color(1.0f, 0.65f, 0.62f));
+		btnClose.Pressed += () => _libraryBackdrop.Visible = false;
+		headerRow.AddChild(btnClose);
+
+		root.AddChild(new HSeparator());
+
+		var scroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		root.AddChild(scroll);
+
+		_libraryCasesBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_libraryCasesBox.AddThemeConstantOverride("separation", 10);
+		scroll.AddChild(_libraryCasesBox);
+	}
+
+	private void OpenArchiveLibraryViewer()
+	{
+		if (_archiveLibrary == null || _libraryCasesBox == null) return;
+
+		var cases = _archiveLibrary.GetAllCasesSnapshot();
+		int studiedNow = _engine?.ArchiveStudiesThisRun ?? 0;
+		_lblLibrarySubtitle.Text = $"跨局持久馆藏：{cases.Count} 卷（每类灾难优胜劣汰保留最高存活 Top 3） | 本局已有 {studiedNow} 位 AI 自主进馆研读 | 存档：DisasterArchiveLibrary.json";
+
+		foreach (Node child in _libraryCasesBox.GetChildren())
+			child.QueueFree();
+
+		if (cases.Count == 0)
+		{
+			var emptyLbl = new Label
+			{
+				Text = "📖 资料馆目前为空（尚未积累历史卷宗）。\n\n当本局演化结束时，系统会自动把高存活轮次的完整时间轴流程、单干/抱团存活对比、管用自制工具与避坑教训沉淀为典范案例存入本馆。\n后续新局中，50 位独立 AI 将能够自主选择前往市中心【城市抗灾资料馆】查阅前人经验，一代代学会如何抵御各类灾难！",
+				AutowrapMode = TextServer.AutowrapMode.WordSmart
+			};
+			emptyLbl.AddThemeFontSizeOverride("font_size", 14);
+			emptyLbl.AddThemeColorOverride("font_color", new Color(0.84f, 0.92f, 1.0f));
+			_libraryCasesBox.AddChild(emptyLbl);
+		}
+		else
+		{
+			for (int i = 0; i < cases.Count; i++)
+			{
+				var c = cases[i];
+				var card = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+				card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+				{
+					BgColor = new Color(0.07f, 0.12f, 0.21f, 0.95f),
+					CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
+					CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+					BorderColor = c.SurvivalRatePercent >= 50f
+						? new Color(0.98f, 0.80f, 0.32f, 0.80f)
+						: new Color(0.42f, 0.72f, 0.95f, 0.55f),
+					BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+					ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 10, ContentMarginBottom = 10
+				});
+
+				var sb = new StringBuilder();
+				sb.AppendLine($"📜 卷 #{i + 1}：《{c.Title}》  |  存活 {c.Survivors}/{c.TotalPopulation} ({c.SurvivalRatePercent:F1}%)  |  安全区 {c.SafeZoneSurvivors}人  |  已被 AI 借阅学习 {c.TimesStudiedByAi} 次");
+				if (!string.IsNullOrWhiteSpace(c.StrategyComparison))
+					sb.AppendLine($"• 路线对比：{c.StrategyComparison}  |  胜出势力：{c.WinningFactionSummary}");
+				if (c.EffectiveTools.Count > 0)
+					sb.AppendLine($"• 实战工具：{string.Join("；", c.EffectiveTools)}");
+				if (!string.IsNullOrWhiteSpace(c.MainDeathWarning))
+					sb.AppendLine($"• 致命警示：{c.MainDeathWarning}");
+				if (c.TimelineSteps.Count > 0)
+				{
+					sb.AppendLine("— 高存活流程关键日志 —");
+					for (int s = 0; s < c.TimelineSteps.Count; s++)
+					{
+						var st = c.TimelineSteps[s];
+						sb.AppendLine($"    [{st.FormatTimeLabel()}] [{st.Category}] {st.Summary}");
+					}
+				}
+
+				var lbl = new Label
+				{
+					Text = sb.ToString().TrimEnd(),
+					AutowrapMode = TextServer.AutowrapMode.WordSmart,
+					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+				};
+				lbl.AddThemeFontSizeOverride("font_size", 13);
+				card.AddChild(lbl);
+				_libraryCasesBox.AddChild(card);
+			}
+		}
+
+		_libraryBackdrop.Visible = true;
+	}
+
 	private void OpenEndgameSummary()
 	{
 		if (_engine == null) return;
@@ -1032,6 +1242,14 @@ public partial class MainSandboxController : Node3D
 				? $" | 胜出势力：{report.TopFactions[0].Name}[{report.TopFactions[0].DoctrineTitle}]"
 				: "";
 			_lblEndgameSubtitle.Text = $"灾难：{report.DisasterSummary} | 种子 #{report.Seed} | 存活 {report.Survivors}/{report.TotalPopulation} ({report.SurvivalRatePercent:F1}%) | 历时 {report.ElapsedSimHours:F1}h{winnerText}";
+		}
+
+		if (_engine.LastArchiveOutcome is ArchiveSaveOutcome archOutcome)
+		{
+			string archBadge = archOutcome.Archived
+				? $"\n📚 抗灾资料馆已归档：{archOutcome.Reason}（当前共 {_archiveLibrary.Count} 卷，供后续 AI 自主研读进化！）"
+				: $"\n📚 资料馆评估：{archOutcome.Reason}（当前馆藏 {_archiveLibrary.Count} 卷）";
+			_lblEndgameSubtitle.Text += archBadge;
 		}
 
 		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 发明战绩 + 性格存活对比
@@ -1195,12 +1413,13 @@ public partial class MainSandboxController : Node3D
 		if (_engine == null) return;
 		int alive = _engine.Agents.Count(a => a.IsAlive);
 		int awakened = _engine.Agents.Count(a => a.AiDecisionCount > 0);
-		int deadlocked = _engine.Roads.Edges.Count(e => e.IsDeadlocked);
 		string tStr = _engine.RemainingCountdownHours >= 0
 			? $"T-{_engine.RemainingCountdownHours:F1}h"
 			: $"T+{MathF.Abs(_engine.RemainingCountdownHours):F1}h";
 
-		_lblTopStats.Text = $"🔭零干预·{_activeDisasterTitle} | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 死锁路 {deadlocked}/{_engine.Roads.Edges.Count} | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		_lblTopStats.Text = $"🔭零干预·{_activeDisasterTitle} | 觉醒 {awakened}/{_engine.Agents.Count} | 种子#{_engine.Config.Seed} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 进馆学习 {_engine.ArchiveStudiesThisRun}人 | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		if (_btnOpenLibrary != null)
+			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
 		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
@@ -1306,11 +1525,15 @@ public partial class MainSandboxController : Node3D
 			string toolLine = n.EquippedTool != null
 				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
 				: string.Empty;
+			string studyLine = n.HasStudiedArchive
+				? $"📚 资料馆研读: 已学习《{n.StudiedArchiveTitle}》\n"
+				: (_archiveLibrary.Count > 0 ? "📚 资料馆研读: 尚未进馆查阅\n" : string.Empty);
 			string followTag = _followSelectedNpc ? " [🎯镜头跟拍中·左键拖拽解除]" : "";
 			_lblNpcDetail.Text =
 				$"{n.Name} · {n.Occupation}{followTag}\n" +
 				$"{(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
 				personaLine +
+				studyLine +
 				vehicleLine +
 				toolLine +
 				$"{kolStatus}\n" +

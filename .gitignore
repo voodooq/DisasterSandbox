@@ -27,8 +27,9 @@ export_presets.cfg
 Engine.Presentation/nuget.config
 
 # ================================
-# 隐私与密钥保护（严禁提交任何 API Key 或本地凭据）
+# 隐私、密钥保护与运行期持久化资料馆（严禁提交任何 API Key、凭据或个人演化存档）
 # ================================
+DisasterArchiveLibrary.json
 .env
 .env.*
 !.env.example

@@ -244,6 +244,13 @@ public sealed class NPCAgent
     public int ToolsCraftedCount { get; set; }
     public int ToolSavesCount { get; set; }
 
+    // 城市抗灾资料馆跨局学习状态（AI 自主前往资料馆研读历代高存活典范流程后激活）
+    public bool HasStudiedArchive { get; set; }
+    public string StudiedArchiveTitle { get; set; } = string.Empty;
+    public string StudiedArchiveBrief { get; set; } = string.Empty;
+    public int ArchiveStudyCount { get; set; }
+    public bool ArchiveStudyPendingAiDigest { get; set; }
+
     public float ActiveBlastShield => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.BlastShielding : 0f;
     public float ActiveMedicalProtection => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.MedicalProtection : 0f;
 

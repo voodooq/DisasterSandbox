@@ -290,6 +290,9 @@ public sealed class LLMScheduler : IDisposable
                 FactionSupplies = src.FactionSupplies,
                 AlliedKolId = src.AlliedKolId,
                 EquippedTool = src.EquippedTool,
+                HasStudiedArchive = src.HasStudiedArchive,
+                StudiedArchiveTitle = src.StudiedArchiveTitle,
+                StudiedArchiveBrief = src.StudiedArchiveBrief,
                 SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
@@ -368,6 +371,7 @@ public sealed class LLMScheduler : IDisposable
         float remainingHours = engine.RemainingCountdownHours;
         float simHour = engine.ElapsedSimHours;
         int maxKols = engine.Kols.MaxKols;
+        string? archiveCatalogHint = engine.ArchiveLibrary?.GetCatalogHintForDisaster(disasterName);
         LLMRunMode modeSnapshot = Mode;
 
         _ = Task.Run(async () =>
@@ -410,7 +414,8 @@ public sealed class LLMScheduler : IDisposable
                     visionFrame,
                     remainingHours,
                     unaffiliatedCount,
-                    maxKols);
+                    maxKols,
+                    archiveCatalogHint);
 
                 foreach (var kv in directives)
                 {
@@ -465,6 +470,7 @@ public sealed class LLMScheduler : IDisposable
             // 当 KOL 亲自判断撤离时机已到、首次改选 Evacuate/FleeDanger 时，立刻向全阵营发送集结撤离号令并唤醒追随者思考跟随！
             if (npc.IsKol && prevAction != npc.CurrentAction && npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
             {
+                engine.RecordTimelineStep("总撤离", $"KOL {npc.Occupation}{npc.Name}【{KolSystem.GetKolDoctrineTitle(npc)}】判断时机成熟，下令率众撤离");
                 int notified = 0;
                 for (int fi = 0; fi < agents.Count; fi++)
                 {
@@ -491,6 +497,8 @@ public sealed class LLMScheduler : IDisposable
                     engine.Agents,
                     engine.ElapsedSimHours,
                     engine.Grid);
+                if (becameNewKol)
+                    engine.RecordTimelineStep("KOL崛起", $"{npc.Occupation}{npc.Name}自主创立【{KolSystem.GetKolDoctrineTitle(npc)}】：{npc.KolManifesto}");
             }
             else if (!npc.IsKol && item.Directive.WantFollowKolId is int desiredKol)
             {
@@ -533,7 +541,12 @@ public sealed class LLMScheduler : IDisposable
             // 3. 大模型驱动 KOL 自主外交与权谋暗算
             if (npc.IsKol && item.Directive.DiplomacyOrder is AIDiplomacyOrder dip)
             {
-                engine.Kols.ApplyAiDiplomacyOrder(npc, dip, engine.Agents, engine.Grid, engine.ElapsedSimHours, _diplomacyRng);
+                if (engine.Kols.ApplyAiDiplomacyOrder(npc, dip, engine.Agents, engine.Grid, engine.ElapsedSimHours, _diplomacyRng))
+                {
+                    string targetName = dip.TargetKolId >= 0 && dip.TargetKolId < agents.Count ? agents[dip.TargetKolId].Name : $"#{dip.TargetKolId}";
+                    string dipLabel = dip.Action.Equals("ally", StringComparison.OrdinalIgnoreCase) ? "结盟" : $"权谋({dip.Action})";
+                    engine.RecordTimelineStep("阵营外交", $"{npc.Name}对{targetName}发动{dipLabel}：{dip.Reason}");
+                }
             }
 
             // 4. 处理 NPC 与 KOL 之间的 @回复真实社交互动（写入对方记忆并双向影响信念）
@@ -717,6 +730,18 @@ public sealed class LLMScheduler : IDisposable
             BuildDiverseAwakeningOrder(engine);
 
         int queued = 0;
+
+        // 0. 刚在抗灾资料馆读完历代高存活案例的灵魂优先消化所学知识，立刻优化下一步决策！
+        for (int i = 0; i < count && queued < 2; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || !a.ArchiveStudyPendingAiDigest) continue;
+            if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "消化资料馆历代高存活案例", _clockSec, bypassCooldown: true))
+            {
+                a.ArchiveStudyPendingAiDigest = false;
+                queued++;
+            }
+        }
 
         // 1. 多 KOL 权谋保活：只要场上已有 >= 2 名 KOL，每轮优先让 1 名冷却就绪的 KOL 重新研判竞争对手、发动结盟/陷害或决定撤离
         var aliveKols = KolSystem.GetTopKols(agents, maxCount: 12);

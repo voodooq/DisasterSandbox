@@ -46,6 +46,15 @@ public sealed class SimulationEngine
     public SimulationEndState EndState { get; private set; } = SimulationEndState.Running;
     public bool IsCompleted => EndState != SimulationEndState.Running;
 
+    /// <summary>
+    /// 可选挂载的跨局持久化「城市抗灾资料馆」，用于 AI 自主入馆学习与终局高存活典范归档
+    /// </summary>
+    public DisasterArchiveLibrary? ArchiveLibrary { get; set; }
+    public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
+    public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
+    public int ArchiveStudiesThisRun { get; private set; }
+    private bool _loggedFirstSafeArrival;
+
     private readonly Random _rng;
     private readonly SpatialHashGrid _spatial;
     private readonly FlowField _evacFlowField;
@@ -89,6 +98,26 @@ public sealed class SimulationEngine
         // 仅在非纯 AI 模式下开局预置种子 KOL；纯 AI 模式下 0 个硬塞 KOL，完全由 50 位独立灵魂自主决定谁崛起！
         if (!config.PureAiMode)
             SeedInitialKols();
+
+        RecordTimelineStep("开局", $"实验启动：{GetDisasterSummary()}（{Agents.Count}位AI，种子#{config.Seed}）");
+    }
+
+    public string GetDisasterSummary() =>
+        Disasters.Count > 0 ? string.Join(" + ", Disasters.Select(d => d.Name)) : "未知灾难";
+
+    /// <summary>
+    /// 记录本局演化流程关键时间轴节点（终局高存活时自动沉淀至城市抗灾资料馆供后续 AI 学习）
+    /// </summary>
+    public void RecordTimelineStep(string category, string summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary) || TimelineLog.Count >= 48) return;
+        TimelineLog.Add(new ArchiveTimelineStep
+        {
+            SimHour = ElapsedSimHours,
+            RemainingCountdownHours = RemainingCountdownHours,
+            Category = category,
+            Summary = summary.Trim()
+        });
     }
 
     /// <summary>
@@ -176,6 +205,7 @@ public sealed class SimulationEngine
         }
 
         string shareNote = shared > 0 ? $"，并分发给 {shared} 名同阵营成员" : "";
+        RecordTimelineStep("工具发明", $"{inventor.Occupation}{inventor.Name}造出【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}");
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Info,
             $"🛠️ 自发发明：{inventor.Occupation} {inventor.Name} 造出【{tool.Name}】({tool.GetPrimaryEffectTag()}){shareNote}！",
@@ -351,7 +381,10 @@ public sealed class SimulationEngine
             if (RemainingCountdownHours > 0f)
                 d.OnPrecursorTick(Grid, Agents, RemainingCountdownHours, ElapsedSimHours);
             else if (!d.IsActive)
+            {
                 d.OnIgnite(Grid, Agents, ElapsedSimHours);
+                RecordTimelineStep("灾难爆发", $"{d.Name}正式爆发，全城进入生死自救阶段");
+            }
 
             d.OnGridTick(Grid, dtSec);
         }
@@ -470,6 +503,8 @@ public sealed class SimulationEngine
         if (aliveNow == 0)
         {
             EndState = SimulationEndState.DisasterVictory;
+            RecordTimelineStep("终局", "全员覆灭，灾难一方获胜");
+            TryFinalizeArchive();
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
                 NewsAlertSeverity.Critical,
                 "☠️ 终局判定：全城幸存者归零，灾难一方获得最终胜利！",
@@ -478,9 +513,12 @@ public sealed class SimulationEngine
         else if (RemainingCountdownHours <= -Config.PostDisasterHours)
         {
             EndState = SimulationEndState.SurvivorsVictory;
+            RecordTimelineStep("终局", $"灾后考验结束，{aliveNow}/{Agents.Count} ({aliveNow * 100f / Math.Max(1, Agents.Count):F1}%) 成功生还");
+            TryFinalizeArchive();
+            string archiveTag = LastArchiveOutcome is { Archived: true } ? "（高存活流程已收入抗灾资料馆！）" : "";
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
                 NewsAlertSeverity.Info,
-                $"🏆 终局判定：灾后求生阶段结束，共有 {aliveNow} 名人类成功活到了最后！",
+                $"🏆 终局判定：灾后求生阶段结束，共有 {aliveNow} 名人类成功活到了最后！{archiveTag}",
                 0f, Layout.SafeZoneZ));
         }
 
@@ -1100,6 +1138,17 @@ public sealed class SimulationEngine
             }
 
             npc.InSafeZone = npc.Z <= safeZoneZ;
+            if (npc.InSafeZone && !_loggedFirstSafeArrival)
+            {
+                _loggedFirstSafeArrival = true;
+                RecordTimelineStep("安全区", $"{npc.Occupation}{npc.Name}率先抵达北山避难高地");
+            }
+
+            // 城市抗灾资料馆自主研读：当 AI 自主前往或途经中心广场资料馆时，借阅历史高存活流程案例并赋能大脑
+            if (!npc.HasStudiedArchive && npc.VehicleId == null && ArchiveLibrary != null && ArchiveLibrary.Count > 0)
+            {
+                TryStudyAtArchiveLibrary(npc);
+            }
 
             if (SocialChaosLevel > 0.52f && npc.Panic > 0.72f && !npc.InSafeZone && _rng.NextDouble() < 0.0008 * SocialChaosLevel * dtSec)
             {
@@ -1204,6 +1253,11 @@ public sealed class SimulationEngine
             }
             int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, leader.X, leader.Z);
             if (kolEdge >= 0) return kolEdge;
+        }
+        else if (npc.AiTargetIntent == "library")
+        {
+            int libEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
+            if (libEdge >= 0) return libEdge;
         }
         else if (npc.AiTargetIntent == "hospital")
         {
@@ -1431,6 +1485,42 @@ public sealed class SimulationEngine
                 }
             }
         }
+    }
+
+    private void TryStudyAtArchiveLibrary(NPCAgent npc)
+    {
+        if (ArchiveLibrary == null) return;
+        float dx = npc.X - Layout.LibraryPoint.X;
+        float dz = npc.Z - Layout.LibraryPoint.Z;
+        float radius = npc.AiTargetIntent == "library" ? 38f : 26f;
+        if (dx * dx + dz * dz > radius * radius) return;
+
+        if (!ArchiveLibrary.TryBorrowStudyBrief(GetDisasterSummary(), out string title, out string brief))
+            return;
+
+        npc.HasStudiedArchive = true;
+        npc.StudiedArchiveTitle = title;
+        npc.StudiedArchiveBrief = brief;
+        npc.ArchiveStudyCount++;
+        npc.ArchiveStudyPendingAiDigest = true;
+        ArchiveStudiesThisRun++;
+
+        npc.PushMemory(ElapsedSimHours, $"走进抗灾资料馆研读《{title}》：{brief}", 0.94f);
+        RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}研读《{title}》汲取历史抗灾流程");
+
+        if (ArchiveStudiesThisRun <= 6)
+        {
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                NewsAlertSeverity.Info,
+                $"📚 自主求知：{npc.Occupation} {npc.Name} 走进城市抗灾资料馆研读《{title}》，学习历代高存活应对流程！",
+                Layout.LibraryPoint.X, Layout.LibraryPoint.Z));
+        }
+    }
+
+    private void TryFinalizeArchive()
+    {
+        if (ArchiveLibrary == null || LastArchiveOutcome != null) return;
+        LastArchiveOutcome = ArchiveLibrary.TryArchiveRun(GenerateReport(), TimelineLog);
     }
 
     private void EnforceZombieBuildingCollision()

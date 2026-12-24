@@ -737,9 +737,102 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildLandmarkMarkers(CityLayout layout)
 	{
-		// 在商业超市（橙金）与市中心医院（青白）上方各置一个醒目地标菱形柱，便于上帝视角快速识别
+		// 在商业超市（橙金）与市中心医院（青白）上方各置一个醒目地标球，便于观察者视角快速识别
 		AddLandmarkBeacon("SupermarketBeacon", layout.SupermarketPoint.X, layout.SupermarketPoint.Z, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z) + 28f, new Color(0.98f, 0.74f, 0.18f));
 		AddLandmarkBeacon("HospitalBeacon", layout.HospitalPoint.X, layout.HospitalPoint.Z, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z) + 28f, new Color(0.20f, 0.88f, 0.78f));
+
+		// 在城市中央环岛广场核心建造实体地标「📚 城市抗灾资料馆」（暖白石阶 + 蓝金穹顶主馆 + 知识灯环与顶标）
+		BuildArchiveLibraryLandmark(layout);
+	}
+
+	private void BuildArchiveLibraryLandmark(CityLayout layout)
+	{
+		float lx = layout.LibraryPoint.X;
+		float lz = layout.LibraryPoint.Z;
+		float gy = layout.SampleTerrainHeight(lx, lz);
+
+		var libRoot = new Node3D
+		{
+			Name = "ArchiveLibraryLandmark",
+			Position = new Vector3(lx, gy, lz)
+		};
+		_staticWorldRoot.AddChild(libRoot);
+
+		var marbleMat = new StandardMaterial3D { AlbedoColor = new Color(0.88f, 0.87f, 0.82f), Roughness = 0.78f };
+		var roofBlueMat = new StandardMaterial3D { AlbedoColor = new Color(0.14f, 0.34f, 0.62f), Roughness = 0.55f };
+		var goldTrimMat = new StandardMaterial3D { AlbedoColor = new Color(0.95f, 0.76f, 0.28f), Roughness = 0.35f, Metallic = 0.45f };
+
+		// 1. 圆形花岗岩广场石阶底座
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "PlazaBase",
+			Position = new Vector3(0f, 0.35f, 0f),
+			Mesh = new CylinderMesh { TopRadius = 10.2f, BottomRadius = 11.2f, Height = 0.7f, RadialSegments = 16 },
+			MaterialOverride = marbleMat
+		});
+
+		// 2. 资料馆主大厅建筑本体
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "LibraryHall",
+			Position = new Vector3(0f, 4.4f, 0f),
+			Mesh = new BoxMesh { Size = new Vector3(11.6f, 7.6f, 9.6f) },
+			MaterialOverride = marbleMat
+		});
+
+		// 3. 屋檐金边与古典穹顶
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "GoldCornice",
+			Position = new Vector3(0f, 8.4f, 0f),
+			Mesh = new BoxMesh { Size = new Vector3(12.6f, 0.65f, 10.6f) },
+			MaterialOverride = goldTrimMat
+		});
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "LibraryDome",
+			Position = new Vector3(0f, 9.2f, 0f),
+			Mesh = new SphereMesh { Radius = 4.6f, Height = 5.4f, RadialSegments = 16, Rings = 8 },
+			MaterialOverride = roofBlueMat
+		});
+
+		// 4. 正面四根古典立柱
+		float[] colX = { -4.4f, -1.6f, 1.6f, 4.4f };
+		for (int i = 0; i < colX.Length; i++)
+		{
+			libRoot.AddChild(new MeshInstance3D
+			{
+				Name = $"Pillar_{i}",
+				Position = new Vector3(colX[i], 4.4f, 5.15f),
+				Mesh = new CylinderMesh { TopRadius = 0.42f, BottomRadius = 0.48f, Height = 7.6f, RadialSegments = 10 },
+				MaterialOverride = marbleMat
+			});
+		}
+
+		// 5. 地面柔和青金色知识光环（清晰标示 AI 入馆研读范围）与顶标悬浮菱柱
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "LibraryAuraRing",
+			Position = new Vector3(0f, 0.16f, 0f),
+			Mesh = new TorusMesh { InnerRadius = 11.4f, OuterRadius = 12.1f, Rings = 28, RingSegments = 6 },
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.32f, 0.85f, 1.0f, 0.58f),
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			}
+		});
+		libRoot.AddChild(new MeshInstance3D
+		{
+			Name = "LibraryBeacon",
+			Position = new Vector3(0f, 18.5f, 0f),
+			Mesh = new PrismMesh { Size = new Vector3(3.2f, 4.6f, 3.2f) },
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.45f, 0.86f, 1.0f),
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			}
+		});
 	}
 
 	private void AddLandmarkBeacon(string name, float x, float z, float y, Color color)
