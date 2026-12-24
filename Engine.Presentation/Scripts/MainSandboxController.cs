@@ -594,16 +594,24 @@ public partial class MainSandboxController : Node3D
 		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.68f, 0.88f, 1.0f));
 		leftBox.AddChild(_lblLlmStats);
 
-		// 右侧 KOL 势力榜 + NPC 透视面板（右上角自适应锚定 + PanelContainer 自动贴合内容不溢框）
+		// 右侧 KOL 势力榜 + 可滚动 NPC 透视面板（全高自适应锚定 + ClipContents，彻底杜绝内容冲出屏幕底部）
 		var rightPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
+		rightPanel.ClipContents = true;
 		rightPanel.AnchorLeft = 1f;
 		rightPanel.AnchorRight = 1f;
-		rightPanel.OffsetLeft = -392f;
+		rightPanel.AnchorTop = 0f;
+		rightPanel.AnchorBottom = 1f;
+		rightPanel.OffsetLeft = -402f;
 		rightPanel.OffsetRight = -12f;
 		rightPanel.OffsetTop = 10f;
-		rightPanel.CustomMinimumSize = new Vector2(380, 0);
+		rightPanel.OffsetBottom = -10f;
+		rightPanel.CustomMinimumSize = new Vector2(390, 0);
 		canvas.AddChild(rightPanel);
-		var rightBox = new VBoxContainer { CustomMinimumSize = new Vector2(356, 0) };
+		var rightBox = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
 		rightBox.AddThemeConstantOverride("separation", 6);
 		rightPanel.AddChild(rightBox);
 
@@ -642,7 +650,7 @@ public partial class MainSandboxController : Node3D
 		// 可滚动 KOL 排行榜容器：支持展示全城全部活跃 KOL（12+ 人顺滑滚轮翻阅，点击即定位）
 		var kolScroll = new ScrollContainer
 		{
-			CustomMinimumSize = new Vector2(356, 172),
+			CustomMinimumSize = new Vector2(356, 136),
 			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
 		};
 		rightBox.AddChild(kolScroll);
@@ -669,9 +677,24 @@ public partial class MainSandboxController : Node3D
 			kolListBox.AddChild(btn);
 		}
 
-		_lblNpcDetail = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(352, 0) };
+		rightBox.AddChild(new HSeparator());
+
+		// 可滚动 NPC 详细档案与记忆阅读区（占满右侧面板剩余高度，任何字号缩放下都能顺滑滚动看全所有记忆！）
+		var detailScroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		rightBox.AddChild(detailScroll);
+
+		_lblNpcDetail = new Label
+		{
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
 		_lblNpcDetail.AddThemeFontSizeOverride("font_size", 13);
-		rightBox.AddChild(_lblNpcDetail);
+		detailScroll.AddChild(_lblNpcDetail);
 
 		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
 		BuildLiveChatFeed(canvas, hudTheme);
@@ -1729,7 +1752,7 @@ public partial class MainSandboxController : Node3D
 		{
 			var n = _engine.Agents[_selectedNpcId];
 			string mem = n.Memories.Count > 0
-				? string.Join("\n", n.Memories.Take(3).Select(m => $"• [{m.SimHour:F1}h] {m.Summary}"))
+				? string.Join("\n", n.Memories.Take(6).Select(m => $"• [{m.SimHour:F1}h] {m.Summary}"))
 				: "• 暂无重大记忆";
 
 			string kolStatus;

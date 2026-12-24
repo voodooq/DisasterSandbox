@@ -68,17 +68,20 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_vfxManager = new DisasterVfxManager { Name = "DisasterVfxManager" };
 		AddChild(_vfxManager);
 
-		// 4. 意见领袖（KOL）3D 头顶旋转皇冠信标与脚底影响范围光环（按思想阵营着色）
+		// 4. 意见领袖（KOL）3D 头顶旋转皇冠信标与脚底影响范围光环（按思想阵营着色，关闭投射阴影防止地面穿帮黑影）
 		var beaconMesh = new PrismMesh { Size = new Vector3(1.5f, 2.2f, 1.5f) };
 		_kolBeaconMmi = CreatePool(this, "KolBeacons", beaconMesh, 32, useInstanceColor: true, unshaded: true);
+		_kolBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
 		var auraMesh = new TorusMesh { InnerRadius = 0.92f, OuterRadius = 1.0f, Rings = 24, RingSegments = 6 };
 		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.42f);
+		_kolAuraMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
-		// 5. 选中 NPC 的高亮光环
+		// 5. 选中 NPC 的高亮光环（关闭阴影）
 		_selectionRing = new MeshInstance3D
 		{
 			Name = "SelectionRing",
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
 			Mesh = new TorusMesh { InnerRadius = 1.2f, OuterRadius = 1.75f, Rings = 16, RingSegments = 8 },
 			MaterialOverride = new StandardMaterial3D
 			{
@@ -737,11 +740,11 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildLandmarkMarkers(CityLayout layout)
 	{
-		// 在商业超市（橙金）与市中心医院（青白）上方各置一个醒目地标球，便于观察者视角快速识别
-		AddLandmarkBeacon("SupermarketBeacon", layout.SupermarketPoint.X, layout.SupermarketPoint.Z, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z) + 28f, new Color(0.98f, 0.74f, 0.18f));
-		AddLandmarkBeacon("HospitalBeacon", layout.HospitalPoint.X, layout.HospitalPoint.Z, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z) + 28f, new Color(0.20f, 0.88f, 0.78f));
+		// 商业超市（暖金）与市中心医院（青绿）：改为无阴影贴地微光环，彻底移除悬空大球与突兀黑影
+		AddGroundLandmarkRing("SupermarketGroundRing", layout.SupermarketPoint.X, layout.SupermarketPoint.Z, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z) + 0.14f, new Color(0.98f, 0.76f, 0.22f, 0.55f));
+		AddGroundLandmarkRing("HospitalGroundRing", layout.HospitalPoint.X, layout.HospitalPoint.Z, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z) + 0.14f, new Color(0.22f, 0.90f, 0.78f, 0.55f));
 
-		// 在城市中央环岛广场核心建造实体地标「📚 城市抗灾资料馆」（暖白石阶 + 蓝金穹顶主馆 + 知识灯环与顶标）
+		// 在城市中央环岛广场核心建造实体地标「📚 城市抗灾资料馆」（暖白石阶 + 蓝金穹顶主馆 + 无阴影知识灯环）
 		BuildArchiveLibraryLandmark(layout);
 	}
 
@@ -809,10 +812,11 @@ public partial class WorldAndTrafficRenderer : Node3D
 			});
 		}
 
-		// 5. 地面柔和青金色知识光环（清晰标示 AI 入馆研读范围）与顶标悬浮菱柱
+		// 5. 地面柔和青金色知识光环（清晰标示 AI 入馆研读范围，关闭阴影防止穿帮黑影）
 		libRoot.AddChild(new MeshInstance3D
 		{
 			Name = "LibraryAuraRing",
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
 			Position = new Vector3(0f, 0.16f, 0f),
 			Mesh = new TorusMesh { InnerRadius = 11.4f, OuterRadius = 12.1f, Rings = 28, RingSegments = 6 },
 			MaterialOverride = new StandardMaterial3D
@@ -822,33 +826,24 @@ public partial class WorldAndTrafficRenderer : Node3D
 				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
 			}
 		});
-		libRoot.AddChild(new MeshInstance3D
-		{
-			Name = "LibraryBeacon",
-			Position = new Vector3(0f, 18.5f, 0f),
-			Mesh = new PrismMesh { Size = new Vector3(3.2f, 4.6f, 3.2f) },
-			MaterialOverride = new StandardMaterial3D
-			{
-				AlbedoColor = new Color(0.45f, 0.86f, 1.0f),
-				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
-			}
-		});
 	}
 
-	private void AddLandmarkBeacon(string name, float x, float z, float y, Color color)
+	private void AddGroundLandmarkRing(string name, float x, float z, float y, Color color)
 	{
-		var beacon = new MeshInstance3D
+		var ring = new MeshInstance3D
 		{
 			Name = name,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
 			Position = new Vector3(x, y, z),
-			Mesh = new SphereMesh { Radius = 2.4f, RadialSegments = 10, Rings = 6 },
+			Mesh = new TorusMesh { InnerRadius = 5.4f, OuterRadius = 6.0f, Rings = 24, RingSegments = 6 },
 			MaterialOverride = new StandardMaterial3D
 			{
 				AlbedoColor = color,
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
 			}
 		};
-		_staticWorldRoot.AddChild(beacon);
+		_staticWorldRoot.AddChild(ring);
 	}
 
 	public void SyncDynamicWorld(SimulationEngine engine, int selectedNpcId, float deltaSec)
