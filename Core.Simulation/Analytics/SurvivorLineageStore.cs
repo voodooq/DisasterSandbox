@@ -32,6 +32,10 @@ public sealed class VeteranSurvivorRecord
     /// 保留给下一轮 AI 大脑的前世核心生存记忆（最多 3 条滚动压缩，确保不膨胀 8K 上下文）
     /// </summary>
     public List<string> CarryoverMemories { get; set; } = new();
+    /// <summary>
+    /// 保留给下一轮的个人抗灾学习心得（硬上限 2 条，复生后即可直接运用或传授给新人）
+    /// </summary>
+    public List<string> PersonalInsights { get; set; } = new();
 
     public AgentTraits ToTraits() => new()
     {
@@ -422,13 +426,24 @@ public sealed class SurvivorLineageStore
                 carry.Add(agent.VeteranLessons[i]);
         }
 
-        // 若还有空位，补充一条本轮最刻骨铭心的个人记忆（如自造工具或避险顿悟）
-        if (carry.Count < MaxCarryoverMemoriesPerVeteran && agent.Memories.Count > 0)
+        // 若还有空位，优先封存本轮提炼出的个人学习心得，其次补充一条刻骨铭心的个人记忆
+        if (carry.Count < MaxCarryoverMemoriesPerVeteran && agent.PersonalInsights.Count > 0)
+        {
+            string topIns = agent.PersonalInsights[0];
+            if (topIns.Length > 34) topIns = topIns[..34];
+            carry.Add($"[心得] {topIns}");
+        }
+        else if (carry.Count < MaxCarryoverMemoriesPerVeteran && agent.Memories.Count > 0)
         {
             string topMem = agent.Memories[0].Summary;
             if (topMem.Length > 34) topMem = topMem[..34];
             carry.Add($"[亲历] {topMem}");
         }
+
+        var insightsCopy = agent.PersonalInsights
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Take(2)
+            .ToList();
 
         var disasters = new List<string>(4);
         if (!string.IsNullOrWhiteSpace(disaster)) disasters.Add(disaster);
@@ -454,7 +469,8 @@ public sealed class SurvivorLineageStore
             BestToolHint = toolHint,
             LastSurvivalStyle = style,
             SurvivedDisasters = disasters,
-            CarryoverMemories = carry
+            CarryoverMemories = carry,
+            PersonalInsights = insightsCopy
         };
     }
 

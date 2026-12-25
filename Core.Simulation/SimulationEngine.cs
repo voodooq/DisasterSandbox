@@ -68,6 +68,7 @@ public sealed class SimulationEngine
     public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
+    public int KnowledgeTeachingsThisRun { get; private set; }
     /// <summary>
     /// 供表现层底部互动广场实时消费的事件队列（含 NPC 死因、争斗、抢粮、结盟、站队与造物）
     /// </summary>
@@ -571,6 +572,11 @@ public sealed class SimulationEngine
                 }
                 // 将最近一条前世生死记忆写入本轮初始记忆，便于观察者面板直观查阅与 AI 自然回忆
                 npc.PushMemory(0f, $"[前世记忆·已活{vet.SurvivedRounds}轮] {vet.CarryoverMemories[0]}", 0.92f);
+            }
+            if (vet != null && vet.PersonalInsights != null && vet.PersonalInsights.Count > 0)
+            {
+                for (int k = vet.PersonalInsights.Count - 1; k >= 0; k--)
+                    npc.PushPersonalInsight(vet.PersonalInsights[k]);
             }
 
             list.Add(npc);
@@ -1424,8 +1430,11 @@ public sealed class SimulationEngine
                 RecordTimelineStep("安全区", $"{npc.Occupation}{npc.Name}率先抵达北山避难高地");
             }
 
-            // 城市抗灾资料馆自主研读：当 AI 自主前往或途经中心广场资料馆时，借阅历史高存活流程案例并赋能大脑
-            if (!npc.HasStudiedArchive && npc.VehicleId == null && ArchiveLibrary != null && ArchiveLibrary.Count > 0)
+            // 城市抗灾资料馆自主研读：尚未入馆的市民途经/前往资料馆，或 AI 主动选了新卷号前往资料馆时按索引借阅
+            if (npc.VehicleId == null && ArchiveLibrary != null && ArchiveLibrary.Count > 0 &&
+                (!npc.HasStudiedArchive ||
+                 (!string.IsNullOrWhiteSpace(npc.RequestedStudyCaseCode) &&
+                  !string.Equals(npc.RequestedStudyCaseCode, npc.StudiedArchiveCode, StringComparison.OrdinalIgnoreCase))))
             {
                 TryStudyAtArchiveLibrary(npc);
             }
@@ -1695,52 +1704,81 @@ public sealed class SimulationEngine
     }
 
     /// <summary>
-    /// 面对面线索互通：当两位存活 NPC 靠近 18m 内（尤其是 AI 专门执行 goto_npc 寻访同行时），自动交换彼此掌握的私有灾难碎片线索！
+    /// 面对面交流网（18m 半径）：
+    /// 1) 交换彼此掌握的私有灾难碎片线索（仅当本局存在未解隐藏危机时）；
+    /// 2) 面对面传授已内化的个人学习心得给非敌对同伴，在全城自发形成知识传播网！
     /// </summary>
     private void StepFaceToFaceExchanges(float dtSec)
     {
-        if (CrisisPlan == null || CrisisPlan.IsFullySolved) return;
         _faceToFaceTimerSec += dtSec;
         if (_faceToFaceTimerSec < 2.5f) return;
         _faceToFaceTimerSec = 0f;
 
+        bool canExchangeClues = CrisisPlan != null && !CrisisPlan.IsFullySolved;
+
         for (int i = 0; i < Agents.Count; i++)
         {
             var a = Agents[i];
-            if (!a.IsAlive || a.VehicleId != null || a.KnownClues.Count == 0) continue;
+            if (!a.IsAlive || a.VehicleId != null) continue;
+
+            bool hasClue = canExchangeClues && a.KnownClues.Count > 0;
+            bool canTeachInsight = a.PersonalInsights.Count > 0
+                                   && a.CurrentAction != ActionType.LootSupplies
+                                   && (ElapsedSimHours - a.LastFaceTeachSimHour >= 1.2f);
+            if (!hasClue && !canTeachInsight) continue;
 
             _spatial.QueryRadius(a, 18f, _neighborBuf);
+            bool exchangedClueThisNpc = false;
+            bool taughtInsightThisNpc = false;
+
             for (int j = 0; j < _neighborBuf.Count; j++)
             {
                 var b = _neighborBuf[j];
                 if (!b.IsAlive || b.Id == a.Id || b.VehicleId != null) continue;
 
-                // 寻找 a 知道但 b 尚不知道的新线索
-                string? newClue = null;
-                for (int c = 0; c < a.KnownClues.Count; c++)
+                // 1) 面对面交换危机碎片线索
+                if (hasClue && !exchangedClueThisNpc)
                 {
-                    if (!b.KnownClues.Contains(a.KnownClues[c]))
+                    string? newClue = null;
+                    for (int c = 0; c < a.KnownClues.Count; c++)
                     {
-                        newClue = a.KnownClues[c];
-                        break;
+                        if (!b.KnownClues.Contains(a.KnownClues[c]))
+                        {
+                            newClue = a.KnownClues[c];
+                            break;
+                        }
+                    }
+                    if (newClue != null)
+                    {
+                        b.KnownClues.Add(newClue);
+                        if (b.KnownClues.Count > 6) b.KnownClues.RemoveAt(0);
+                        a.LastMetNpcId = b.Id; a.LastMetSimHour = ElapsedSimHours;
+                        b.LastMetNpcId = a.Id; b.LastMetSimHour = ElapsedSimHours;
+                        CrisisPlan!.TryAddPublicClue(newClue);
+
+                        a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
+                        b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
+                        PushWorldFeedEvent(
+                            WorldFeedKind.Alliance,
+                            "ally_shake",
+                            $"🔎 线索互通：{a.Occupation}{a.Name} 与 {b.Occupation}{b.Name} 会面交换了灾情线索！",
+                            a.Id, a.X, a.Z);
+                        exchangedClueThisNpc = true;
                     }
                 }
-                if (newClue == null) continue;
 
-                b.KnownClues.Add(newClue);
-                if (b.KnownClues.Count > 6) b.KnownClues.RemoveAt(0);
-                a.LastMetNpcId = b.Id; a.LastMetSimHour = ElapsedSimHours;
-                b.LastMetNpcId = a.Id; b.LastMetSimHour = ElapsedSimHours;
-                CrisisPlan.TryAddPublicClue(newClue);
+                // 2) 面对面传授个人学习心得（排除正在暴力掠夺者）
+                if (canTeachInsight && !taughtInsightThisNpc && b.CurrentAction != ActionType.LootSupplies)
+                {
+                    if (ApplyKnowledgeTeaching(a, b, customInsight: null, viaFaceToFace: true))
+                    {
+                        a.LastFaceTeachSimHour = ElapsedSimHours;
+                        taughtInsightThisNpc = true;
+                    }
+                }
 
-                a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
-                b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
-                PushWorldFeedEvent(
-                    WorldFeedKind.Alliance,
-                    "ally_shake",
-                    $"🔎 线索互通：{a.Occupation}{a.Name} 与 {b.Occupation}{b.Name} 会面交换了灾情线索！",
-                    a.Id, a.X, a.Z);
-                break;
+                if ((!hasClue || exchangedClueThisNpc) && (!canTeachInsight || taughtInsightThisNpc))
+                    break;
             }
         }
     }
@@ -1937,39 +1975,116 @@ public sealed class SimulationEngine
         }
     }
 
-    private void TryStudyAtArchiveLibrary(NPCAgent npc)
+    /// <summary>
+    /// 按 AI 自选索引码（或最佳匹配）在抗灾资料馆借阅一卷案例，放入一次性待消化槽位 PendingArchiveDigestText
+    /// </summary>
+    public bool TryStudyAtArchiveLibrary(NPCAgent npc, bool bypassDistanceCheck = false)
     {
-        if (ArchiveLibrary == null) return;
-        float dx = npc.X - Layout.LibraryPoint.X;
-        float dz = npc.Z - Layout.LibraryPoint.Z;
-        float radius = npc.AiTargetIntent == "library" ? 38f : 26f;
-        if (dx * dx + dz * dz > radius * radius) return;
+        if (ArchiveLibrary == null || !npc.IsAlive) return false;
+        if (!bypassDistanceCheck)
+        {
+            float dx = npc.X - Layout.LibraryPoint.X;
+            float dz = npc.Z - Layout.LibraryPoint.Z;
+            bool explicitlyHeadingLibrary = npc.AiTargetIntent == "library"
+                || (npc.MovePlan is { Mode: MoveMode.GotoLandmark } mp && mp.Landmark.Equals("library", StringComparison.OrdinalIgnoreCase));
+            float radius = explicitlyHeadingLibrary ? 42f : 26f;
+            if (dx * dx + dz * dz > radius * radius) return false;
+        }
 
-        if (!ArchiveLibrary.TryBorrowStudyBrief(GetDisasterSummary(), out string title, out string brief))
-            return;
+        string requestedCode = npc.RequestedStudyCaseCode;
+        if (!ArchiveLibrary.TryBorrowCaseByCode(requestedCode, GetDisasterSummary(), out string code, out string title, out string brief))
+            return false;
 
         npc.HasStudiedArchive = true;
+        npc.StudiedArchiveCode = code;
         npc.StudiedArchiveTitle = title;
         npc.StudiedArchiveBrief = brief;
+        npc.PendingArchiveDigestText = brief;
+        npc.RequestedStudyCaseCode = string.Empty;
         npc.ArchiveStudyCount++;
         npc.ArchiveStudyPendingAiDigest = true;
         ArchiveStudiesThisRun++;
 
-        npc.PushMemory(ElapsedSimHours, $"走进抗灾资料馆研读《{title}》：{brief}", 0.94f);
-        RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}研读《{title}》汲取历史抗灾流程");
+        // 仅在记忆栏写极简借阅记录，绝不把整卷原文复制进 Memories 防止二次撑大上下文！
+        npc.PushMemory(ElapsedSimHours, $"在抗灾资料馆借阅[{code}]《{title}》准备消化心得", 0.92f);
+        RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}借阅[{code}]《{title}》汲取历史抗灾流程");
         PushWorldFeedEvent(
             WorldFeedKind.Milestone,
             "craft_idea",
-            $"📚 进馆研读：{npc.Occupation}{npc.Name} 研读《{title}》学习前代高存活经验",
+            $"📚 进馆选读：{npc.Occupation}{npc.Name} 借阅[{code}]《{title}》研读前代经验",
             npc.Id, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
 
         if (ArchiveStudiesThisRun <= 6)
         {
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
                 NewsAlertSeverity.Info,
-                $"📚 自主求知：{npc.Occupation} {npc.Name} 走进城市抗灾资料馆研读《{title}》，学习历代高存活应对流程！",
+                $"📚 自主选学：{npc.Occupation} {npc.Name} 前往抗灾资料馆调阅 [{code}]《{title}》，准备提炼个人心得！",
                 Layout.LibraryPoint.X, Layout.LibraryPoint.Z));
         }
+        return true;
+    }
+
+    /// <summary>
+    /// 将 AI 读完某卷资料后提炼出的「个人学习心得」正式内化，并立刻清空 PendingArchiveDigestText 卸卷释放上下文！
+    /// </summary>
+    public bool ApplyNpcStudyInsight(NPCAgent npc, string? insight)
+    {
+        if (!npc.IsAlive) return false;
+
+        string sourceCode = string.IsNullOrWhiteSpace(npc.StudiedArchiveCode) ? "馆藏" : npc.StudiedArchiveCode;
+        // 无论是否产出新心得，只要经历过本次消化思考就立即卸下原卷正文，确保 O(1) 上下文绝不滞留膨胀！
+        npc.PendingArchiveDigestText = string.Empty;
+        npc.ArchiveStudyPendingAiDigest = false;
+
+        if (string.IsNullOrWhiteSpace(insight)) return false;
+        string clean = insight.Trim();
+        if (clean.Length > 36) clean = clean[..36];
+
+        if (!npc.PushPersonalInsight(clean)) return false;
+
+        npc.PushMemory(ElapsedSimHours, $"[学习心得·{sourceCode}] {clean}", 0.94f);
+        PushWorldFeedEvent(
+            WorldFeedKind.Milestone,
+            "craft_idea",
+            $"💡 研读心得：{npc.Occupation}{npc.Name} 消化[{sourceCode}]悟出：「{clean}」",
+            npc.Id, npc.X, npc.Z);
+        return true;
+    }
+
+    /// <summary>
+    /// 知识传授网络：老师将自己消化出的抗灾学习心得传授给另一位同伴（支持 AI 主动 teachNpcId 指定或街头 18m 面对面自动传授）
+    /// </summary>
+    public bool ApplyKnowledgeTeaching(NPCAgent teacher, NPCAgent student, string? customInsight = null, bool viaFaceToFace = false)
+    {
+        if (!teacher.IsAlive || !student.IsAlive || teacher.Id == student.Id) return false;
+
+        string rawInsight = !string.IsNullOrWhiteSpace(customInsight)
+            ? customInsight.Trim()
+            : (teacher.PersonalInsights.Count > 0 ? teacher.PersonalInsights[0] : string.Empty);
+        if (string.IsNullOrWhiteSpace(rawInsight)) return false;
+
+        if (rawInsight.Length > 36) rawInsight = rawInsight[..36];
+
+        // 若学员尚未掌握此条心得，正式录入其 PersonalInsights（硬上限 2 条）
+        if (!student.PushPersonalInsight(rawInsight))
+            return false;
+
+        teacher.TimesTaughtOthers++;
+        KnowledgeTeachingsThisRun++;
+
+        string modeTag = viaFaceToFace ? "街头面授" : "主动传授";
+        teacher.PushMemory(ElapsedSimHours, $"向 {student.Occupation}{student.Name} {modeTag}了抗灾心得", 0.84f);
+        student.PushMemory(ElapsedSimHours, $"向 {teacher.Occupation}{teacher.Name} 学到心得：「{rawInsight}」", 0.92f);
+
+        if (KnowledgeTeachingsThisRun <= 8)
+            RecordTimelineStep("知识传授", $"{teacher.Occupation}{teacher.Name}向{student.Occupation}{student.Name}传授心得「{rawInsight}」");
+
+        PushWorldFeedEvent(
+            WorldFeedKind.Alliance,
+            "craft_idea",
+            $"🎓 知识传授：{teacher.Occupation}{teacher.Name} 向 {student.Occupation}{student.Name} 传授心得：「{rawInsight}」",
+            teacher.Id, teacher.X, teacher.Z);
+        return true;
     }
 
     private void TryFinalizeArchive()

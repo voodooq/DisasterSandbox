@@ -1433,7 +1433,8 @@ public partial class MainSandboxController : Node3D
 
 		var cases = _archiveLibrary.GetAllCasesSnapshot();
 		int studiedNow = _engine?.ArchiveStudiesThisRun ?? 0;
-		_lblLibrarySubtitle.Text = $"跨局持久馆藏：{cases.Count} 卷（每类灾难优胜劣汰保留最高存活 Top 3） | 本局已有 {studiedNow} 位 AI 自主进馆研读 | 存档：DisasterArchiveLibrary.json";
+		int taughtNow = _engine?.KnowledgeTeachingsThisRun ?? 0;
+		_lblLibrarySubtitle.Text = $"两级索引馆藏：{cases.Count}/{DisasterArchiveLibrary.MaxTotalCases} 卷（每类保留 Top {DisasterArchiveLibrary.MaxCasesPerDisaster} · 向 AI 仅发 O(1) 轻量目录永不爆 8K） | 本局进馆 {studiedNow} 人 · 知识传授 {taughtNow} 次";
 
 		foreach (Node child in _libraryCasesBox.GetChildren())
 			child.QueueFree();
@@ -1468,7 +1469,10 @@ public partial class MainSandboxController : Node3D
 				});
 
 				var sb = new StringBuilder();
-				sb.AppendLine($"📜 卷 #{i + 1}：《{c.Title}》  |  存活 {c.Survivors}/{c.TotalPopulation} ({c.SurvivalRatePercent:F1}%)  |  安全区 {c.SafeZoneSurvivors}人  |  已被 AI 借阅学习 {c.TimesStudiedByAi} 次");
+				string codeBadge = string.IsNullOrWhiteSpace(c.IndexCode) ? $"#{i + 1}" : c.IndexCode;
+				sb.AppendLine($"📜 索引 [{codeBadge}]：《{c.Title}》  |  存活 {c.Survivors}/{c.TotalPopulation} ({c.SurvivalRatePercent:F1}%)  |  安全区 {c.SafeZoneSurvivors}人  |  AI 借阅 {c.TimesStudiedByAi} 次");
+				if (c.IndexTags != null && c.IndexTags.Count > 0)
+					sb.AppendLine($"• 🏷️ 目录索引标签：{string.Join(" / ", c.IndexTags)}");
 				if (!string.IsNullOrWhiteSpace(c.StrategyComparison))
 					sb.AppendLine($"• 路线对比：{c.StrategyComparison}  |  胜出势力：{c.WinningFactionSummary}");
 				if (c.EffectiveTools.Count > 0)
@@ -2248,9 +2252,18 @@ public partial class MainSandboxController : Node3D
 			string toolLine = n.EquippedTool != null
 				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
 				: string.Empty;
+			string studyBadge = !string.IsNullOrWhiteSpace(n.StudiedArchiveCode) ? $"[{n.StudiedArchiveCode}] " : string.Empty;
+			string digestTag = !string.IsNullOrWhiteSpace(n.PendingArchiveDigestText) ? " (⏳正在消化卸卷)" : string.Empty;
 			string studyLine = n.HasStudiedArchive
-				? $"📚 资料馆研读: 已学习《{n.StudiedArchiveTitle}》\n"
-				: (_archiveLibrary.Count > 0 ? "📚 资料馆研读: 尚未进馆查阅\n" : string.Empty);
+				? $"📚 资料馆选读: {studyBadge}《{n.StudiedArchiveTitle}》{digestTag}\n"
+				: (_archiveLibrary.Count > 0 ? $"📚 资料馆索引: 可自选查阅 ({_archiveLibrary.Count}卷)\n" : string.Empty);
+			string insightLine = string.Empty;
+			if (n.PersonalInsights.Count > 0)
+			{
+				string teachTag = n.TimesTaughtOthers > 0 ? $" | 🎓已传授:{n.TimesTaughtOthers}次" : string.Empty;
+				insightLine = $"💡 个人学习心得 ({n.PersonalInsights.Count}/2{teachTag}):\n" +
+					string.Join("\n", n.PersonalInsights.Select(ins => $"  · {ins}")) + "\n";
+			}
 			string vetBadge = n.SurvivedGenerations > 0
 				? $" [🏅第{n.SurvivedGenerations + 1}世老兵·已活{n.SurvivedGenerations}轮]"
 				: " [🌱本轮新人]";
@@ -2264,6 +2277,7 @@ public partial class MainSandboxController : Node3D
 				personaLine +
 				vetMemLine +
 				studyLine +
+				insightLine +
 				clueStatusLine +
 				vehicleLine +
 				toolLine +

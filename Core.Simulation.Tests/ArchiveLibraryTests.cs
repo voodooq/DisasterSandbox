@@ -75,7 +75,7 @@ public sealed class ArchiveLibraryTests
     }
 
     [Fact]
-    public void DisasterArchiveLibrary_KeepsTop3HighSurvivalCases_AndPersistsToJson()
+    public void DisasterArchiveLibrary_KeepsTop5HighSurvivalCases_AndPersistsToJson()
     {
         string tempPath = Path.Combine(Path.GetTempPath(), $"disaster_archive_test_{Guid.NewGuid():N}.json");
         try
@@ -88,25 +88,30 @@ public sealed class ArchiveLibraryTests
                 new() { SimHour = 22f, RemainingCountdownHours = 6f, Category = "总撤离", Summary = "KOL下令全阵营提前北撤" }
             };
 
-            // 连续归档 4 局同类灾难（存活率 32% / 56% / 78% / 20%），最终只保留 Top 3 (78%, 56%, 32%)
+            // 连续归档 6 局同类灾难（存活率 32% / 44% / 56% / 64% / 78% / 20%），最终只保留 Top 5
             Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1001, 16), steps).Archived); // 32%
-            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1002, 28), steps).Archived); // 56%
-            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1003, 39), steps).Archived); // 78%
-            Assert.False(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1004, 10), steps).Archived); // 20% 低于现有 Top 3
+            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1002, 22), steps).Archived); // 44%
+            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1003, 28), steps).Archived); // 56%
+            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1004, 32), steps).Archived); // 64%
+            Assert.True(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1005, 39), steps).Archived); // 78%
+            Assert.False(lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1006, 10), steps).Archived); // 20% 低于现有 Top 5
 
             // 再来一局 86% 新纪录，应挤掉 32% 旧卷
-            var topRes = lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1005, 43), steps);
+            var topRes = lib.TryArchiveRun(MakeReport("僵尸潮爆发", 1007, 43), steps);
             Assert.True(topRes.Archived);
-            Assert.Equal(3, lib.Count);
+            Assert.Equal(5, lib.Count);
 
-            // 从磁盘重载验证持久化完好且降序排列
+            // 从磁盘重载验证持久化完好且每卷拥有唯一短索引码与关键词标签
             var reloaded = DisasterArchiveLibrary.LoadOrCreate(tempPath);
             var all = reloaded.GetAllCasesSnapshot();
-            Assert.Equal(3, all.Count);
+            Assert.Equal(5, all.Count);
             Assert.Equal(86.0f, all[0].SurvivalRatePercent, precision: 1);
             Assert.Equal(78.0f, all[1].SurvivalRatePercent, precision: 1);
-            Assert.Equal(56.0f, all[2].SurvivalRatePercent, precision: 1);
+            Assert.Equal(64.0f, all[2].SurvivalRatePercent, precision: 1);
             Assert.Equal(3, all[0].TimelineSteps.Count);
+            Assert.All(all, c => Assert.StartsWith("C", c.IndexCode));
+            Assert.All(all, c => Assert.NotEmpty(c.IndexTags));
+            Assert.Equal(5, all.Select(c => c.IndexCode).Distinct().Count());
 
             // 验证目录提示与借阅研读笔记
             string? catalogHint = reloaded.GetCatalogHintForDisaster("僵尸潮爆发");
@@ -358,5 +363,219 @@ public sealed class ArchiveLibraryTests
         Assert.Contains("recentEvents", userPrompt);
         Assert.Contains("战争轰炸/流弹", userPrompt);
         Assert.Contains("抢粮冲突", userPrompt);
+    }
+
+    private sealed class StreamCaptureHandler : HttpMessageHandler
+    {
+        public List<string> Bodies { get; } = new();
+        private readonly string _replyJson;
+
+        public StreamCaptureHandler(string replyJson) => _replyJson = replyJson;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content != null)
+                Bodies.Add(await request.Content.ReadAsStringAsync(cancellationToken));
+
+            string sse = "data: " + JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { delta = new { content = _replyJson } } }
+            }) + "\n\ndata: [DONE]\n\n";
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            };
+        }
+    }
+
+    [Fact]
+    public void DisasterArchiveLibrary_BuildCompactIndexForAi_IsBoundedO1_AndSupportsBorrowByCode()
+    {
+        var lib = new DisasterArchiveLibrary();
+        var steps = new[] { new ArchiveTimelineStep { SimHour = 2f, RemainingCountdownHours = 22f, Category = "总撤离", Summary = "提前分工撤离" } };
+
+        // 连续归档 12 卷跨 4 类灾难，模拟多轮演化后馆藏不断增长
+        string[] disasters = { "僵尸潮爆发", "城市特大火灾", "战争与城区轰炸", "未知致命瘟疫" };
+        for (int d = 0; d < disasters.Length; d++)
+        {
+            for (int r = 0; r < 3; r++)
+                lib.TryArchiveRun(MakeReport(disasters[d], 2000 + d * 10 + r, 20 + r * 10 + d), steps);
+        }
+        Assert.Equal(12, lib.Count);
+
+        // 无论馆藏多少卷，发给 AI 的目录索引始终硬上限 <= 6 条（O(1) 恒定上下文！）
+        var idx = lib.BuildCompactIndexForAi("战争与城区轰炸", maxEntries: 6);
+        Assert.Equal(6, idx.Count);
+        Assert.Contains(idx, e => e.Disaster.Contains("战争"));
+        Assert.All(idx, e => Assert.StartsWith("C", e.Code));
+        Assert.All(idx, e => Assert.False(string.IsNullOrWhiteSpace(e.Tags)));
+
+        // 验证 AI 指定某卷短编号（非默认第一卷）时可精准调阅对应那卷！
+        var targetEntry = idx[^1];
+        Assert.True(lib.TryBorrowCaseByCode(targetEntry.Code, "战争与城区轰炸", out string gotCode, out string gotTitle, out string gotBrief));
+        Assert.Equal(targetEntry.Code, gotCode);
+        Assert.Contains(targetEntry.Disaster, gotTitle);
+        Assert.NotEmpty(gotBrief);
+    }
+
+    [Fact]
+    public void SimulationEngine_StudyInsightDigestUnloadsPendingText_AndTeachesPeersFaceToFace()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 909, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        var lib = new DisasterArchiveLibrary();
+        lib.TryArchiveRun(MakeReport("城市特大火灾", 3101, 38), new[] { new ArchiveTimelineStep { SimHour = 4f, RemainingCountdownHours = 20f, Category = "工具发明", Summary = "自制干粉灭火器开路" } });
+        lib.TryArchiveRun(MakeReport("僵尸潮爆发", 3102, 42), new[] { new ArchiveTimelineStep { SimHour = 5f, RemainingCountdownHours = 19f, Category = "总撤离", Summary = "车队抱团北撤" } });
+        engine.ArchiveLibrary = lib;
+
+        var teacher = engine.Agents[0];
+        var student = engine.Agents[1];
+        teacher.VehicleId = null;
+        student.VehicleId = null;
+        teacher.CurrentAction = ActionType.FortifyShelter;
+        student.CurrentAction = ActionType.FortifyShelter;
+
+        // 1. AI 自主指定借阅 C2（僵尸潮爆发 84% 卷宗）
+        teacher.RequestedStudyCaseCode = "C2";
+        teacher.X = engine.Layout.LibraryPoint.X + 4f;
+        teacher.Z = engine.Layout.LibraryPoint.Z + 4f;
+        Assert.True(engine.TryStudyAtArchiveLibrary(teacher));
+        Assert.Equal("C2", teacher.StudiedArchiveCode);
+        Assert.False(string.IsNullOrWhiteSpace(teacher.PendingArchiveDigestText));
+
+        // 2. 消化提炼出个人心得后，原卷 PendingArchiveDigestText 立即清空卸卷！
+        Assert.True(engine.ApplyNpcStudyInsight(teacher, "别单干，提前造防护工具并组队沿无火支路北撤！"));
+        Assert.Equal(string.Empty, teacher.PendingArchiveDigestText);
+        Assert.Single(teacher.PersonalInsights);
+        Assert.Contains("别单干", teacher.PersonalInsights[0]);
+
+        // 3. 两人相距 5m 内，推进 3 秒触发面对面知识传授网！
+        for (int s = 0; s < 6; s++)
+        {
+            student.X = teacher.X + 4f;
+            student.Z = teacher.Z + 3f;
+            engine.Step(0.5f);
+        }
+
+        Assert.Single(student.PersonalInsights);
+        Assert.Contains("别单干", student.PersonalInsights[0]);
+        Assert.True(teacher.TimesTaughtOthers >= 1);
+        Assert.True(engine.KnowledgeTeachingsThisRun >= 1);
+        Assert.Contains(engine.RecentWorldEvents, e => e.Text.Contains("知识传授"));
+    }
+
+    [Fact]
+    public async Task DualTrackLLMClient_StreamingInjectsCompactArchiveIndex_ReadingCaseOnce_AndParsesStudyTeachFields()
+    {
+        string mockReply = "{\"id\":0,\"monologue\":\"读完C1悟出必须先造防毒工具再带队\",\"speech\":\"我悟出防毒妙招了，老王我教你！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":1,\"style\":\"road_orderly\",\"reason\":\"传授心得\"},\"studyCaseId\":\"C2\",\"studyInsight\":\"优先合成防毒滤芯并分批沿北路撤离\",\"teachNpcId\":1}";
+        var handler = new StreamCaptureHandler(mockReply);
+        using var client = new DualTrackLLMClient(messageHandler: handler);
+
+        var lib = new DisasterArchiveLibrary();
+        lib.TryArchiveRun(MakeReport("未知致命瘟疫", 4001, 41), Array.Empty<ArchiveTimelineStep>());
+        lib.TryArchiveRun(MakeReport("城市特大火灾", 4002, 36), Array.Empty<ArchiveTimelineStep>());
+        var index = lib.BuildCompactIndexForAi("未知致命瘟疫", maxEntries: 6);
+
+        var npc = new NPCAgent
+        {
+            Id = 0,
+            Name = "周明",
+            Occupation = "疾控研究员",
+            StudiedArchiveCode = "C1",
+            PendingArchiveDigestText = "《未知致命瘟疫·82%》管用工具:防毒面罩。"
+        };
+
+        // 第 1 次思考：应携带轻量 archiveIndex 和一次性 readingCase，并精准解析 studyCaseId / studyInsight / teachNpcId
+        var dir = await client.DecideSingleStreamingAsync(
+            npc,
+            "未知致命瘟疫",
+            currentSimHour: 3f,
+            LLMTrack.LocalHighFreq,
+            spatialContext: new { myPos = new[] { 0, 0 } },
+            crisisBoard: null,
+            activeKolIntel: null,
+            recentChats: null,
+            recentEvents: null,
+            sceneImageBase64: null,
+            remainingCountdownHours: 20f,
+            unaffiliatedCount: 40,
+            maxKols: 5,
+            archiveCatalogHint: null,
+            archiveIndex: index);
+
+        Assert.NotNull(dir);
+        Assert.Equal("C2", dir!.RequestedStudyCaseCode);
+        Assert.Equal("优先合成防毒滤芯并分批沿北路撤离", dir.StudyInsight);
+        Assert.Equal(1, dir.TeachTargetNpcId);
+
+        using (var outer1 = JsonDocument.Parse(handler.Bodies[0]))
+        {
+            string u1 = outer1.RootElement.GetProperty("messages")[1].GetProperty("content").GetString() ?? string.Empty;
+            using var uDoc1 = JsonDocument.Parse(u1);
+            Assert.True(uDoc1.RootElement.TryGetProperty("archiveIndex", out var idxArr));
+            Assert.Equal(2, idxArr.GetArrayLength());
+            Assert.True(uDoc1.RootElement.GetProperty("me").TryGetProperty("readingCase", out _));
+        }
+
+        // 模拟消化卸卷：写入心得并清空 PendingArchiveDigestText，第 2 次思考不应再发送原卷 readingCase，仅带极简 myInsights！
+        npc.PushPersonalInsight(dir.StudyInsight);
+        npc.PendingArchiveDigestText = string.Empty;
+
+        await client.DecideSingleStreamingAsync(
+            npc,
+            "未知致命瘟疫",
+            currentSimHour: 5f,
+            LLMTrack.LocalHighFreq,
+            spatialContext: new { myPos = new[] { 0, 0 } },
+            crisisBoard: null,
+            activeKolIntel: null,
+            recentChats: null,
+            recentEvents: null,
+            sceneImageBase64: null,
+            remainingCountdownHours: 18f,
+            unaffiliatedCount: 40,
+            maxKols: 5,
+            archiveCatalogHint: null,
+            archiveIndex: index);
+
+        using (var outer2 = JsonDocument.Parse(handler.Bodies[1]))
+        {
+            string u2 = outer2.RootElement.GetProperty("messages")[1].GetProperty("content").GetString() ?? string.Empty;
+            using var uDoc2 = JsonDocument.Parse(u2);
+            var me2 = uDoc2.RootElement.GetProperty("me");
+            Assert.False(me2.TryGetProperty("readingCase", out _));
+            Assert.True(me2.TryGetProperty("myInsights", out var insArr));
+            Assert.Equal("优先合成防毒滤芯并分批沿北路撤离", insArr[0].GetString());
+        }
+    }
+
+    [Fact]
+    public void SurvivorLineageStore_PreservesPersonalInsightsAcrossGenerations()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"lineage_insight_test_{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = SurvivorLineageStore.LoadOrCreate(tempPath);
+            var cfg1 = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 711, maxKols: 5);
+            var eng1 = new SimulationEngine(cfg1, store, new FireDisasterModule());
+            eng1.Agents[0].PushPersonalInsight("先灭火开路再抱团走北山支路");
+            for (int i = 4; i < eng1.Agents.Count; i++)
+            {
+                eng1.Agents[i].Health = 0f;
+                eng1.Agents[i].CurrentAction = ActionType.Dead;
+            }
+            store.RecordCompletedRun(eng1, eng1.GenerateReport());
+
+            var reloaded = SurvivorLineageStore.LoadOrCreate(tempPath);
+            var eng2 = new SimulationEngine(WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 712, maxKols: 5), reloaded, new ZombieDisasterModule());
+            var vet = eng2.Agents.First(a => a.Name == eng1.Agents[0].Name);
+            Assert.Contains("先灭火开路再抱团走北山支路", vet.PersonalInsights);
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
     }
 }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Core.Simulation;
 using Core.Simulation.Agents;
+using Core.Simulation.Analytics;
 using Core.Simulation.BeliefSystem;
 using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
@@ -392,8 +393,12 @@ public sealed class LLMScheduler : IDisposable
                 AlliedKolId = src.AlliedKolId,
                 EquippedTool = src.EquippedTool,
                 HasStudiedArchive = src.HasStudiedArchive,
+                RequestedStudyCaseCode = src.RequestedStudyCaseCode,
+                StudiedArchiveCode = src.StudiedArchiveCode,
                 StudiedArchiveTitle = src.StudiedArchiveTitle,
                 StudiedArchiveBrief = src.StudiedArchiveBrief,
+                PendingArchiveDigestText = src.PendingArchiveDigestText,
+                TimesTaughtOthers = src.TimesTaughtOthers,
                 SurvivedGenerations = src.SurvivedGenerations,
                 VeteranBestToolHint = src.VeteranBestToolHint,
                 X = src.X,
@@ -412,6 +417,8 @@ public sealed class LLMScheduler : IDisposable
                 snap.VeteranLessons.Add(src.VeteranLessons[v]);
             for (int c = 0; c < Math.Min(3, src.KnownClues.Count); c++)
                 snap.KnownClues.Add(src.KnownClues[c]);
+            for (int ins = 0; ins < Math.Min(2, src.PersonalInsights.Count); ins++)
+                snap.PersonalInsights.Add(src.PersonalInsights[ins]);
 
             batchSnapshots.Add((snap, req.Priority));
         }
@@ -516,6 +523,9 @@ public sealed class LLMScheduler : IDisposable
         float simHour = engine.ElapsedSimHours;
         int maxKols = engine.Kols.MaxKols;
         string? archiveCatalogHint = engine.ArchiveLibrary?.GetCatalogHintForDisaster(disasterName);
+        IReadOnlyList<ArchiveIndexEntry>? archiveIndex = singleStreaming
+            ? engine.ArchiveLibrary?.BuildCompactIndexForAi(disasterName, maxEntries: 6)
+            : null;
         object? crisisBoard = engine.CrisisPlan?.BuildNonSpoilerBoardForAi();
         object? singleSpatialContext = singleStreaming
             ? BuildSpatialContextForNpc(engine, batchSnapshots[0].Snapshot)
@@ -568,7 +578,8 @@ public sealed class LLMScheduler : IDisposable
                             _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, mono, sp, IsFinished: false));
                         },
                         externalCt: _lifetimeCts.Token,
-                        visionCaption: visionCaption);
+                        visionCaption: visionCaption,
+                        archiveIndex: archiveIndex);
 
                     if (dir != null)
                     {
@@ -780,6 +791,35 @@ public sealed class LLMScheduler : IDisposable
                     engine.ApplyAiActionDecision(npc, npc.CurrentAction, item.Directive.TargetIntent, item.Directive.MovePlan);
                 else
                     npc.AiDecisionCount++;
+            }
+
+            // 0.1 资料馆自主选卷、一次性消化心得卸卷与主动知识传授（O(1) 上下文闭环！）
+            if (!string.IsNullOrWhiteSpace(item.Directive.RequestedStudyCaseCode))
+            {
+                npc.RequestedStudyCaseCode = item.Directive.RequestedStudyCaseCode;
+                // 若 AI 指定了想学的卷号且正身处资料馆附近，立刻借阅对应卷宗
+                if (engine.ArchiveLibrary != null && engine.ArchiveLibrary.Count > 0)
+                    engine.TryStudyAtArchiveLibrary(npc, bypassDistanceCheck: false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.Directive.StudyInsight))
+            {
+                engine.ApplyNpcStudyInsight(npc, item.Directive.StudyInsight);
+            }
+            else if (!string.IsNullOrWhiteSpace(npc.PendingArchiveDigestText))
+            {
+                // 即使模型未单独填 studyInsight，读完当次思考后也立即浓缩或卸下原卷正文，严防原文滞留撑爆 8K 上下文！
+                string autoDigest = !string.IsNullOrWhiteSpace(item.Directive.InnerMonologue)
+                    ? item.Directive.InnerMonologue
+                    : string.Empty;
+                engine.ApplyNpcStudyInsight(npc, autoDigest);
+            }
+
+            if (item.Directive.TeachTargetNpcId is int studentId
+                && studentId >= 0 && studentId < agents.Count && studentId != npc.Id
+                && agents[studentId].IsAlive)
+            {
+                engine.ApplyKnowledgeTeaching(npc, agents[studentId], item.Directive.StudyInsight, viaFaceToFace: false);
             }
 
             // 0.2 线索公开分享与自主灾前危机化解尝试（异步由本地 LLM 客观裁决推进！）
@@ -1211,12 +1251,12 @@ public sealed class LLMScheduler : IDisposable
 
         int queued = 0;
 
-        // 0. 刚在抗灾资料馆读完历代高存活案例的灵魂优先消化所学知识，立刻优化下一步决策！
+        // 0. 刚在抗灾资料馆借到卷宗的灵魂优先消化所学知识，提炼出个人心得后立即卸卷释放上下文！
         for (int i = 0; i < count && queued < 2; i++)
         {
             var a = agents[i];
-            if (!a.IsAlive || !a.ArchiveStudyPendingAiDigest) continue;
-            if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "消化资料馆历代高存活案例", _clockSec, bypassCooldown: true))
+            if (!a.IsAlive || (!a.ArchiveStudyPendingAiDigest && string.IsNullOrWhiteSpace(a.PendingArchiveDigestText))) continue;
+            if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "消化资料馆借阅卷宗并提炼心得", _clockSec, bypassCooldown: true))
             {
                 a.ArchiveStudyPendingAiDigest = false;
                 queued++;

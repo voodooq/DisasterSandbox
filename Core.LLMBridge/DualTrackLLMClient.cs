@@ -5,6 +5,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Core.Simulation.Agents;
+using Core.Simulation.Analytics;
 using Core.Simulation.Crises;
 
 namespace Core.LLMBridge;
@@ -387,7 +388,8 @@ public sealed class DualTrackLLMClient : IDisposable
         string? archiveCatalogHint,
         Action<int, string, string>? onStreamPartial = null,
         CancellationToken externalCt = default,
-        string? visionCaption = null)
+        string? visionCaption = null,
+        IReadOnlyList<ArchiveIndexEntry>? archiveIndex = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -431,7 +433,11 @@ public sealed class DualTrackLLMClient : IDisposable
                 gen = npc.SurvivedGenerations > 0 ? $"老兵(已活{npc.SurvivedGenerations}轮)" : null,
                 pastLessons = npc.VeteranLessons.Count > 0 ? string.Join("；", npc.VeteranLessons.Take(2)) : null,
                 pastToolHint = !string.IsNullOrWhiteSpace(npc.VeteranBestToolHint) ? npc.VeteranBestToolHint : null,
-                studiedCase = npc.HasStudiedArchive && !string.IsNullOrWhiteSpace(npc.StudiedArchiveBrief) ? npc.StudiedArchiveBrief : null,
+                // 一次性待消化原卷：仅刚借阅时注入本次上下文，消化出 studyInsight 后立刻卸卷置空，确保多轮 O(1) 永不膨胀！
+                readingCase = !string.IsNullOrWhiteSpace(npc.PendingArchiveDigestText)
+                    ? $"[{(string.IsNullOrWhiteSpace(npc.StudiedArchiveCode) ? "馆藏" : npc.StudiedArchiveCode)}] {npc.PendingArchiveDigestText}"
+                    : null,
+                myInsights = npc.PersonalInsights.Count > 0 ? npc.PersonalInsights.Take(2).ToArray() : null,
                 myClues = npc.KnownClues.Count > 0 ? npc.KnownClues.TakeLast(3).ToArray() : null,
                 foodDays = MathF.Round(npc.SuppliesDays, 1),
                 hp = MathF.Round(npc.Health, 2),
@@ -447,6 +453,24 @@ public sealed class DualTrackLLMClient : IDisposable
             int activeKolCount = activeKolIntel?.Count ?? 0;
             int kolSlotsLeft = Math.Max(0, maxKols - activeKolCount);
 
+            object[]? compactArchiveIndex = null;
+            if (archiveIndex != null && archiveIndex.Count > 0)
+            {
+                int idxCount = Math.Min(6, archiveIndex.Count);
+                compactArchiveIndex = new object[idxCount];
+                for (int i = 0; i < idxCount; i++)
+                {
+                    var a = archiveIndex[i];
+                    compactArchiveIndex[i] = new
+                    {
+                        id = a.Code,
+                        d = a.Disaster,
+                        rate = $"{a.SurvivalPercent}%",
+                        tags = a.Tags
+                    };
+                }
+            }
+
             string userTextJson = JsonSerializer.Serialize(new
             {
                 disaster = disasterName,
@@ -455,7 +479,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 unaffiliatedCitizens = unaffiliatedCount,
                 maxKols,
                 kolSlotsLeft,
-                archiveCatalog = string.IsNullOrWhiteSpace(archiveCatalogHint) ? null : archiveCatalogHint,
+                archiveIndex = compactArchiveIndex,
+                archiveCatalog = compactArchiveIndex == null && !string.IsNullOrWhiteSpace(archiveCatalogHint) ? archiveCatalogHint : null,
                 visionTarget = !string.IsNullOrWhiteSpace(sceneImageBase64) && !string.IsNullOrWhiteSpace(visionCaption) ? visionCaption : null,
                 crisisBoard,
                 spatial = spatialContext,
@@ -466,12 +491,13 @@ public sealed class DualTrackLLMClient : IDisposable
             }, CompactJsonOptions);
 
             const string singleSysPrompt =
-                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你须结合自身job、traits、空间坐标、myClues私有线索、crisisBoard公开线索、recentEvents死讯争斗，完全自主分析决定生存策略、行走路线与行动！\n" +
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你须结合自身job、traits、空间坐标、myClues私有线索、myInsights学习心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主分析决定生存策略、行走路线与行动！\n" +
                 "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；也可选择单干、撤离、囤粮、抱团、建派或抢粮，一切由你独立推理！严格仅输出单个纯JSON对象。\n" +
                 "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟某KOL填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
                 "2)灾前解谜与线索交流(可选):若你掌握myClues愿分享给全城则填shareClue;若你决定采取实质举措尝试破解灾难难题(如调研/配药/造装置/和平外交谈判/联合专家合作)则填crisisAction:{approach(<=32字具体方案),partnerNpcId(协作伙伴id,无则省略)}。\n" +
-                "3)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时,必须仔细解读图中图形/颜色/波形/局部异常细节写入visualNote并用于推理)。\n" +
-                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"医院线索和通信异常有关,先抄近道找工程师核对\",\"speech\":\"工程师在哪？我手上有医院的异常数据！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"shortcut_offroad\",\"reason\":\"找专家碰头\"},\"shareClue\":\"医院检出异常微粒\",\"crisisAction\":{\"approach\":\"去医院核对样本并与工程师比对源头\",\"partnerNpcId\":7}}";
+                "3)资料馆自主选学与传授(可选):若archiveIndex非空,可按自身职业挑1卷填studyCaseId(如\"C1\")并设movePlan去library借阅;若me.readingCase非空,须结合职业视角提炼<=28字个人感悟写studyInsight(消化后原文立即卸下不占内存);若me.myInsights非空,可自主选填teachNpcId(knownPeers中某id)将心得传授给同伴。\n" +
+                "4)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时,必须仔细解读图中图形/颜色/波形/局部异常细节写入visualNote并用于推理)。\n" +
+                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"索引C1提到防毒面具救了很多人,先去资料馆调C1\",\"speech\":\"我去查C1卷宗,找到防毒法子就教给大家!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_landmark\",\"landmark\":\"library\",\"style\":\"road_orderly\",\"reason\":\"借阅C1卷宗\"},\"studyCaseId\":\"C1\"}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -1263,6 +1289,21 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            // 解析 AI 自主选卷借阅、消化个人学习心得与主动传授同伴（studyCaseId / studyInsight / teachNpcId）
+            string studyCaseId = item.TryGetProperty("studyCaseId", out var sciEl) && sciEl.ValueKind == JsonValueKind.String
+                ? (sciEl.GetString() ?? string.Empty).Trim().ToUpperInvariant()
+                : string.Empty;
+            if (studyCaseId.Length > 12) studyCaseId = studyCaseId[..12];
+
+            string studyInsight = item.TryGetProperty("studyInsight", out var siEl) && siEl.ValueKind == JsonValueKind.String
+                ? (siEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+            if (studyInsight.Length > 36) studyInsight = studyInsight[..36];
+
+            int? teachTargetNpcId = TryGetInt(item, "teachNpcId", out int teachId) && teachId >= 0 && teachId != id
+                ? teachId
+                : null;
+
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1285,7 +1326,10 @@ public sealed class DualTrackLLMClient : IDisposable
                 VisualObservation = visualNote,
                 MovePlan = movePlan,
                 CrisisAction = crisisAction,
-                SharedClue = sharedClue
+                SharedClue = sharedClue,
+                RequestedStudyCaseCode = studyCaseId,
+                StudyInsight = studyInsight,
+                TeachTargetNpcId = teachTargetNpcId
             };
     }
 

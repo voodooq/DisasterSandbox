@@ -164,6 +164,18 @@ public sealed class LLMDirective
     /// AI 决定在公开频道向全城分享的线索碎片
     /// </summary>
     public string SharedClue { get; init; } = string.Empty;
+    /// <summary>
+    /// AI 看完资料馆目录索引后自主决定借阅学习的短卷号（如 "C1"、"C2"）
+    /// </summary>
+    public string RequestedStudyCaseCode { get; init; } = string.Empty;
+    /// <summary>
+    /// AI 一次性读完某卷资料后用自身职业视角提炼的个人学习心得（<=34字，消化后立即卸下原卷正文）
+    /// </summary>
+    public string StudyInsight { get; init; } = string.Empty;
+    /// <summary>
+    /// AI 主动选择把个人学习心得传授给哪位同伴的 NPC ID
+    /// </summary>
+    public int? TeachTargetNpcId { get; init; }
 }
 
 public sealed class NPCAgent
@@ -258,10 +270,22 @@ public sealed class NPCAgent
     public int ToolsCraftedCount { get; set; }
     public int ToolSavesCount { get; set; }
 
-    // 城市抗灾资料馆跨局学习状态（AI 自主前往资料馆研读历代高存活典范流程后激活）
+    // 城市抗灾资料馆跨局两级索引学习与个人心得传授状态
     public bool HasStudiedArchive { get; set; }
+    public string RequestedStudyCaseCode { get; set; } = string.Empty;
+    public string StudiedArchiveCode { get; set; } = string.Empty;
     public string StudiedArchiveTitle { get; set; } = string.Empty;
     public string StudiedArchiveBrief { get; set; } = string.Empty;
+    /// <summary>
+    /// 一次性待消化原卷正文：仅在借阅后的下一次思考时短暂注入 AI 上下文，一旦消化出个人心得即刻清空卸卷！
+    /// </summary>
+    public string PendingArchiveDigestText { get; set; } = string.Empty;
+    /// <summary>
+    /// NPC 消化后真正内化的个人学习心得（硬上限 2 条，可跨代留存并传授给其他同伴，彻底告别原文膨胀）
+    /// </summary>
+    public List<string> PersonalInsights { get; } = new(2);
+    public int TimesTaughtOthers { get; set; }
+    public float LastFaceTeachSimHour { get; set; } = -99f;
     public int ArchiveStudyCount { get; set; }
     public bool ArchiveStudyPendingAiDigest { get; set; }
 
@@ -289,5 +313,28 @@ public sealed class NPCAgent
         if (Memories.Count > 0 && Memories[0].Summary == summary) return;
         Memories.Insert(0, new MemoryEntry { SimHour = simHour, Summary = summary, Importance = importance });
         if (Memories.Count > 6) Memories.RemoveAt(Memories.Count - 1);
+    }
+
+    /// <summary>
+    /// 写入一条精炼个人学习心得（自动裁剪 <= 36 字、按语义前缀去重并硬截断最多 2 条，守护 8K 上下文预算）
+    /// </summary>
+    public bool PushPersonalInsight(string insight)
+    {
+        if (string.IsNullOrWhiteSpace(insight)) return false;
+        string clean = insight.Trim();
+        if (clean.Length > 36) clean = clean[..36];
+
+        string prefix = clean.Length >= 10 ? clean[..10] : clean;
+        for (int i = 0; i < PersonalInsights.Count; i++)
+        {
+            if (PersonalInsights[i].Equals(clean, StringComparison.Ordinal) ||
+                PersonalInsights[i].StartsWith(prefix, StringComparison.Ordinal))
+                return false;
+        }
+
+        PersonalInsights.Insert(0, clean);
+        while (PersonalInsights.Count > 2)
+            PersonalInsights.RemoveAt(PersonalInsights.Count - 1);
+        return true;
     }
 }
