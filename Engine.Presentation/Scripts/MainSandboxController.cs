@@ -154,7 +154,8 @@ public partial class MainSandboxController : Node3D
 		})
 		{
 			UseStreamingSingleMode = true,
-			AutoGenerateCrisisPlan = true
+			AutoGenerateCrisisPlan = true,
+			RequirePeerConsensusForKol = true
 		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
@@ -2266,7 +2267,9 @@ public partial class MainSandboxController : Node3D
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
 		int totalKols = _engine.Agents.Count(a => a.IsAlive && a.IsKol);
 		int totalFollowers = _engine.Agents.Count(a => a.IsAlive && a.FollowingKolId != null);
-		_lblKolHeader.Text = $"=== KOL势力榜 (活:{totalKols}/{_engine.Kols.MaxKols} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 害:{_engine.Kols.TotalSabotagesExecuted} 器:{_engine.Kols.TotalToolsCrafted}) ===";
+		int candCount = KolSystem.GetActiveCandidates(_engine.Agents, maxCount: 10).Count;
+		string candTag = candCount > 0 ? $" 推举:{candCount}" : string.Empty;
+		_lblKolHeader.Text = $"=== KOL共决榜 (活:{totalKols}/{_engine.Kols.MaxKols}{candTag} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 器:{_engine.Kols.TotalToolsCrafted}) ===";
 
 		for (int i = 0; i < _kolRankButtons.Length; i++)
 		{
@@ -2323,7 +2326,12 @@ public partial class MainSandboxController : Node3D
 			}
 			else
 			{
-				kolStatus = "阵营: 独立求生者（单打独斗，未加入任何派系）";
+				string extraCand = string.Empty;
+				if (!string.IsNullOrWhiteSpace(n.ProposedInitiativeTitle))
+					extraCand = $"\n📣 发起倡议【{n.ProposedInitiativeTitle}】(待同伴响应·{n.EndorserNpcIds.Count}票)";
+				else if (n.EndorserNpcIds.Count > 0)
+					extraCand = $"\n🙋 已获同伴推举: {n.EndorserNpcIds.Count} 票（达2票共识成KOL）";
+				kolStatus = $"阵营: 独立求生者（单打独斗，未加入任何派系）{extraCand}";
 			}
 
 			string llmBlock;

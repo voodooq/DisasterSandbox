@@ -177,6 +177,14 @@ public sealed class LLMDirective
     /// AI 主动选择把个人学习心得传授给哪位同伴的 NPC ID
     /// </summary>
     public int? TeachTargetNpcId { get; init; }
+    /// <summary>
+    /// AI 在交互中主动推举/响应支持的领头人 NPC ID（达成共识才诞生 KOL，绝不强塞）
+    /// </summary>
+    public int? EndorseLeaderNpcId { get; init; }
+    /// <summary>
+    /// 现役 KOL 主动选择卸任解散团队、回归单打独斗
+    /// </summary>
+    public bool WantStepDownKol { get; init; }
 }
 
 public sealed class NPCAgent
@@ -269,6 +277,12 @@ public sealed class NPCAgent
     public int BetrayedCount { get; set; }     // 遭受敌对 KOL 陷害次数
     public int? FollowingKolId { get; set; }
     public float Allegiance { get; set; }
+
+    // 交互共决 KOL 机制：倡议候选、同伴推举票池与婉拒带队意愿（有交互共识才成 KOL，无人响应则自然单干）
+    public string ProposedInitiativeTitle { get; set; } = string.Empty;
+    public string ProposedInitiativeManifesto { get; set; } = string.Empty;
+    public HashSet<int> EndorserNpcIds { get; } = new();
+    public bool DeclinedLeadership { get; set; }
 
     // 开放式自发制造与装备的抗灾武器/工具
     public CraftedTool? EquippedTool { get; set; }

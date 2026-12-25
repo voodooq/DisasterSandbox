@@ -375,6 +375,273 @@ public sealed class KolSystem
     }
 
     /// <summary>
+    /// 交互共决路径结果：仅倡议等待响应 / 仅累计推举票 / 共识达成正式诞生 KOL / 无变化
+    /// </summary>
+    public enum LeadershipConsensusOutcome : byte
+    {
+        None = 0,
+        ProposalRegistered = 1,
+        EndorsementRecorded = 2,
+        EmergedAsKolByConsensus = 3,
+        JoinedExistingKol = 4
+    }
+
+    /// <summary>
+    /// 【交互共决 KOL — 路径 A：发起公开倡议】
+    /// 单人不得空手套白狼自封 KOL：先登记为公开倡议候选人等待同伴交互响应；
+    /// 仅当已有至少 1 位存活同伴推举/支持他时，才立即达成共识正式加冕 KOL！
+    /// </summary>
+    public LeadershipConsensusOutcome RegisterInitiativeProposal(
+        NPCAgent candidate,
+        string? doctrineName,
+        string? manifesto,
+        Dictionary<ActionType, float>? actionBiases,
+        IReadOnlyList<NPCAgent> agents,
+        float simHour,
+        WorldGridState grid)
+    {
+        if (!candidate.IsAlive || candidate.IsKol) return LeadershipConsensusOutcome.None;
+
+        int aliveKols = CountAliveKols(agents);
+        if (aliveKols >= _maxAutoKols) return LeadershipConsensusOutcome.None;
+
+        candidate.DeclinedLeadership = false;
+        string title = !string.IsNullOrWhiteSpace(doctrineName)
+            ? doctrineName.Trim()
+            : GenerateOccupationDoctrineName(candidate, KolIdeology.OrderlyEvacuation);
+        if (title.Length > 16) title = title[..16];
+
+        string slogan = !string.IsNullOrWhiteSpace(manifesto)
+            ? manifesto.Trim()
+            : "大家齐心协力，互帮互助共度难关！";
+
+        bool alreadyProposed = !string.IsNullOrWhiteSpace(candidate.ProposedInitiativeTitle);
+        candidate.ProposedInitiativeTitle = title;
+        candidate.ProposedInitiativeManifesto = slogan;
+        if (actionBiases != null && actionBiases.Count > 0)
+            candidate.CustomActionBiases = new Dictionary<ActionType, float>(actionBiases);
+
+        // 清理无效/阵亡推举人，检查是否已经获得至少 1 位存活同伴的支持
+        int validSupporters = PruneAndCountValidEndorsers(candidate, agents);
+        if (validSupporters >= 1)
+        {
+            PromoteByConsensusLocked(candidate, agents, simHour, grid, $"倡议获 {validSupporters} 位同伴交互响应");
+            return LeadershipConsensusOutcome.EmergedAsKolByConsensus;
+        }
+
+        if (!alreadyProposed)
+            candidate.PushMemory(simHour, $"向全城发起自救倡议【{title}】：「{slogan}」，等待同伴交互回应", 0.86f);
+        return LeadershipConsensusOutcome.ProposalRegistered;
+    }
+
+    /// <summary>
+    /// 【交互共决 KOL — 路径 B：同伴主动推举 / 响应支持】
+    /// - 若对方已是现役 KOL：直接转为加入其阵营；
+    /// - 若对方已发起倡议：只要获得 >= 1 位存活同伴交互响应即达成共识成立 KOL；
+    /// - 若对方从未自荐（低调专家）：获得 >= 2 位不同存活同伴推举（且本人未婉拒）即众望所归诞生 KOL！
+    /// </summary>
+    public LeadershipConsensusOutcome RecordPeerEndorsement(
+        NPCAgent supporter,
+        NPCAgent candidate,
+        IReadOnlyList<NPCAgent> agents,
+        float simHour,
+        WorldGridState grid)
+    {
+        if (!supporter.IsAlive || !candidate.IsAlive || supporter.Id == candidate.Id)
+            return LeadershipConsensusOutcome.None;
+
+        // 对方已是现役 KOL：直接响应加入
+        if (candidate.IsKol)
+        {
+            if (!supporter.IsKol && ApplyAiFollowChoice(supporter, candidate.Id, agents, simHour))
+                return LeadershipConsensusOutcome.JoinedExistingKol;
+            return LeadershipConsensusOutcome.None;
+        }
+
+        // 若对方明确声明只愿单打独斗婉拒带队，尊重其意愿
+        if (candidate.DeclinedLeadership)
+            return LeadershipConsensusOutcome.None;
+
+        bool newlyAdded = candidate.EndorserNpcIds.Add(supporter.Id);
+        int validCount = PruneAndCountValidEndorsers(candidate, agents);
+
+        if (newlyAdded)
+        {
+            supporter.PushMemory(simHour, $"交互后认可 {candidate.Occupation}{candidate.Name}，推举/支持其带队共度难关", 0.84f);
+            candidate.PushMemory(simHour, $"获得 {supporter.Occupation}{supporter.Name} 交互推举支持带队（当前 {validCount} 票）", 0.86f);
+        }
+
+        bool hasInitiative = !string.IsNullOrWhiteSpace(candidate.ProposedInitiativeTitle);
+        int requiredVotes = hasInitiative ? 1 : 2;
+        if (validCount >= requiredVotes && CountAliveKols(agents) < _maxAutoKols)
+        {
+            string reason = hasInitiative
+                ? $"自救倡议获 {supporter.Name} 等 {validCount} 人交互响应"
+                : $"获 {validCount} 位同伴众望所归联合推举";
+            PromoteByConsensusLocked(candidate, agents, simHour, grid, reason);
+            return LeadershipConsensusOutcome.EmergedAsKolByConsensus;
+        }
+
+        return newlyAdded ? LeadershipConsensusOutcome.EndorsementRecorded : LeadershipConsensusOutcome.None;
+    }
+
+    /// <summary>
+    /// 允许现役 KOL 经自主思考后卸任解散队伍、回归单打独斗（追随者恢复自由身）
+    /// </summary>
+    public bool StepDownKol(NPCAgent kol, IReadOnlyList<NPCAgent> agents, float simHour, WorldGridState grid)
+    {
+        if (!kol.IsAlive || !kol.IsKol) return false;
+        string oldTitle = GetKolDoctrineTitle(kol);
+
+        kol.IsKol = false;
+        kol.IsPlayerAppointedKol = false;
+        kol.DeclinedLeadership = true;
+        kol.ProposedInitiativeTitle = string.Empty;
+        kol.ProposedInitiativeManifesto = string.Empty;
+        kol.EndorserNpcIds.Clear();
+
+        if (kol.AlliedKolId is int aid && aid >= 0 && aid < agents.Count)
+            agents[aid].AlliedKolId = null;
+        kol.AlliedKolId = null;
+
+        int released = 0;
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || a.FollowingKolId != kol.Id) continue;
+            a.FollowingKolId = null;
+            a.Allegiance = 0f;
+            a.PushMemory(simHour, $"{kol.Name} 宣布解散【{oldTitle}】卸任单干，恢复独立求生", 0.84f);
+            released++;
+        }
+
+        kol.FollowerCount = 0;
+        kol.FactionSupplies = 0f;
+        kol.PushMemory(simHour, $"经过研判决定解散【{oldTitle}】卸任带队，转为单打独斗", 0.88f);
+        grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+            NewsAlertSeverity.Info,
+            $"🚶 领袖卸任：{kol.Occupation} {kol.Name} 解散【{oldTitle}】转为单打独斗（{released}名原成员恢复独立）",
+            kol.X, kol.Z));
+        return true;
+    }
+
+    /// <summary>
+    /// 获取当前城中正在发起倡议或已获得同伴推举的候选人列表（供全城 AI 在交流中决定是否支持或无视单干）
+    /// </summary>
+    public static List<NPCAgent> GetActiveCandidates(IReadOnlyList<NPCAgent> agents, int maxCount = 4)
+    {
+        var list = new List<NPCAgent>();
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || a.IsKol || a.DeclinedLeadership) continue;
+            if (!string.IsNullOrWhiteSpace(a.ProposedInitiativeTitle) || a.EndorserNpcIds.Count > 0)
+                list.Add(a);
+        }
+        list.Sort(static (x, y) =>
+        {
+            int c = y.EndorserNpcIds.Count.CompareTo(x.EndorserNpcIds.Count);
+            return c != 0 ? c : (!string.IsNullOrWhiteSpace(y.ProposedInitiativeTitle)).CompareTo(!string.IsNullOrWhiteSpace(x.ProposedInitiativeTitle));
+        });
+        if (list.Count > maxCount) list.RemoveRange(maxCount, list.Count - maxCount);
+        return list;
+    }
+
+    private void PromoteByConsensusLocked(
+        NPCAgent candidate,
+        IReadOnlyList<NPCAgent> agents,
+        float simHour,
+        WorldGridState grid,
+        string consensusReason)
+    {
+        KolIdeology colorIdeology = KolIdeology.OrderlyEvacuation;
+        if (candidate.CustomActionBiases != null && candidate.CustomActionBiases.Count > 0)
+        {
+            ActionType topAct = ActionType.Evacuate;
+            float maxB = float.MinValue;
+            foreach (var kv in candidate.CustomActionBiases)
+                if (kv.Value > maxB) { maxB = kv.Value; topAct = kv.Key; }
+            colorIdeology = topAct switch
+            {
+                ActionType.Evacuate or ActionType.HelpOthers => KolIdeology.OrderlyEvacuation,
+                ActionType.HoardSupplies or ActionType.FortifyShelter => KolIdeology.FortifyAndHoard,
+                ActionType.LootSupplies => KolIdeology.AnarchistLooter,
+                _ => KolIdeology.Denialist
+            };
+        }
+
+        string title = !string.IsNullOrWhiteSpace(candidate.ProposedInitiativeTitle)
+            ? candidate.ProposedInitiativeTitle
+            : GenerateOccupationDoctrineName(candidate, colorIdeology);
+        string manifesto = !string.IsNullOrWhiteSpace(candidate.ProposedInitiativeManifesto)
+            ? candidate.ProposedInitiativeManifesto
+            : $"响应同伴信任，由{candidate.Occupation}带队互助共度难关！";
+
+        candidate.IsKol = true;
+        candidate.IsPlayerAppointedKol = false;
+        candidate.Ideology = colorIdeology;
+        candidate.CustomDoctrineName = title;
+        candidate.KolManifesto = manifesto;
+        candidate.KolInfluenceRadius = 48f;
+        candidate.FollowingKolId = null;
+        candidate.Allegiance = 1.0f;
+        candidate.ActionLockTimer = 0f;
+
+        // 真实协作筹粮：不再凭空送 22 份魔法粮！由候选人与首批支持者共同筹集起步公粮（4.5 协作基础 + 各自少量余粮贡献）
+        float pooled = 4.5f;
+        if (candidate.SuppliesDays > 1.8f)
+        {
+            candidate.SuppliesDays -= 0.5f;
+            pooled += 0.9f;
+        }
+
+        int initialFollowers = 0;
+        foreach (int eid in candidate.EndorserNpcIds)
+        {
+            if (eid < 0 || eid >= agents.Count || eid == candidate.Id) continue;
+            var sup = agents[eid];
+            if (!sup.IsAlive || sup.IsKol) continue;
+            if (sup.FollowingKolId is int prevK && prevK >= 0 && prevK < agents.Count)
+                agents[prevK].FollowerCount = Math.Max(0, agents[prevK].FollowerCount - 1);
+
+            sup.FollowingKolId = candidate.Id;
+            sup.Allegiance = 0.88f;
+            initialFollowers++;
+            if (sup.SuppliesDays > 1.6f)
+            {
+                sup.SuppliesDays -= 0.45f;
+                pooled += 1.2f;
+            }
+            sup.PushMemory(simHour, $"共同推举 {candidate.Occupation}{candidate.Name} 正式组建【{title}】，成为首批核心成员", 0.92f);
+        }
+
+        candidate.FollowerCount = initialFollowers;
+        candidate.FactionSupplies = MathF.Max(candidate.FactionSupplies, pooled);
+        candidate.ProposedInitiativeTitle = string.Empty;
+        candidate.ProposedInitiativeManifesto = string.Empty;
+        candidate.EndorserNpcIds.Clear();
+
+        NewlyEmergedKolIds.Enqueue(candidate.Id);
+        string headline = $"👑 众望所归：{candidate.Occupation} {candidate.Name}（{consensusReason}）正式成为【{title}】KOL，凝聚 {initialFollowers} 名首批同伴！";
+        candidate.PushMemory(simHour, headline, 0.96f);
+        grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, candidate.X, candidate.Z));
+    }
+
+    private static int CountAliveKols(IReadOnlyList<NPCAgent> agents)
+    {
+        int c = 0;
+        for (int i = 0; i < agents.Count; i++)
+            if (agents[i].IsAlive && agents[i].IsKol) c++;
+        return c;
+    }
+
+    private static int PruneAndCountValidEndorsers(NPCAgent candidate, IReadOnlyList<NPCAgent> agents)
+    {
+        candidate.EndorserNpcIds.RemoveWhere(id => id < 0 || id >= agents.Count || id == candidate.Id || !agents[id].IsAlive || agents[id].IsKol);
+        return candidate.EndorserNpcIds.Count;
+    }
+
+    /// <summary>
     /// 纯 AI 模式下由市民自己的 AI 大脑亲自决定投靠哪位 KOL 或脱离独立（彻底取代概率洗脑公式）
     /// </summary>
     public bool ApplyAiFollowChoice(NPCAgent citizen, int targetKolId, IReadOnlyList<NPCAgent> agents, float simHour)

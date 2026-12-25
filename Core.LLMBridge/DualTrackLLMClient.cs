@@ -397,7 +397,8 @@ public sealed class DualTrackLLMClient : IDisposable
         CancellationToken externalCt = default,
         string? visionCaption = null,
         IReadOnlyList<ArchiveIndexEntry>? archiveIndex = null,
-        string? disasterDetail = null)
+        string? disasterDetail = null,
+        IReadOnlyList<object>? leaderCandidates = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -490,14 +491,13 @@ public sealed class DualTrackLLMClient : IDisposable
                 phase = phaseDesc,
                 remainingHours = MathF.Round(remainingCountdownHours, 1),
                 unaffiliatedCitizens = unaffiliatedCount,
-                maxKols,
-                kolSlotsLeft,
                 archiveIndex = compactArchiveIndex,
                 archiveCatalog = compactArchiveIndex == null && !string.IsNullOrWhiteSpace(archiveCatalogHint) ? archiveCatalogHint : null,
                 visionTarget = !string.IsNullOrWhiteSpace(sceneImageBase64) && !string.IsNullOrWhiteSpace(visionCaption) ? visionCaption : null,
                 crisisBoard,
                 spatial = spatialContext,
                 activeKols = activeKolIntel != null && activeKolIntel.Count > 0 ? activeKolIntel : null,
+                leaderCandidates = leaderCandidates != null && leaderCandidates.Count > 0 ? leaderCandidates : null,
                 recentEvents = recentEvents != null && recentEvents.Count > 0 ? recentEvents : null,
                 recentChats = recentChats != null && recentChats.Count > 0 ? recentChats : null,
                 me = npcPayload
@@ -505,12 +505,13 @@ public sealed class DualTrackLLMClient : IDisposable
 
             const string singleSysPrompt =
                 "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你须结合自身job、traits、空间坐标、myClues私有线索、myInsights学习心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主分析决定生存策略、行走路线与行动！\n" +
-                "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；也可选择单干、撤离、囤粮、抱团、建派或抢粮，一切由你独立推理！严格仅输出单个纯JSON对象。\n" +
-                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟某KOL填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+                "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；你们也可以自主决定是否通过交互推举出KOL带队共度难关，或者完全不建派各自单打独斗、三两互助、撤离、囤粮或抢粮，系统绝不强求出现KOL！严格仅输出单个纯JSON对象。\n" +
+                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单打独斗或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
                 "2)灾前解谜与线索交流(可选):若你掌握myClues愿分享给全城则填shareClue;若你决定采取实质举措尝试破解灾难难题(如调研/配药/造装置/和平外交谈判/联合专家合作)则填crisisAction:{approach(<=32字具体方案),partnerNpcId(协作伙伴id,无则省略)}。\n" +
                 "3)资料馆自主选学与传授(可选):若archiveIndex非空,可按自身职业挑1卷填studyCaseId(如\"C1\")并设movePlan去library借阅;若me.readingCase非空,须结合职业视角提炼<=28字个人感悟写studyInsight(消化后原文立即卸下不占内存);若me.myInsights非空,可自主选填teachNpcId(knownPeers中某id)将心得传授给同伴。\n" +
-                "4)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时,必须仔细解读图中图形/颜色/波形/局部异常细节写入visualNote并用于推理)。\n" +
-                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"索引C1提到防毒面具救了很多人,先去资料馆调C1\",\"speech\":\"我去查C1卷宗,找到防毒法子就教给大家!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_landmark\",\"landmark\":\"library\",\"style\":\"road_orderly\",\"reason\":\"借阅C1卷宗\"},\"studyCaseId\":\"C1\"}";
+                "4)交互共决KOL或单打独斗(均可选):若认为值得有人带队且愿牵头,可填becomeKol:true+doctrineName+manifesto发起公开倡议(仅在获得同伴交互响应支持后才会真正成团,无人响应则不成团);若你在交流中认可leaderCandidates或某位同行值得带领大家,可填endorseNpcId:对方id推举或响应他带队;若偏好单打独斗则都不填!现役KOL若想解散队伍回归单干可填stepDownKol:true。\n" +
+                "5)其他自由选择(可选):diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时解读图中图形/波形/局部异常细节)。\n" +
+                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"老周是疾控专家还发现了线索,推举他带队更稳妥\",\"speech\":\"@周明 你最懂毒理,我支持你牵头带大家共度难关!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"endorseNpcId\":7,\"replyToId\":7,\"sticker\":\"salute_rally\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"road_orderly\",\"reason\":\"找专家汇合\"}}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -1514,6 +1515,12 @@ public sealed class DualTrackLLMClient : IDisposable
                 ? teachId
                 : null;
 
+            int? endorseLeaderNpcId = TryGetInt(item, "endorseNpcId", out int endId) && endId >= 0 && endId != id
+                ? endId
+                : null;
+
+            bool wantStepDownKol = item.TryGetProperty("stepDownKol", out var sdEl) && sdEl.ValueKind == JsonValueKind.True;
+
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1539,7 +1546,9 @@ public sealed class DualTrackLLMClient : IDisposable
                 SharedClue = sharedClue,
                 RequestedStudyCaseCode = studyCaseId,
                 StudyInsight = studyInsight,
-                TeachTargetNpcId = teachTargetNpcId
+                TeachTargetNpcId = teachTargetNpcId,
+                EndorseLeaderNpcId = endorseLeaderNpcId,
+                WantStepDownKol = wantStepDownKol
             };
     }
 
