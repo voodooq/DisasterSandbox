@@ -149,12 +149,14 @@ public sealed class AlienInvasionModule : IDisasterModule
         for (int i = 0; i < npcs.Count; i++)
         {
             var n = npcs[i];
-            if (!n.IsAlive) continue;
+            if (!n.IsAlive || n.HasEscapedRegion) continue;
             float d2 = (n.X - tx) * (n.X - tx) + (n.Z - tz) * (n.Z - tz);
             if (d2 <= blastR2)
             {
-                // 取消安全区低伤特权，仅掩体固守或自制防爆/隔热护盾工具可有效减伤
+                // 取消安全区低伤特权，依靠自建地下防空洞、掩体固守或自制防爆/隔热护盾有效减伤
                 float dmg = n.CurrentAction == ActionType.FortifyShelter ? 0.50f : 0.88f;
+                if (n.ActiveShelterBlastMitigation > 0.05f)
+                    dmg *= MathF.Max(0.16f, 1f - n.ActiveShelterBlastMitigation);
                 float shield = n.ActiveBlastShield;
                 if (shield > 0.1f && n.EquippedTool != null)
                 {

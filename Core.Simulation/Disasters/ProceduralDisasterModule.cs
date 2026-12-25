@@ -438,23 +438,24 @@ public sealed class ProceduralDisasterModule : IDisasterModule
         for (int i = 0; i < npcs.Count; i++)
         {
             var npc = npcs[i];
-            if (!npc.IsAlive) continue;
+            if (!npc.IsAlive || npc.HasEscapedRegion) continue;
 
             float intensity = EvaluateSpatialIntensity(npc.X, npc.Z, grid.MapSize);
             if (intensity <= 0.14f) continue;
 
-            // 粮食腐败/高寒耗能
+            // 粮食腐败/高寒耗能（完好保温/密封掩体大幅保护储存口粮不腐败）
             if (Profile.SupplySpoilage > 0.20f || Profile.ThermalExtreme > 0.35f)
             {
-                float drain = (Profile.SupplySpoilage * 0.018f + Profile.ThermalExtreme * 0.010f) * intensity * dtSec;
+                float spoilShield = MathF.Max(npc.ActiveShelterThermalMitigation, npc.ActiveShelterBioMitigation) * 0.72f;
+                float drain = (Profile.SupplySpoilage * 0.018f + Profile.ThermalExtreme * 0.010f) * MathF.Max(0.20f, 1f - spoilShield) * intensity * dtSec;
                 npc.SuppliesDays = MathF.Max(0f, npc.SuppliesDays - drain);
             }
 
-            // 生物感染/孢子异变（受年龄与体质的免疫易感系数影响）
+            // 生物感染/孢子异变（受密闭隔离舱、医疗工具及体质免疫系数共同影响）
             if (Profile.BioMutation >= 0.35f && npc.InfectionState == HealthInfectionState.Susceptible)
             {
-                float medProt = npc.ActiveMedicalProtection;
-                float infectProb = 0.025f * Profile.BioMutation * intensity * npc.InfectionSusceptibility * MathF.Max(0.15f, 1f - medProt * 0.80f) * dtSec;
+                float medProt = MathF.Max(npc.ActiveMedicalProtection, npc.ActiveShelterBioMitigation);
+                float infectProb = 0.025f * Profile.BioMutation * intensity * npc.InfectionSusceptibility * MathF.Max(0.10f, 1f - medProt * 0.85f) * dtSec;
                 if (rng.NextDouble() < infectProb)
                 {
                     npc.InfectionState = HealthInfectionState.Infected;
@@ -462,33 +463,33 @@ public sealed class ProceduralDisasterModule : IDisasterModule
                 }
             }
 
-            // 多维持续环境掉血（各维度分别受对应自制工具与掩体固守克制！）
+            // 多维持续环境掉血（各维度分别受对应自制工具与自建防空洞/隔离舱克制！）
             float rawDps = 0f;
             if (Profile.FireHeat > 0.15f)
             {
-                float fireProt = npc.EquippedTool != null ? npc.EquippedTool.FireSuppression * 0.65f : 0f;
-                rawDps += Profile.FireHeat * 0.024f * (1f - fireProt);
+                float fireProt = MathF.Max(npc.EquippedTool != null ? npc.EquippedTool.FireSuppression * 0.65f : 0f, npc.ActiveShelterFireMitigation);
+                rawDps += Profile.FireHeat * 0.024f * MathF.Max(0.12f, 1f - fireProt);
             }
             if (Profile.ToxicBio > 0.15f)
             {
-                float medProt = npc.ActiveMedicalProtection * 0.72f;
-                rawDps += Profile.ToxicBio * 0.022f * (1f - medProt);
+                float medProt = MathF.Max(npc.ActiveMedicalProtection * 0.72f, npc.ActiveShelterBioMitigation);
+                rawDps += Profile.ToxicBio * 0.022f * MathF.Max(0.12f, 1f - medProt);
             }
             if (Profile.ThermalExtreme > 0.15f)
             {
-                float shelterProt = npc.CurrentAction == ActionType.FortifyShelter ? 0.58f : 0f;
+                float shelterProt = MathF.Max(npc.CurrentAction == ActionType.FortifyShelter ? 0.45f : 0f, npc.ActiveShelterThermalMitigation);
                 float toolProt = npc.EquippedTool != null
-                    ? MathF.Max(npc.EquippedTool.BlastShielding, npc.EquippedTool.MedicalProtection) * 0.50f
+                    ? MathF.Max(npc.EquippedTool.BlastShielding, npc.EquippedTool.MedicalProtection) * 0.45f
                     : 0f;
-                rawDps += Profile.ThermalExtreme * 0.020f * MathF.Max(0.18f, 1f - shelterProt - toolProt);
+                rawDps += Profile.ThermalExtreme * 0.020f * MathF.Max(0.12f, 1f - MathF.Max(shelterProt, toolProt));
             }
             if (Profile.KineticShock > 0.25f)
             {
-                float shieldProt = npc.ActiveBlastShield * 0.65f + (npc.CurrentAction == ActionType.FortifyShelter ? 0.35f : 0f);
-                rawDps += Profile.KineticShock * 0.012f * MathF.Max(0.20f, 1f - shieldProt);
+                float shieldProt = MathF.Max(npc.ActiveBlastShield * 0.65f + (npc.CurrentAction == ActionType.FortifyShelter ? 0.30f : 0f), npc.ActiveShelterBlastMitigation);
+                rawDps += Profile.KineticShock * 0.012f * MathF.Max(0.14f, 1f - shieldProt);
             }
             if (rawDps < 0.008f)
-                rawDps = 0.014f;
+                rawDps = 0.014f * MathF.Max(0.18f, 1f - MathF.Max(npc.ActiveShelterBlastMitigation, npc.ActiveShelterThermalMitigation));
 
             // 乘车可提供轻微短时车厢遮挡（30%）
             if (npc.VehicleId != null) rawDps *= 0.70f;
@@ -550,12 +551,14 @@ public sealed class ProceduralDisasterModule : IDisasterModule
         for (int i = 0; i < npcs.Count; i++)
         {
             var n = npcs[i];
-            if (!n.IsAlive) continue;
+            if (!n.IsAlive || n.HasEscapedRegion) continue;
             float dx = n.X - tx;
             float dz = n.Z - tz;
             if (dx * dx + dz * dz > r2) continue;
 
             float dmg = (0.35f + Profile.KineticShock * 0.45f) * (n.CurrentAction == ActionType.FortifyShelter ? 0.55f : 1.0f);
+            if (n.ActiveShelterBlastMitigation > 0.05f)
+                dmg *= MathF.Max(0.15f, 1f - n.ActiveShelterBlastMitigation);
             float shield = MathF.Max(n.ActiveBlastShield, n.ActiveMedicalProtection * 0.5f);
             if (shield > 0.1f && n.EquippedTool != null)
             {

@@ -3,6 +3,7 @@ using Core.Simulation.Agents;
 using Core.Simulation.BeliefSystem;
 using Core.Simulation.Crises;
 using Core.Simulation.Traffic;
+using Core.Simulation.World;
 
 namespace Core.Simulation.Analytics;
 
@@ -42,6 +43,9 @@ public readonly record struct SurvivorProfile(
     float Health,
     float SuppliesDays,
     bool InSafeZone,
+    bool HasEscapedRegion,
+    string EscapedDirectionLabel,
+    bool InBuiltShelter,
     DeathCause CauseOfDeath,
     string LastMemory)
 {
@@ -59,6 +63,10 @@ public sealed class SurvivalReport
     public int Survivors { get; init; }
     public float SurvivalRatePercent => TotalPopulation > 0 ? (Survivors * 100f / TotalPopulation) : 0f;
     public int SafeZoneSurvivors { get; init; }
+    public int EscapedRegionSurvivors { get; init; }
+    public int BuiltSheltersCount { get; init; }
+    public int ShelteredSurvivors { get; init; }
+    public List<string> NotableShelters { get; init; } = new();
     public Dictionary<DeathCause, int> DeathsByCause { get; init; } = new();
     /// <summary>
     /// 动态随机/AI原创灾难的细分死因统计（如“极寒暴风雪冻毙”: 12，“近地陨石撞击”: 5）
@@ -174,9 +182,10 @@ public static class SurvivalReportGenerator
         RoadGraph roadGraph,
         KolSystem? kols,
         double avgTickMs,
-        CrisisSolutionPlan? crisisPlan = null)
+        CrisisSolutionPlan? crisisPlan = null,
+        IReadOnlyList<BuiltShelter>? builtShelters = null)
     {
-        int survivors = 0, safeZone = 0;
+        int survivors = 0, safeZone = 0, escapedRegion = 0, shelteredAlive = 0;
         var deaths = new Dictionary<DeathCause, int>();
         var dynamicDeaths = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (DeathCause c in Enum.GetValues<DeathCause>()) deaths[c] = 0;
@@ -190,6 +199,8 @@ public static class SurvivalReportGenerator
             {
                 survivors++;
                 if (n.InSafeZone) safeZone++;
+                if (n.HasEscapedRegion) escapedRegion++;
+                if (n.ShelteredInId.HasValue) shelteredAlive++;
                 if (!n.IsKol && n.FollowingKolId is int kid)
                 {
                     survivingFollowersByKol.TryGetValue(kid, out int cur);
@@ -267,7 +278,7 @@ public static class SurvivalReportGenerator
             var profile = new SurvivorProfile(
                 n.Id, n.Name, n.Role, n.Occupation, n.Gender, n.Age, n.Build, n.IsKol, ideology, factionLabel,
                 n.EquippedTool?.Name ?? string.Empty,
-                n.Health, n.SuppliesDays, n.InSafeZone, n.CauseOfDeath, lastMem);
+                n.Health, n.SuppliesDays, n.InSafeZone, n.HasEscapedRegion, n.EscapedDirectionLabel, n.ShelteredInId.HasValue, n.CauseOfDeath, lastMem);
 
             if (n.IsAlive)
                 survivorProfiles.Add(profile);
@@ -299,6 +310,17 @@ public static class SurvivalReportGenerator
             ["极度利己派(囤积掠夺)"]  = CountGroup(npcs, n => n.Traits.Altruism < 0.30f)
         };
 
+        var notableShelters = new List<string>(8);
+        if (builtShelters != null)
+        {
+            for (int i = 0; i < Math.Min(8, builtShelters.Count); i++)
+            {
+                var sh = builtShelters[i];
+                string st = sh.IsOperational ? $"完好{sh.Integrity * 100:F0}%" : "已坍塌";
+                notableShelters.Add($"【{sh.Name}】({sh.GetKindLabel()}·{sh.BuilderName}建·峰值{sh.PeakOccupants}人·余粮{sh.StoredFoodDays:F1}天·{st})");
+            }
+        }
+
         return new SurvivalReport
         {
             Seed = seed,
@@ -308,6 +330,10 @@ public static class SurvivalReportGenerator
             TotalPopulation = npcs.Count,
             Survivors = survivors,
             SafeZoneSurvivors = safeZone,
+            EscapedRegionSurvivors = escapedRegion,
+            BuiltSheltersCount = builtShelters?.Count ?? 0,
+            ShelteredSurvivors = shelteredAlive,
+            NotableShelters = notableShelters,
             DeathsByCause = deaths,
             DynamicDeathsByLabel = dynamicDeaths,
             TraitGroupSurvival = traitGroups,

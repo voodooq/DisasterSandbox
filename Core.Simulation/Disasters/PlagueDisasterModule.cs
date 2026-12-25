@@ -149,14 +149,14 @@ public sealed class PlagueDisasterModule : IDisasterModule
         for (int i = 0; i < npcs.Count; i++)
         {
             var n = npcs[i];
-            if (!n.IsAlive) continue;
+            if (!n.IsAlive || n.HasEscapedRegion) continue;
 
             if (n.InfectionState == HealthInfectionState.Susceptible)
             {
                 int idx = grid.ToCellIndex(n.X, n.Z);
                 float pDensity = grid.PathogenDensity[idx];
-                float medShield = n.ActiveMedicalProtection;
-                if (pDensity > 0.10f && rng.NextDouble() < pDensity * (1f - medShield * 0.72f) * 0.017f * n.InfectionSusceptibility * dtSec)
+                float medShield = MathF.Max(n.ActiveMedicalProtection, n.ActiveShelterBioMitigation);
+                if (pDensity > 0.10f && rng.NextDouble() < pDensity * (1f - medShield * 0.80f) * 0.017f * n.InfectionSusceptibility * dtSec)
                 {
                     n.InfectionState = HealthInfectionState.Exposed;
                     n.InfectionTimerHours = 2.2f;
@@ -174,8 +174,8 @@ public sealed class PlagueDisasterModule : IDisasterModule
             }
             else if (n.InfectionState == HealthInfectionState.Infected)
             {
-                float medShield = n.ActiveMedicalProtection;
-                n.Health -= n.ScaleIncomingDamage(0.018f * (1f - medShield * 0.55f) * dtSec);
+                float medShield = MathF.Max(n.ActiveMedicalProtection, n.ActiveShelterBioMitigation * 0.85f);
+                n.Health -= n.ScaleIncomingDamage(0.018f * (1f - medShield * 0.58f) * dtSec);
                 n.InfectionTimerHours -= dtHours;
                 if (n.Health <= 0f)
                 {

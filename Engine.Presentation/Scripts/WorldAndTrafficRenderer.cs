@@ -43,6 +43,9 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private MultiMeshInstance3D _roadHeatmapMmi = null!;
 	private MultiMeshInstance3D _kolBeaconMmi = null!;
 	private MultiMeshInstance3D _kolAuraMmi = null!;
+	private MultiMeshInstance3D _shelterDomeMmi = null!;
+	private MultiMeshInstance3D _shelterRingMmi = null!;
+	private MultiMeshInstance3D _shelterBeaconMmi = null!;
 	private DisasterVfxManager _vfxManager = null!;
 	private MeshInstance3D _selectionRing = null!;
 
@@ -77,6 +80,18 @@ public partial class WorldAndTrafficRenderer : Node3D
 		var auraMesh = new TorusMesh { InnerRadius = 0.92f, OuterRadius = 1.0f, Rings = 24, RingSegments = 6 };
 		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.42f);
 		_kolAuraMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+
+		// 4.5 NPC 自建防空洞 / 抗灾庇护所 3D 可视化池（半埋加固装甲穹顶 + 庇护范围光圈 + 顶部应急状态灯）
+		var domeMesh = new CylinderMesh { TopRadius = 3.2f, BottomRadius = 4.8f, Height = 2.6f, RadialSegments = 10 };
+		_shelterDomeMmi = CreatePool(this, "BuiltShelterDomes", domeMesh, 16, useInstanceColor: true, unshaded: false);
+
+		var shRingMesh = new TorusMesh { InnerRadius = 0.94f, OuterRadius = 1.0f, Rings = 28, RingSegments = 6 };
+		_shelterRingMmi = CreatePool(this, "BuiltShelterRings", shRingMesh, 16, useInstanceColor: true, unshaded: true, transparentAlpha: 0.36f);
+		_shelterRingMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+
+		var shLightMesh = new SphereMesh { Radius = 0.65f, Height = 1.3f, RadialSegments = 8, Rings = 6 };
+		_shelterBeaconMmi = CreatePool(this, "BuiltShelterBeacons", shLightMesh, 16, useInstanceColor: true, unshaded: true);
+		_shelterBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
 		// 5. 选中 NPC 的高亮光环（关闭阴影）
 		_selectionRing = new MeshInstance3D
@@ -858,6 +873,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 		SyncRoadHeatmap(engine.Layout);
 		SyncVehicles(engine.Vehicles, engine.Layout);
 		SyncKolMarkers(engine);
+		SyncBuiltShelters(engine);
 		_vfxManager.Sync(engine, deltaSec);
 
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
@@ -1041,5 +1057,60 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 		beaconMm.VisibleInstanceCount = idx;
 		auraMm.VisibleInstanceCount = idx;
+	}
+
+	private void SyncBuiltShelters(SimulationEngine engine)
+	{
+		var domeMm = _shelterDomeMmi.Multimesh;
+		var ringMm = _shelterRingMmi.Multimesh;
+		var lightMm = _shelterBeaconMmi.Multimesh;
+		var shelters = engine.BuiltShelters;
+		var layout = engine.Layout;
+		int idx = 0;
+
+		for (int i = 0; i < shelters.Count && idx < domeMm.InstanceCount; i++)
+		{
+			var sh = shelters[i];
+			if (!sh.IsOperational) continue;
+
+			float gy = layout.SampleTerrainHeight(sh.X, sh.Z);
+			float sizeMul = 1.0f + MathF.Min(0.45f, sh.ReinforceCount * 0.12f);
+
+			Color domeCol = sh.Kind switch
+			{
+				ShelterKind.BioHermetic   => new Color(0.22f, 0.56f, 0.68f), // 医疗密封青蓝
+				ShelterKind.ThermalCamp   => new Color(0.66f, 0.48f, 0.24f), // 抗寒保温暖棕
+				ShelterKind.FirebreakFort => new Color(0.58f, 0.30f, 0.26f), // 防火防尸砖红
+				_                         => new Color(0.36f, 0.41f, 0.48f)  // 防空洞钢筋混凝土灰
+			};
+			// 结构受损时逐渐发暗警示
+			float dmgTint = 0.45f + 0.55f * sh.Integrity;
+			domeCol = new Color(domeCol.R * dmgTint, domeCol.G * dmgTint, domeCol.B * dmgTint);
+
+			var domeBasis = Basis.Identity.Scaled(new Vector3(sizeMul, sizeMul, sizeMul));
+			domeMm.SetInstanceTransform(idx, new Transform3D(domeBasis, new Vector3(sh.X, gy + 1.15f * sizeMul, sh.Z)));
+			domeMm.SetInstanceColor(idx, domeCol);
+
+			Color statusCol = sh.Integrity >= 0.65f
+				? new Color(0.22f, 0.92f, 0.62f) // 完好青绿
+				: sh.Integrity >= 0.30f
+					? new Color(0.98f, 0.76f, 0.20f) // 受损琥珀
+					: new Color(0.98f, 0.26f, 0.24f); // 濒临坍塌赤红
+
+			var ringBasis = Basis.Identity.Scaled(new Vector3(sh.Radius, 1.0f, sh.Radius));
+			ringMm.SetInstanceTransform(idx, new Transform3D(ringBasis, new Vector3(sh.X, gy + 0.32f, sh.Z)));
+			ringMm.SetInstanceColor(idx, statusCol);
+
+			float pulse = 0.85f + 0.25f * Mathf.Sin(_clock * 4.2f + i);
+			var lightBasis = Basis.Identity.Scaled(new Vector3(pulse, pulse, pulse));
+			lightMm.SetInstanceTransform(idx, new Transform3D(lightBasis, new Vector3(sh.X, gy + 2.85f * sizeMul, sh.Z)));
+			lightMm.SetInstanceColor(idx, statusCol);
+
+			idx++;
+		}
+
+		domeMm.VisibleInstanceCount = idx;
+		ringMm.VisibleInstanceCount = idx;
+		lightMm.VisibleInstanceCount = idx;
 	}
 }

@@ -72,6 +72,13 @@ public sealed class SimulationEngine
     public int MutualAidSavesThisRun { get; private set; }
     public int DistressCallsThisRun { get; private set; }
     /// <summary>
+    /// 全城由 NPC 消耗物资与工具自发建造的物理防空洞 / 抗毒隔离舱 / 防火堡垒列表
+    /// </summary>
+    public List<BuiltShelter> BuiltShelters { get; } = new(16);
+    public int EscapedRegionCount { get; private set; }
+    public const int MaxBuiltShelters = 12;
+    public const float RegionalEscapeMinFoodDays = 1.2f;
+    /// <summary>
     /// 供表现层底部互动广场实时消费的事件队列（含 NPC 死因、争斗、抢粮、结盟、站队与造物）
     /// </summary>
     public Queue<WorldFeedEvent> PendingUiFeedEvents { get; } = new();
@@ -842,6 +849,9 @@ public sealed class SimulationEngine
         // 5. 行人默认沿人行道顺滑行进，近身遇火/遇尸灵活跨路切线逃生
         StepAgents(dtSec);
 
+        // 5.2 结算全城自建防空洞/庇护所防护、掩体耐久磨损与储粮配给，以及四向边界逃离灾难地判定
+        StepSheltersAndRegionalEscape(dtSec);
+
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
         StepCraftedTools(dtSec);
 
@@ -1290,6 +1300,14 @@ public sealed class SimulationEngine
             var npc = Agents[i];
             if (!npc.IsAlive) continue;
             alive++;
+            if (npc.HasEscapedRegion)
+            {
+                // 已携带足量口粮/载具从安全通道成功逃离灾难地，保持静默安全状态
+                npc.VelX = 0f;
+                npc.VelZ = 0f;
+                npc.Panic = MathF.Max(0f, npc.Panic - 0.12f * dtSec);
+                continue;
+            }
             panicSum += npc.Panic;
             if (npc.CurrentAction == ActionType.LootSupplies) looters++;
 
@@ -1639,6 +1657,10 @@ public sealed class SimulationEngine
             }
             else if (plan.Mode == MoveMode.Evade)
             {
+                // 动态评估四向出城口与已建防空洞安全度，绝不死板硬往北山跑！
+                var (safeX, safeZ) = FindSafestEscapeTarget(npc.X, npc.Z);
+                int e = PickEdgeTowardPoint(currentNode, prevNode, safeX, safeZ, avoidHazard: true);
+                if (e >= 0) return e;
                 int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
                 if (evacE >= 0) return evacE;
             }
@@ -1686,11 +1708,27 @@ public sealed class SimulationEngine
             if (hospEdge >= 0) return hospEdge;
         }
 
-        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger || npc.AiTargetIntent == "north_camp")
+        if (npc.AiTargetIntent == "north_camp")
         {
-            // 撤离模式：走 Dijkstra 最短路（步行允许走盘山土路），若脚下有火则避开
             int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
             if (evacEdge >= 0) return evacEdge;
+        }
+        else if (npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb" && TryResolveLandmarkPoint(npc.AiTargetIntent, out float exX, out float exZ))
+        {
+            int exitEdge = PickEdgeTowardPoint(currentNode, prevNode, exX, exZ, avoidHazard: true);
+            if (exitEdge >= 0) return exitEdge;
+        }
+        else if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+        {
+            // 未锁定北山时：智能评估全城五方位灾情与已建完好掩体，优先朝真正无灾方向突围或就近入洞！
+            var (safeX, safeZ) = FindSafestEscapeTarget(npc.X, npc.Z);
+            if (safeZ <= Layout.SafeZoneZ + 12f)
+            {
+                int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+                if (evacEdge >= 0) return evacEdge;
+            }
+            int dynEdge = PickEdgeTowardPoint(currentNode, prevNode, safeX, safeZ, avoidHazard: true);
+            if (dynEdge >= 0) return dynEdge;
         }
 
         if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
@@ -1739,15 +1777,466 @@ public sealed class SimulationEngine
             case "north_camp":
                 x = 0f; z = Layout.SafeZoneZ - 14f; return true;
             case "south_gate":
-                x = 0f; z = half * 0.85f; return true;
+                x = 0f; z = half * 0.94f; return true;
             case "east_suburb":
-                x = half * 0.78f; z = Layout.UrbanCenterZ; return true;
+                x = half * 0.92f; z = Layout.UrbanCenterZ; return true;
             case "west_suburb":
-                x = -half * 0.78f; z = Layout.UrbanCenterZ; return true;
+                x = -half * 0.92f; z = Layout.UrbanCenterZ; return true;
             default:
                 x = 0f; z = 0f; return false;
         }
     }
+
+    /// <summary>
+    /// 实时评估全城 5 方位（北/南/东/西/中）当前灾情强度，帮助独立 AI 灵活决策“往哪边逃离”或“在哪自建防空洞”
+    /// </summary>
+    public string BuildSectorHazardBrief()
+    {
+        float half = Config.MapSizeMeters * 0.5f;
+        float SampleSector(float cx, float cz)
+        {
+            float sum = 0f;
+            float peak = 0f;
+            int cnt = 0;
+            float span = half * 0.24f;
+            for (int dz = -1; dz <= 1; dz++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    float px = Math.Clamp(cx + dx * span, -half * 0.92f, half * 0.92f);
+                    float pz = Math.Clamp(cz + dz * span, -half * 0.92f, half * 0.92f);
+                    float h = Grid.SampleHazardAt(px, pz);
+                    sum += h;
+                    if (h > peak) peak = h;
+                    cnt++;
+                }
+            }
+            return Math.Clamp(peak * 0.65f + (sum / Math.Max(1, cnt)) * 0.35f, 0f, 1f);
+        }
+
+        string Fmt(string dir, float h)
+        {
+            int pct = (int)MathF.Round(h * 100f);
+            string tag = h >= 0.55f ? "高危" : (h >= 0.22f ? "中危" : "安全");
+            return $"{dir}:{tag}{pct}%";
+        }
+
+        float hN = SampleSector(0f, -half * 0.68f);
+        float hS = SampleSector(0f, half * 0.72f);
+        float hE = SampleSector(half * 0.72f, Layout.UrbanCenterZ);
+        float hW = SampleSector(-half * 0.72f, Layout.UrbanCenterZ);
+        float hC = SampleSector(0f, Layout.UrbanCenterZ);
+        return $"{Fmt("北", hN)} {Fmt("南", hS)} {Fmt("东", hE)} {Fmt("西", hW)} {Fmt("中", hC)}";
+    }
+
+    /// <summary>
+    /// 综合评估北/南/东/西四向逃生出口与全城完好有空位的自建掩体，返回当前真正风险最低的避险/逃离目标坐标
+    /// </summary>
+    public (float X, float Z) FindSafestEscapeTarget(float fromX, float fromZ)
+    {
+        float half = Config.MapSizeMeters * 0.5f;
+        (float X, float Z, float BaseBias)[] exits =
+        {
+            (0f, -half * 0.86f, 0.0f),                   // 北山通道
+            (0f, half * 0.88f, 0.03f),                   // 南城高速出口
+            (half * 0.86f, Layout.UrbanCenterZ, 0.04f),  // 东郊公路出口
+            (-half * 0.86f, Layout.UrbanCenterZ, 0.04f)  // 西郊乡道出口
+        };
+
+        float bestScore = float.MaxValue;
+        float bestX = exits[0].X, bestZ = exits[0].Z;
+
+        for (int i = 0; i < exits.Length; i++)
+        {
+            var ex = exits[i];
+            float hEnd = Grid.SampleHazardAt(ex.X, ex.Z);
+            float hMid = Grid.SampleHazardAt((fromX + ex.X) * 0.5f, (fromZ + ex.Z) * 0.5f);
+            float distNorm = MathF.Sqrt((ex.X - fromX) * (ex.X - fromX) + (ex.Z - fromZ) * (ex.Z - fromZ)) / MathF.Max(100f, Config.MapSizeMeters);
+            float score = hEnd * 2.6f + hMid * 1.1f + distNorm * 0.55f + ex.BaseBias;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestX = ex.X;
+                bestZ = ex.Z;
+            }
+        }
+
+        // 若附近存在完好且仍有余位的自建防空洞/庇护所，且其当前防护后风险更低，亦可优先就近投奔避险
+        for (int i = 0; i < BuiltShelters.Count; i++)
+        {
+            var sh = BuiltShelters[i];
+            if (!sh.IsOperational || sh.OccupantCount >= sh.Capacity) continue;
+            float distNorm = MathF.Sqrt((sh.X - fromX) * (sh.X - fromX) + (sh.Z - fromZ) * (sh.Z - fromZ)) / MathF.Max(100f, Config.MapSizeMeters);
+            float rawH = Grid.SampleHazardAt(sh.X, sh.Z);
+            float effectiveRisk = rawH * (1f - sh.ProtectionLevel * 0.80f) + distNorm * 0.45f;
+            if (effectiveRisk < bestScore)
+            {
+                bestScore = effectiveRisk;
+                bestX = sh.X;
+                bestZ = sh.Z;
+            }
+        }
+
+        return (bestX, bestZ);
+    }
+
+    /// <summary>
+    /// 每步更新自建防空洞的真实承压损耗、入住者 5 维物理减伤缓存、掩体公共储粮配给，以及四向边界逃离灾难地判定
+    /// </summary>
+    private void StepSheltersAndRegionalEscape(float dtSec)
+    {
+        float half = Config.MapSizeMeters * 0.5f;
+
+        // 1. 清空每步实时掩体庇护状态，并更新每座掩体在灾场中的物理损耗
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            a.ShelteredInId = null;
+            a.ActiveShelterFireMitigation = 0f;
+            a.ActiveShelterBlastMitigation = 0f;
+            a.ActiveShelterBioMitigation = 0f;
+            a.ActiveShelterThermalMitigation = 0f;
+            a.ActiveShelterZombieMitigation = 0f;
+        }
+
+        for (int s = 0; s < BuiltShelters.Count; s++)
+        {
+            var sh = BuiltShelters[s];
+            sh.OccupantCount = 0;
+            if (!sh.IsOperational) continue;
+
+            // 处于灾场中的掩体替里面的人扛下灾害，结构耐久真实磨损（无工具/人力维护会被打穿坍塌）
+            float localFire = Grid.FireIntensity[Grid.ToCellIndex(sh.X, sh.Z)];
+            float localAnom = Grid.AnomalyHazard[Grid.ToCellIndex(sh.X, sh.Z)];
+            float stress = MathF.Max(localFire * (sh.Kind == ShelterKind.FirebreakFort ? 0.45f : 0.85f),
+                                     localAnom * (sh.Kind == ShelterKind.Bunker ? 0.55f : 0.78f));
+            if (stress > 0.18f)
+            {
+                sh.Integrity = MathF.Max(0f, sh.Integrity - stress * 0.0042f * dtSec);
+                if (!sh.IsOperational)
+                {
+                    RecordTimelineStep("掩体垮塌", $"【{sh.Name}】承受过高灾害冲击彻底坍塌，避难者被迫撤离");
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Conflict,
+                        "skull_danger",
+                        $"🏚️ 掩体垮塌：【{sh.Name}】结构耐久归零坍塌，内部避难者暴露于险境！",
+                        sh.BuilderNpcId, sh.X, sh.Z);
+                    Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                        NewsAlertSeverity.Warning,
+                        $"🏚️ 防线失守：NPC 自建的【{sh.Name}】被强灾冲毁坍塌！",
+                        sh.X, sh.Z));
+                    continue;
+                }
+            }
+
+            // 为庇护半径内的存活步行市民提供按容量限制的真实物理庇护 + 公共应急储粮配给
+            float r2 = sh.Radius * sh.Radius;
+            float mFire = sh.GetMitigation(ShelterThreatChannel.Fire);
+            float mBlast = sh.GetMitigation(ShelterThreatChannel.BlastKinetic);
+            float mBio = sh.GetMitigation(ShelterThreatChannel.ToxicBio);
+            float mTherm = sh.GetMitigation(ShelterThreatChannel.Thermal);
+            float mZomb = sh.GetMitigation(ShelterThreatChannel.ZombieMelee);
+
+            for (int i = 0; i < Agents.Count && sh.OccupantCount < sh.Capacity; i++)
+            {
+                var a = Agents[i];
+                if (!a.IsAlive || a.HasEscapedRegion || a.VehicleId != null || a.ShelteredInId != null) continue;
+                float dx = a.X - sh.X;
+                float dz = a.Z - sh.Z;
+                if (dx * dx + dz * dz > r2) continue;
+
+                a.ShelteredInId = sh.Id;
+                a.ActiveShelterFireMitigation = mFire;
+                a.ActiveShelterBlastMitigation = mBlast;
+                a.ActiveShelterBioMitigation = mBio;
+                a.ActiveShelterThermalMitigation = mTherm;
+                a.ActiveShelterZombieMitigation = mZomb;
+                sh.OccupantCount++;
+
+                // 掩体公共应急储粮池：个人断粮时自动分发，耗尽后防空洞内同样会饿死！
+                if (a.SuppliesDays < 0.70f && sh.StoredFoodDays >= 0.55f)
+                {
+                    float give = MathF.Min(0.85f, sh.StoredFoodDays);
+                    sh.StoredFoodDays -= give;
+                    a.SuppliesDays += give;
+                }
+            }
+
+            if (sh.OccupantCount > sh.PeakOccupants)
+                sh.PeakOccupants = sh.OccupantCount;
+        }
+
+        // 2. 四向边界逃离灾难地判定（需抵达北/南/东/西任意未封堵出口 + 携带足够长途口粮>=1.2天或乘坐有油载具）
+        float borderThreshold = half * 0.84f;
+        int escapedNow = 0;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive) continue;
+            if (a.HasEscapedRegion)
+            {
+                escapedNow++;
+                continue;
+            }
+            if (a.IsTrapped || a.IsShockFrozen || a.IsBleeding) continue;
+
+            bool nearNorth = a.Z <= -borderThreshold;
+            bool nearSouth = a.Z >= borderThreshold;
+            bool nearEast = a.X >= borderThreshold;
+            bool nearWest = a.X <= -borderThreshold;
+            if (!nearNorth && !nearSouth && !nearEast && !nearWest) continue;
+
+            // 必须主动处于逃离/撤离意图，且出口未被烈火或重灾完全封死
+            bool intendingEscape = a.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger
+                || (a.MovePlan is { Mode: MoveMode.Evade or MoveMode.GotoPoint })
+                || (a.MovePlan is { Mode: MoveMode.GotoLandmark } mp && mp.Landmark is "north_camp" or "south_gate" or "east_suburb" or "west_suburb");
+            if (!intendingEscape) continue;
+
+            float exitHazard = Grid.SampleHazardAt(a.X, a.Z);
+            if (exitHazard >= 0.35f) continue;
+
+            // 硬核资源门槛：徒步远逃必须有 >=1.2 天长途口粮（或持有开路机动工具降低至 0.85 天），或乘坐有油逃生车辆
+            bool hasRunningCar = a.VehicleId is int vid && vid >= 0 && vid < Vehicles.Count
+                && !Vehicles[vid].IsAbandoned && !Vehicles[vid].IsDestroyed && Vehicles[vid].Fuel > 4f;
+            float minFood = (a.EquippedTool != null && a.EquippedTool.MobilityUtility >= 0.35f) ? 0.85f : RegionalEscapeMinFoodDays;
+            if (!hasRunningCar && a.SuppliesDays < minFood) continue;
+
+            // 成功突围逃离受灾城市！
+            string dirLabel = nearSouth ? "南城高速出口"
+                : nearEast ? "东郊公路出口"
+                : nearWest ? "西郊乡道出口"
+                : "北山边界通道";
+
+            a.HasEscapedRegion = true;
+            a.EscapedDirectionLabel = dirLabel;
+            a.InSafeZone = true;
+            a.VehicleId = null;
+            a.VelX = 0f;
+            a.VelZ = 0f;
+            escapedNow++;
+
+            string modeTag = hasRunningCar ? "驾车" : $"携带{a.SuppliesDays:F1}天口粮徒步";
+            a.PushMemory(ElapsedSimHours, $"[逃离灾难地] {modeTag}经{dirLabel}成功突围撤出受灾城市！", 0.98f);
+            if (escapedNow <= 8)
+                RecordTimelineStep("逃离灾区", $"{a.Occupation}{a.Name}{modeTag}从{dirLabel}成功逃离灾难地");
+            PushWorldFeedEvent(
+                WorldFeedKind.Milestone,
+                "car_go",
+                $"🚀 成功逃离：{a.Occupation}{a.Name} {modeTag}经【{dirLabel}】彻底逃离灾难地！",
+                a.Id, a.X, a.Z);
+        }
+
+        EscapedRegionCount = escapedNow;
+    }
+
+    /// <summary>
+    /// 执行 AI 自主发起的防空洞/抗灾庇护所建造、加固、公共存粮或入住指令（严格校验物资与工具门槛，绝不白嫖无敌！）
+    /// </summary>
+    public bool ApplyShelterAction(NPCAgent actor, ShelterActionOrder order)
+    {
+        if (!actor.IsAlive || actor.HasEscapedRegion || actor.IsTrapped) return false;
+        string act = (order.ActionType ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(act) || act == "none") return false;
+
+        if (act == "build")
+        {
+            // 若 24m 内已有完好掩体，自动转为协作加固扩容而非叠罗汉乱建
+            BuiltShelter? nearby = FindNearestOperationalShelter(actor.X, actor.Z, maxDist: 24f);
+            if (nearby != null)
+                return ApplyShelterAction(actor, order with { ActionType = "reinforce", ShelterId = nearby.Id });
+
+            if (BuiltShelters.Count(s => s.IsOperational) >= MaxBuiltShelters)
+                return false;
+
+            // 校验硬核建造代价（三选一：工具+少量口粮 / 自身充裕物资 / KOL 公共粮仓）
+            bool hasUsableTool = actor.EquippedTool != null && actor.EquippedTool.Durability >= 0.25f;
+            bool paid = false;
+            float initialFoodStock = 0f;
+
+            if (actor.IsKol && actor.FactionSupplies >= 2.5f)
+            {
+                actor.FactionSupplies -= 1.4f;
+                initialFoodStock = 1.2f;
+                if (hasUsableTool) actor.EquippedTool!.Durability = MathF.Max(0f, actor.EquippedTool.Durability - 0.15f);
+                paid = true;
+            }
+            else if (hasUsableTool && actor.SuppliesDays >= 1.10f)
+            {
+                actor.EquippedTool!.Durability = MathF.Max(0f, actor.EquippedTool.Durability - 0.25f);
+                actor.SuppliesDays -= 0.35f;
+                initialFoodStock = actor.SuppliesDays >= 2.2f ? 0.6f : 0f;
+                if (initialFoodStock > 0f) actor.SuppliesDays -= initialFoodStock;
+                paid = true;
+            }
+            else if (actor.SuppliesDays >= 1.75f)
+            {
+                actor.SuppliesDays -= 0.85f;
+                paid = true;
+            }
+
+            if (!paid)
+            {
+                actor.PushMemory(ElapsedSimHours, "想修建防空洞但缺乏足够物资储备或工具，需先搜集粮食/制作工具", 0.72f);
+                return false;
+            }
+
+            bool isBuilder = actor.Role == AgentRole.Engineer
+                || actor.Occupation.Contains("建筑", StringComparison.Ordinal)
+                || actor.Occupation.Contains("工程", StringComparison.Ordinal)
+                || actor.Occupation.Contains("工兵", StringComparison.Ordinal)
+                || actor.Occupation.Contains("电工", StringComparison.Ordinal)
+                || actor.Occupation.Contains("木匠", StringComparison.Ordinal)
+                || actor.Occupation.Contains("钳工", StringComparison.Ordinal);
+
+            var (sx, sz) = Layout.PushOutOfBuildings(actor.X, actor.Z, radius: 4.5f);
+            string cleanName = string.IsNullOrWhiteSpace(order.Name) ? $"{actor.Name}的{GetDefaultShelterName(order.Kind)}" : order.Name.Trim();
+            if (cleanName.Length > 16) cleanName = cleanName[..16];
+
+            float prot = 0.64f + (isBuilder ? 0.14f : 0f) + (hasUsableTool ? 0.08f : 0f);
+            var shelter = new BuiltShelter
+            {
+                Id = BuiltShelters.Count,
+                Name = cleanName,
+                Kind = order.Kind,
+                BuilderNpcId = actor.Id,
+                BuilderName = actor.Name,
+                BuilderOccupation = actor.Occupation,
+                BuiltAtSimHour = ElapsedSimHours,
+                X = sx,
+                Z = sz,
+                Radius = isBuilder ? 18f : 15f,
+                Capacity = isBuilder ? 10 : 7,
+                Integrity = 1.0f,
+                ProtectionLevel = Math.Clamp(prot, 0.58f, 0.90f),
+                StoredFoodDays = initialFoodStock
+            };
+
+            BuiltShelters.Add(shelter);
+            actor.SheltersBuiltCount++;
+            actor.CurrentAction = ActionType.FortifyShelter;
+            actor.X = sx;
+            actor.Z = sz;
+            actor.TargetX = sx;
+            actor.TargetZ = sz;
+            actor.MovePlan = new AutonomousMovePlan { Mode = MoveMode.Hold, Reason = $"驻守【{shelter.Name}】" };
+
+            // 立刻刷新建造者当帧庇护系数
+            actor.ShelteredInId = shelter.Id;
+            actor.ActiveShelterFireMitigation = shelter.GetMitigation(ShelterThreatChannel.Fire);
+            actor.ActiveShelterBlastMitigation = shelter.GetMitigation(ShelterThreatChannel.BlastKinetic);
+            actor.ActiveShelterBioMitigation = shelter.GetMitigation(ShelterThreatChannel.ToxicBio);
+            actor.ActiveShelterThermalMitigation = shelter.GetMitigation(ShelterThreatChannel.Thermal);
+            actor.ActiveShelterZombieMitigation = shelter.GetMitigation(ShelterThreatChannel.ZombieMelee);
+            shelter.OccupantCount = 1;
+            shelter.PeakOccupants = 1;
+
+            string msg = $"🏗️ 建成掩体：{actor.Occupation}{actor.Name} 消耗物资工具建成【{shelter.Name}】({shelter.GetKindLabel()} · 容{shelter.Capacity}人 · 防护{shelter.ProtectionLevel * 100:F0}%)！";
+            actor.PushMemory(ElapsedSimHours, msg, 0.96f);
+            RecordTimelineStep("自建掩体", $"{actor.Occupation}{actor.Name}建成【{shelter.Name}】({shelter.GetKindLabel()})");
+            PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", msg, actor.Id, sx, sz);
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, msg, sx, sz));
+            return true;
+        }
+
+        BuiltShelter? targetShelter = ResolveTargetShelter(actor, order.ShelterId);
+        if (targetShelter == null || !targetShelter.IsOperational) return false;
+
+        if (act == "reinforce")
+        {
+            bool hasTool = actor.EquippedTool != null && actor.EquippedTool.Durability >= 0.15f;
+            if (hasTool)
+                actor.EquippedTool!.Durability = MathF.Max(0f, actor.EquippedTool.Durability - 0.15f);
+            else if (actor.SuppliesDays >= 1.35f)
+                actor.SuppliesDays -= 0.40f;
+            else
+                return false;
+
+            targetShelter.Integrity = MathF.Min(1.0f, targetShelter.Integrity + 0.32f);
+            targetShelter.ProtectionLevel = MathF.Min(0.92f, targetShelter.ProtectionLevel + 0.04f);
+            targetShelter.Capacity = Math.Min(16, targetShelter.Capacity + 2);
+            targetShelter.ReinforceCount++;
+
+            string msg = $"🔧 加固掩体：{actor.Occupation}{actor.Name} 修缮加固了【{targetShelter.Name}】（耐久{targetShelter.Integrity * 100:F0}% · 容{targetShelter.Capacity}人）！";
+            actor.PushMemory(ElapsedSimHours, msg, 0.88f);
+            PushWorldFeedEvent(WorldFeedKind.Alliance, "craft_idea", msg, actor.Id, targetShelter.X, targetShelter.Z);
+            return true;
+        }
+
+        if (act == "stock_food")
+        {
+            float req = order.FoodDays > 0.1f ? order.FoodDays : 1.0f;
+            float maxGive = MathF.Max(0f, actor.SuppliesDays - 1.0f); // 严格遵守生存第一原则，给自己留足 1 天底线粮
+            float give = MathF.Min(req, maxGive);
+            if (give < 0.25f) return false;
+
+            actor.SuppliesDays -= give;
+            targetShelter.StoredFoodDays += give;
+            actor.PushMemory(ElapsedSimHours, $"向【{targetShelter.Name}】公共粮仓存入 {give:F1} 天应急口粮", 0.84f);
+            PushWorldFeedEvent(
+                WorldFeedKind.Alliance,
+                "ally_shake",
+                $"🥫 掩体囤粮：{actor.Occupation}{actor.Name} 向【{targetShelter.Name}】存入 {give:F1}天口粮（现存{targetShelter.StoredFoodDays:F1}天）！",
+                actor.Id, targetShelter.X, targetShelter.Z);
+            return true;
+        }
+
+        if (act == "enter")
+        {
+            float dx = targetShelter.X - actor.X;
+            float dz = targetShelter.Z - actor.Z;
+            if (dx * dx + dz * dz <= targetShelter.Radius * targetShelter.Radius)
+            {
+                actor.CurrentAction = ActionType.FortifyShelter;
+                actor.MovePlan = new AutonomousMovePlan { Mode = MoveMode.Hold, Reason = $"入驻【{targetShelter.Name}】避险" };
+            }
+            else
+            {
+                actor.CurrentAction = ActionType.FortifyShelter;
+                actor.MovePlan = new AutonomousMovePlan
+                {
+                    Mode = MoveMode.GotoPoint,
+                    TargetX = targetShelter.X,
+                    TargetZ = targetShelter.Z,
+                    Style = RouteStyle.DetourSafe,
+                    Reason = $"前往【{targetShelter.Name}】避险"
+                };
+            }
+            actor.PushMemory(ElapsedSimHours, $"决定前往并依托【{targetShelter.Name}】({targetShelter.GetKindLabel()})避险", 0.85f);
+            return true;
+        }
+
+        return false;
+    }
+
+    private BuiltShelter? FindNearestOperationalShelter(float x, float z, float maxDist)
+    {
+        float maxD2 = maxDist * maxDist;
+        BuiltShelter? best = null;
+        float bestD2 = maxD2;
+        for (int i = 0; i < BuiltShelters.Count; i++)
+        {
+            var sh = BuiltShelters[i];
+            if (!sh.IsOperational) continue;
+            float d2 = (sh.X - x) * (sh.X - x) + (sh.Z - z) * (sh.Z - z);
+            if (d2 <= bestD2) { bestD2 = d2; best = sh; }
+        }
+        return best;
+    }
+
+    private BuiltShelter? ResolveTargetShelter(NPCAgent actor, int? shelterId)
+    {
+        if (shelterId is int sid && sid >= 0 && sid < BuiltShelters.Count && BuiltShelters[sid].IsOperational)
+            return BuiltShelters[sid];
+        return FindNearestOperationalShelter(actor.X, actor.Z, maxDist: Config.MapSizeMeters);
+    }
+
+    private static string GetDefaultShelterName(ShelterKind kind) => kind switch
+    {
+        ShelterKind.BioHermetic   => "密闭隔离舱",
+        ShelterKind.ThermalCamp   => "抗寒保暖营",
+        ShelterKind.FirebreakFort => "防火防尸堡",
+        _                         => "加固防空洞"
+    };
 
     /// <summary>
     /// 当 AI 自主选择抄近道（ShortcutOffroad）或已靠近自由坐标/目标人物最后 28m 时，直接精准步行移动（自动贴建筑避障）
@@ -2218,9 +2707,18 @@ public sealed class SimulationEngine
     {
         if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
         {
-            var camp = Layout.SafeZoneCamps[_rng.Next(Layout.SafeZoneCamps.Count)];
-            npc.TargetX = camp.X + (float)(_rng.NextDouble() * 2 - 1) * 24f;
-            npc.TargetZ = camp.Z - 4f - (float)_rng.NextDouble() * 16f;
+            if (npc.AiTargetIntent == "north_camp")
+            {
+                var camp = Layout.SafeZoneCamps[_rng.Next(Layout.SafeZoneCamps.Count)];
+                npc.TargetX = camp.X + (float)(_rng.NextDouble() * 2 - 1) * 24f;
+                npc.TargetZ = camp.Z - 4f - (float)_rng.NextDouble() * 16f;
+            }
+            else
+            {
+                var (sx, sz) = FindSafestEscapeTarget(npc.X, npc.Z);
+                npc.TargetX = sx;
+                npc.TargetZ = sz;
+            }
 
             // 若当前人行道正好背离北山（向南走），允许在原地转身换到反向人行道边以立刻向北撤离
             if (npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
@@ -2666,6 +3164,7 @@ public sealed class SimulationEngine
             Roads,
             Kols,
             _tickCount > 0 ? _totalTickMs / _tickCount : 0,
-            CrisisPlan);
+            CrisisPlan,
+            BuiltShelters);
     }
 }

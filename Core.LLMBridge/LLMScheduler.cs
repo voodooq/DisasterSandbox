@@ -413,7 +413,7 @@ public sealed class LLMScheduler : IDisposable
             var req = _dequeueBuf[i];
             if (req.NpcId < 0 || req.NpcId >= engine.Agents.Count) continue;
             var src = engine.Agents[req.NpcId];
-            if (!src.IsAlive) continue;
+            if (!src.IsAlive || src.HasEscapedRegion) continue;
 
             var snap = new NPCAgent
             {
@@ -459,6 +459,9 @@ public sealed class LLMScheduler : IDisposable
                 DisasterConfidence = src.DisasterConfidence,
                 CurrentAction = src.CurrentAction,
                 InSafeZone = src.InSafeZone,
+                ShelteredInId = src.ShelteredInId,
+                HasEscapedRegion = src.HasEscapedRegion,
+                EscapedDirectionLabel = src.EscapedDirectionLabel,
                 Traits = src.Traits
             };
             for (int m = 0; m < Math.Min(3, src.Memories.Count); m++)
@@ -883,11 +886,31 @@ public sealed class LLMScheduler : IDisposable
             })
             .ToList();
 
+        // 4. 全城已建成的完好自建防空洞/抗灾庇护所摘要（最多 4 座，供 AI 决定入驻/加固/存粮或自行另建）
+        var shelterList = engine.BuiltShelters
+            .Where(s => s.IsOperational)
+            .OrderBy(s => (s.X - me.X) * (s.X - me.X) + (s.Z - me.Z) * (s.Z - me.Z))
+            .Take(4)
+            .Select(s => (object)new
+            {
+                id = s.Id,
+                name = s.Name,
+                kind = s.GetKindLabel(),
+                pos = new[] { MathF.Round(s.X, 0), MathF.Round(s.Z, 0) },
+                occ = $"{s.OccupantCount}/{s.Capacity}",
+                hp = $"{s.Integrity * 100:F0}%",
+                food = MathF.Round(s.StoredFoodDays, 1)
+            })
+            .ToList();
+
+        float exitHalf = engine.Config.MapSizeMeters * 0.42f;
         return new
         {
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
-            landmarks = $"北山(0,{layout.SafeZoneZ:F0}) 资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
+            sectorHazard = engine.BuildSectorHazardBrief(),
+            landmarks = $"四向逃离出口(需携>=1.2天粮或有油车):北山(0,{layout.SafeZoneZ:F0}) 南城口(0,{exitHalf * 0.94f:F0}) 东郊({exitHalf * 0.92f:F0},{layout.UrbanCenterZ:F0}) 西郊({-exitHalf * 0.92f:F0},{layout.UrbanCenterZ:F0}) | 城内:资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
+            shelters = shelterList.Count > 0 ? shelterList : null,
             knownPeers = peers,
             nearbyDistress = distressPeers.Count > 0 ? distressPeers : null
         };
@@ -991,6 +1014,12 @@ public sealed class LLMScheduler : IDisposable
                     if (closeEnough)
                         engine.ApplyNpcAidAction(npc, aidOrder);
                 }
+            }
+
+            // 0.16 AI 自主防空洞/庇护所建造、入驻、加固或存粮行动（需消耗真实粮草/工具，绝不免费无敌）
+            if (item.Directive.ShelterOrder is ShelterActionOrder shOrder)
+            {
+                engine.ApplyShelterAction(npc, shOrder);
             }
 
             // 0.2 线索公开分享与自主灾前危机化解尝试（异步由本地 LLM 客观裁决推进！）
@@ -1575,7 +1604,7 @@ public sealed class LLMScheduler : IDisposable
         for (int i = 0; i < count && queued < 3; i++)
         {
             var a = agents[i];
-            if (!a.IsAlive) continue;
+            if (!a.IsAlive || a.HasEscapedRegion) continue;
             float hazard = engine.Grid.SampleHazardAt(a.X, a.Z);
             if (hazard > 0.16f || a.SuppliesDays < 0.65f || a.IsBleeding || a.IsTrapped)
             {
@@ -1588,14 +1617,14 @@ public sealed class LLMScheduler : IDisposable
         }
         if (queued >= 3) return;
 
-        // 4. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考
+        // 4. 公平循环轮询全城所有存活灵魂，人人平等获得持续独立 AI 思考（已安全逃离受灾城市者不再消耗城内算力）
         int scanned = 0;
         while (scanned < count && queued < 3)
         {
             var a = agents[_roundRobinCursor % count];
             _roundRobinCursor = (_roundRobinCursor + 1) % count;
             scanned++;
-            if (!a.IsAlive) continue;
+            if (!a.IsAlive || a.HasEscapedRegion) continue;
             if (Gate.Enqueue(a.Id, a.IsKol ? TriggerPriority.P1_KeyRole : TriggerPriority.P2_EventCitizen, "独立人格持续思考", _clockSec))
                 queued++;
         }

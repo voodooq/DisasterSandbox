@@ -126,12 +126,14 @@ public sealed class WarBombingModule : IDisasterModule
             for (int i = 0; i < npcs.Count; i++)
             {
                 var n = npcs[i];
-                if (!n.IsAlive) continue; // 不再对 InSafeZone 绝对免伤！
+                if (!n.IsAlive || n.HasEscapedRegion) continue; // 不再对 InSafeZone 绝对免伤！
                 float d2 = (n.X - bx) * (n.X - bx) + (n.Z - bz) * (n.Z - bz);
                 if (d2 <= blastR2)
                 {
-                    // 加固掩体（FortifyShelter）与自制防爆护盾工具均可提供高额免伤防护
+                    // 自建防空洞/加固掩体与自制防爆护盾工具均可提供高额免伤防护
                     float dmg = n.CurrentAction == ActionType.FortifyShelter ? 0.22f : 0.85f;
+                    if (n.ActiveShelterBlastMitigation > 0.05f)
+                        dmg *= MathF.Max(0.14f, 1f - n.ActiveShelterBlastMitigation);
                     float shield = n.ActiveBlastShield;
                     if (shield > 0.1f && n.EquippedTool != null)
                     {

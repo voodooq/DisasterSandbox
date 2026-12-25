@@ -2215,8 +2215,14 @@ public partial class MainSandboxController : Node3D
 				leftSb.AppendLine(report.CrisisSecretRevealLines[i]);
 			leftSb.AppendLine("");
 		}
-		leftSb.AppendLine($"【宏观与死因归因】安全区存活: {report.SafeZoneSurvivors}人 | 峰值死锁路: {report.PeakRoadDeadlockPercent:F1}% | 弃车: {report.AbandonedVehicles}辆");
-		leftSb.AppendLine($"【权谋与互助】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 叛逃:{report.TotalStarvationDefections} | ❤️互助救人:{report.TotalMutualAidSaves}次 | 🛠️工具:{report.TotalToolsCrafted}件(效{report.TotalToolSaves}次)");
+		leftSb.AppendLine($"【宏观与死因归因】安全区:{report.SafeZoneSurvivors}人 · 逃离灾区:{report.EscapedRegionSurvivors}人 · 掩体生还:{report.ShelteredSurvivors}人 | 峰值死锁路:{report.PeakRoadDeadlockPercent:F1}% | 弃车:{report.AbandonedVehicles}辆");
+		leftSb.AppendLine($"【权谋与互助】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 叛逃:{report.TotalStarvationDefections} | ❤️互助救人:{report.TotalMutualAidSaves}次 | 🛠️工具:{report.TotalToolsCrafted}件(效{report.TotalToolSaves}次) | 🏗️掩体:{report.BuiltSheltersCount}座");
+		if (report.NotableShelters.Count > 0)
+		{
+			leftSb.AppendLine("— 自建防空洞 / 抗灾庇护所 —");
+			for (int i = 0; i < Math.Min(4, report.NotableShelters.Count); i++)
+				leftSb.AppendLine($"  • {report.NotableShelters[i]}");
+		}
 		if (report.NotableInventions.Count > 0)
 		{
 			leftSb.AppendLine("— 代表性自发武器/工具发明 —");
@@ -2293,7 +2299,11 @@ public partial class MainSandboxController : Node3D
 			{
 				var p = report.SurvivorProfiles[i];
 				int npcId = p.Id;
-				string loc = p.InSafeZone ? "📍北山安全区" : "🏙️城区/野外";
+				string loc = p.HasEscapedRegion
+					? $"🚀逃离({p.EscapedDirectionLabel})"
+					: p.InBuiltShelter
+						? "🛡️自建掩体"
+						: (p.InSafeZone ? "📍北山安全区" : "🏙️城区/野外");
 				string roleTag = p.IsKol ? $"👑KOL·{p.Occupation}" : p.Occupation;
 				string toolTag = !string.IsNullOrEmpty(p.EquippedToolName) ? $" · 🛠️{p.EquippedToolName}" : "";
 				var itemBtn = new Button
@@ -2597,7 +2607,10 @@ public partial class MainSandboxController : Node3D
 		_lblTopTimer.Text = tStr;
 		_lblTopTimer.AddThemeColorOverride("font_color",
 			_engine.RemainingCountdownHours <= 0f ? new Color(1.0f, 0.48f, 0.44f) : new Color(1.0f, 0.86f, 0.48f));
-		_lblTopMetrics.Text = $"存活 {alive}/{_engine.Agents.Count} · 觉醒 {awakened} · 进馆 {_engine.ArchiveStudiesThisRun} · 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		int opShelters = _engine.BuiltShelters.Count(s => s.IsOperational);
+		string shelterMetric = opShelters > 0 ? $" · 掩体 {opShelters}" : string.Empty;
+		string escapeMetric = _engine.EscapedRegionCount > 0 ? $" · 逃离 {_engine.EscapedRegionCount}" : string.Empty;
+		_lblTopMetrics.Text = $"存活 {alive}/{_engine.Agents.Count} · 觉醒 {awakened} · 进馆 {_engine.ArchiveStudiesThisRun}{shelterMetric}{escapeMetric} · 弃车 {_engine.Roads.TotalAbandonedVehicles}";
 
 		if (_btnOpenLibrary != null)
 			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
@@ -2673,8 +2686,13 @@ public partial class MainSandboxController : Node3D
 				: "🌱本轮新人";
 			string followTag = _followSelectedNpc ? " · 🎯跟拍中" : string.Empty;
 			string genderIcon = n.Gender == NpcGender.Female ? "♀" : "♂";
+			string locStatus = n.HasEscapedRegion
+				? $"🚀逃离({n.EscapedDirectionLabel})"
+				: n.ShelteredInId.HasValue
+					? "🛡️自建掩体内"
+					: (n.InSafeZone ? "📍北山安全区" : "🏙️城区/途中");
 			_lblNpcHeader.Text = $"{n.Name} ({genderIcon}{n.Age}岁·{n.GetBuildLabel()}) · {n.Occupation}";
-			_lblNpcSubHeader.Text = $"{vetBadge} · {n.GetAgeGroupLabel()} · {(n.InSafeZone ? "📍北山安全区" : "🏙️城区/途中")} · {(n.IsAlive ? n.CurrentAction.ToString() : $"☠️{SurvivalReport.GetAgentDeathCauseLabel(n)}")}{followTag}";
+			_lblNpcSubHeader.Text = $"{vetBadge} · {n.GetAgeGroupLabel()} · {locStatus} · {(n.IsAlive ? n.CurrentAction.ToString() : $"☠️{SurvivalReport.GetAgentDeathCauseLabel(n)}")}{followTag}";
 
 			// 更新 3 条可视化状态条（生命 / 口粮 / 恐慌）
 			_barNpcHp.Value = Math.Clamp(n.Health * 100f, 0f, 100f);
@@ -2688,6 +2706,13 @@ public partial class MainSandboxController : Node3D
 			var bb = new StringBuilder(512);
 			string resColor = n.PhysicalResistance >= 1.10f ? "#6EE7B7" : (n.PhysicalResistance <= 0.88f ? "#FDBA74" : "#CBD5E1");
 			bb.AppendLine($"[color=#A5B4FC]🧬 体质与抗性：[/color][color={resColor}]移速{n.MoveSpeedMultiplier * 100:F0}% · 抗灾{n.PhysicalResistance * 100:F0}% · 力量{n.PhysicalStrength * 100:F0}% · 耗粮{n.FoodConsumptionMultiplier * 100:F0}%[/color]");
+			if (n.HasEscapedRegion)
+				bb.AppendLine($"[color=#34D399]🚀 已成功逃离灾难地：经【{EscapeBbcode(n.EscapedDirectionLabel)}】脱离受灾城市[/color]");
+			else if (n.ShelteredInId is int shId && shId >= 0 && shId < _engine.BuiltShelters.Count && _engine.BuiltShelters[shId].IsOperational)
+			{
+				var sh = _engine.BuiltShelters[shId];
+				bb.AppendLine($"[color=#34D399]🛡️ 庇护于【{EscapeBbcode(sh.Name)}】[/color][color=#CBD5E1]({EscapeBbcode(sh.GetKindLabel())} · 耐久{sh.Integrity * 100:F0}% · 储粮{sh.StoredFoodDays:F1}天 · {sh.OccupantCount}/{sh.Capacity}人)[/color]");
+			}
 			if (n.HasAnyDistress)
 				bb.AppendLine($"[color=#FCA5A5]🚨 危急困境：{EscapeBbcode(n.GetCompactDistressTag())}[/color]");
 			if (n.TimesHelpedOthers > 0 || n.TimesRescued > 0)

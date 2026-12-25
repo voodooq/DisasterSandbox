@@ -1,4 +1,5 @@
 using Core.Simulation.Crises;
+using Core.Simulation.World;
 
 namespace Core.Simulation.Agents;
 
@@ -220,6 +221,10 @@ public sealed class LLMDirective
     /// AI 自主决定的互助施救或陷入危难时的求助动作
     /// </summary>
     public NpcAidOrder? AidOrder { get; init; }
+    /// <summary>
+    /// AI 自主发起的自建防空洞/庇护所建造、入住、加固或公共存粮动作
+    /// </summary>
+    public ShelterActionOrder? ShelterOrder { get; init; }
 }
 
 public sealed class NPCAgent
@@ -451,6 +456,21 @@ public sealed class NPCAgent
     /// </summary>
     public string CustomDeathCauseLabel { get; set; } = string.Empty;
     public bool InSafeZone { get; set; }
+
+    // 灵活多元求生状态：自建防空洞/庇护所入住 + 四向突围逃离受灾城市
+    public int? ShelteredInId { get; set; }
+    public int SheltersBuiltCount { get; set; }
+    public float ActiveShelterFireMitigation { get; set; }
+    public float ActiveShelterBlastMitigation { get; set; }
+    public float ActiveShelterBioMitigation { get; set; }
+    public float ActiveShelterThermalMitigation { get; set; }
+    public float ActiveShelterZombieMitigation { get; set; }
+
+    /// <summary>
+    /// 是否已携带足够口粮/载具从地图四向任意未封堵安全出口成功逃离受灾城市边界
+    /// </summary>
+    public bool HasEscapedRegion { get; set; }
+    public string EscapedDirectionLabel { get; set; } = string.Empty;
 
     // 认知信念
     public float DisasterConfidence { get; set; } = 0.08f;

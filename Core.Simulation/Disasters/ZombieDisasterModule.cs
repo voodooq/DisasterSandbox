@@ -219,7 +219,7 @@ public sealed class ZombieDisasterModule : IDisasterModule
             for (int j = 0; j < npcs.Count; j++)
             {
                 var victim = npcs[j];
-                if (!victim.IsAlive || victim.IsBitten) continue;
+                if (!victim.IsAlive || victim.IsBitten || victim.HasEscapedRegion) continue;
                 float d2 = (victim.X - z.X) * (victim.X - z.X) + (victim.Z - z.Z) * (victim.Z - z.Z);
                 if (d2 > 30.25f) continue;
 
@@ -227,8 +227,9 @@ public sealed class ZombieDisasterModule : IDisasterModule
                 victim.Panic = Math.Clamp(victim.Panic + 0.45f, 0f, 1f);
 
                 float baseBiteChance = victim.CurrentAction == ActionType.FortifyShelter ? 0.06f : 0.28f;
-                // 力量强壮的青壮年更易徒手挣脱尸爪，老幼体弱者近身被扑倒咬伤概率更高
-                float biteChance = baseBiteChance / MathF.Max(0.60f, victim.PhysicalStrength);
+                // 自建防火防尸堡垒/防空洞大幅阻挡僵尸扑咬 + 力量强壮者更易徒手挣脱
+                float shelterBlock = 1f - victim.ActiveShelterZombieMitigation * 0.85f;
+                float biteChance = (baseBiteChance * shelterBlock) / MathF.Max(0.60f, victim.PhysicalStrength);
                 if (rng.NextDouble() < biteChance * dtSec)
                 {
                     victim.IsBitten = true;

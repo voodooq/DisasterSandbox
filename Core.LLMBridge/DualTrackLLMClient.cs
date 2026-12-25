@@ -8,6 +8,7 @@ using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
 using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
+using Core.Simulation.World;
 
 namespace Core.LLMBridge;
 
@@ -452,6 +453,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 myClues = npc.KnownClues.Count > 0 ? npc.KnownClues.TakeLast(3).ToArray() : null,
                 foodDays = MathF.Round(npc.SuppliesDays, 1),
                 hp = MathF.Round(npc.Health, 2),
+                inShelterId = npc.ShelteredInId,
                 myAfflictions = npc.HasAnyDistress ? npc.GetCompactDistressTag() : null,
                 safe = npc.InSafeZone,
                 action = npc.CurrentAction.ToString(),
@@ -507,13 +509,14 @@ public sealed class DualTrackLLMClient : IDisposable
             }, CompactJsonOptions);
 
             const string singleSysPrompt =
-                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！你须结合job、me.body(自身性别/年龄/体型/移速与抗灾体能，老幼体弱者更重避险搭车求援，青壮健壮者余力更足)、traits、空间坐标、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主推理决定！\n" +
-                "重要机制：灾前齐心拼凑线索、找专家合作(配药/造装置/外交谈判等)有机会彻底避免灾难；也可单打独斗、交互推举KOL带队、互助救人或抢夺自保，系统绝不强求！严格仅输出单个纯JSON对象。\n" +
-                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-                "2)互助施救、求助或抢夺(可选):当自身缺粮/流血/被困时,你可按性格选aidAction:{type:\"beg_help\",note:\"<=16字求助\"}向同伴求援(流血可去hospital),极端利己绝望者也可选LootSupplies强抢;当你自身安全有余力且见spatial.nearbyDistress有人流血/被困/缺粮/崩溃时,可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}施以援手(或冷漠自保)!\n" +
-                "3)灾前解谜与资料馆选学传授(可选):shareClue;crisisAction:{approach(<=32字),partnerNpcId};若archiveIndex非空可挑1卷填studyCaseId(如\"C1\")去library借阅;若me.readingCase非空须写<=28字个人感悟studyInsight(读后即卸卷);若me.myInsights非空可填teachNpcId传授心得。\n" +
-                "4)交互共决KOL或单打独斗(均可选):becomeKol:true+doctrineName+manifesto(发起公开倡议,获同伴交互响应才成团);endorseNpcId(推举或响应leaderCandidates/专家带队);stepDownKol:true(KOL卸任单干);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote(仅附图时解读图中细节)。\n" +
-                "输出格式示例:{\"id\":3,\"persona\":\"冷静热心但讲究自保底线\",\"monologue\":\"我余粮充足且没受伤,附近7号动脉流血必须赶紧止血\",\"speech\":\"@王梅 坚持住别动，我这就过来给你包扎止血！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"medic_heart\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"shortcut_offroad\",\"reason\":\"急奔救伤员\"},\"aidAction\":{\"type\":\"heal\",\"targetId\":7,\"note\":\"现场压迫止血\"}}";
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！活下去的办法完全不限——绝不必死磕或非躲到北山某角落！你须结合job、me.body(性别/年龄/体型/移速抗灾体能)、traits、spatial.sectorHazard(五方位实时灾情)、spatial.shelters(已有防空洞/庇护所)、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，想尽一切办法自主求生！\n" +
+                "多元活路(完全自由组合)：①消耗物资/工具自建防空洞、密闭防毒舱、抗寒营或防火堡垒(shelterAction)并囤足粮食坚守(缺粮断供或无人维修依然会死/坍塌)；②看清sectorHazard从南/东/西/北任意无灾出口携≥1.2天粮或有油车直接逃离灾难地；③自造工具抗灾；④灾前拼凑线索合作破解危机彻底避灾；⑤单打独斗或交互推举KOL互助/争斗。严格仅输出单个纯JSON对象。\n" +
+                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/east_suburb/west_suburb/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+                "2)自建防空洞/庇护所与储备(可选):shelterAction:{type(build/enter/reinforce/stock_food),name(自由创意名如地下防空洞/超市密封舱),kind(bunker防爆/bio防毒/thermal抗寒/firebreak防火防尸),shelterId(入驻/加固/存粮时填已有id),foodDays(存粮天数)}。建造需工具或充足余粮,别忘了给防空洞囤粮!\n" +
+                "3)互助施救、求助或抢夺(可选):当自身缺粮/流血/被困时,可按性格选aidAction:{type:\"beg_help\",note:\"<=16字求助\"}求援(流血可去hospital),极端利己绝望者也可选LootSupplies强抢;当你自身安全有余力且见spatial.nearbyDistress有人遇险时,可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}施以援手(或冷漠自保)!\n" +
+                "4)灾前解谜与资料馆选学传授(可选):shareClue;crisisAction:{approach(<=32字),partnerNpcId};若archiveIndex非空可挑1卷填studyCaseId(如\"C1\")去library借阅;若me.readingCase非空须写<=28字个人感悟studyInsight;若me.myInsights非空可填teachNpcId传授心得。\n" +
+                "5)交互共决KOL、造工具与外交(均可选):becomeKol:true+doctrineName+manifesto;endorseNpcId;stepDownKol:true;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote。\n" +
+                "输出格式示例:{\"id\":3,\"persona\":\"务实果断的工程派,绝不盲目跟风\",\"monologue\":\"北面已高危80%且我有工具和3天粮,就地修地下防空洞囤粮更稳\",\"speech\":\"北面已被封死了!我在这建了地下防空洞,有粮有工具的一起加固!\",\"chosenAction\":\"FortifyShelter\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"hold\",\"style\":\"road_orderly\",\"reason\":\"就地筑防空洞\"},\"shelterAction\":{\"type\":\"build\",\"name\":\"广场加固防空洞\",\"kind\":\"bunker\"}}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -1541,6 +1544,27 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            // 解析 AI 自主防空洞/庇护所建造、入驻、加固与存粮动作（shelterAction）
+            ShelterActionOrder? shelterOrder = null;
+            if (item.TryGetProperty("shelterAction", out var shEl) && shEl.ValueKind == JsonValueKind.Object)
+            {
+                string sType = shEl.TryGetProperty("type", out var stEl2) && stEl2.ValueKind == JsonValueKind.String
+                    ? (stEl2.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                    : string.Empty;
+                if (!string.IsNullOrWhiteSpace(sType) && sType != "none")
+                {
+                    string? sName = shEl.TryGetProperty("name", out var snEl) && snEl.ValueKind == JsonValueKind.String
+                        ? (snEl.GetString() ?? string.Empty).Trim()
+                        : null;
+                    string? sKindStr = shEl.TryGetProperty("kind", out var skEl) && skEl.ValueKind == JsonValueKind.String
+                        ? skEl.GetString()
+                        : null;
+                    int? sId = TryGetInt(shEl, "shelterId", out int sidVal) && sidVal >= 0 ? sidVal : null;
+                    float sFood = TryGetFloat(shEl, "foodDays", out float sfVal) ? Math.Clamp(sfVal, 0f, 5f) : 1.0f;
+                    shelterOrder = new ShelterActionOrder(sType, sName, BuiltShelter.ParseKind(sKindStr), sId, sFood);
+                }
+            }
+
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1569,7 +1593,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 TeachTargetNpcId = teachTargetNpcId,
                 EndorseLeaderNpcId = endorseLeaderNpcId,
                 WantStepDownKol = wantStepDownKol,
-                AidOrder = aidOrder
+                AidOrder = aidOrder,
+                ShelterOrder = shelterOrder
             };
     }
 

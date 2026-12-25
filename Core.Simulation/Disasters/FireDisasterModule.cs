@@ -241,13 +241,14 @@ public sealed class FireDisasterModule : IDisasterModule
         for (int i = 0; i < npcs.Count; i++)
         {
             var npc = npcs[i];
-            if (!npc.IsAlive) continue;
+            if (!npc.IsAlive || npc.HasEscapedRegion) continue;
             int idx = grid.ToCellIndex(npc.X, npc.Z);
             float f = grid.FireIntensity[idx];
             float s = grid.SmokeDensity[idx];
             if (f > 0.22f || s > 0.55f)
             {
-                npc.Health -= npc.ScaleIncomingDamage((f * 0.036f + s * 0.010f) * dtSec);
+                float shelterMul = 1f - npc.ActiveShelterFireMitigation;
+                npc.Health -= npc.ScaleIncomingDamage((f * 0.036f + s * 0.010f) * shelterMul * dtSec);
                 if (npc.Health <= 0f)
                 {
                     npc.Health = 0f;

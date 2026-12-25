@@ -784,13 +784,15 @@ public sealed class KolSystem
         for (int i = 0; i < agents.Count; i++)
         {
             var a = agents[i];
-            if (!a.IsAlive) continue;
+            if (!a.IsAlive || a.HasEscapedRegion) continue;
 
-            // 奔跑逃难消耗更多体力与口粮；叠加性别/年龄/体型代谢率（健壮者耗粮偏快，长者/纤瘦更耐省粮）
+            // 奔跑逃难消耗更多体力与口粮；完好自建掩体静守耗粮略省(0.78x)；叠加性别/年龄/体型代谢率
             float localFire = grid.FireIntensity[grid.ToCellIndex(a.X, a.Z)];
             float mul = a.InSafeZone && localFire < 0.10f
                 ? 0.55f
-                : (a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate ? 1.15f : 1.0f);
+                : a.ShelteredInId.HasValue
+                    ? 0.78f
+                    : (a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate ? 1.15f : 1.0f);
             a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - baseConsume * mul * a.FoodConsumptionMultiplier);
 
             // 囤货或掠夺动作可获取物资，余粮自动上缴所属 KOL 势力公共粮仓！
