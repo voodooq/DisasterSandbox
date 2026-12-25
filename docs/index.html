@@ -1632,7 +1632,8 @@
           <figure class="shot-card">
             <button type="button" class="shot-trigger" data-shot-index="0" aria-label="放大查看截图：3D 城市俯瞰与市中心抗灾资料馆">
               <img
-                src="./screenshots/01_city_library_overview.jpg"
+                src="https://cdn.jsdelivr.net/gh/voodooq/DisasterSandbox@main/docs/screenshots/01_city_library_overview.jpg"
+                data-local="./screenshots/01_city_library_overview.jpg"
                 data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/01_city_library_overview.jpg"
                 alt="3D 城市环岛俯瞰界面，中央矗立城市抗灾资料馆，左侧为零干预实验设定台，底部为实时互动广场"
                 loading="lazy"
@@ -1652,7 +1653,8 @@
           <figure class="shot-card">
             <button type="button" class="shot-trigger" data-shot-index="1" aria-label="放大查看截图：AI 自主进馆学习与跨世老兵结盟">
               <img
-                src="./screenshots/02_ai_archive_learning_and_diplomacy.jpg"
+                src="https://cdn.jsdelivr.net/gh/voodooq/DisasterSandbox@main/docs/screenshots/02_ai_archive_learning_and_diplomacy.jpg"
+                data-local="./screenshots/02_ai_archive_learning_and_diplomacy.jpg"
                 data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/02_ai_archive_learning_and_diplomacy.jpg"
                 alt="第 3 轮演化实机画面，右侧透视面板展示 NPC 进馆研读历史案例、与跨世老兵结盟与思考链路"
                 loading="lazy"
@@ -1672,7 +1674,8 @@
           <figure class="shot-card">
             <button type="button" class="shot-trigger" data-shot-index="2" aria-label="放大查看截图：终局复盘大屏与势力胜负榜">
               <img
-                src="./screenshots/03_endgame_summary_factions.jpg"
+                src="https://cdn.jsdelivr.net/gh/voodooq/DisasterSandbox@main/docs/screenshots/03_endgame_summary_factions.jpg"
+                data-local="./screenshots/03_endgame_summary_factions.jpg"
                 data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/03_endgame_summary_factions.jpg"
                 alt="终局复盘总结大屏，展示自发武器工具发明、遇难死因归因、性格象限存活率与最终 KOL 势力胜负榜"
                 loading="lazy"
@@ -1692,7 +1695,8 @@
           <figure class="shot-card">
             <button type="button" class="shot-trigger" data-shot-index="3" aria-label="放大查看截图：幸存者名录与跨轮次记忆代际传承">
               <img
-                src="./screenshots/04_endgame_survivors_lineage.jpg"
+                src="https://cdn.jsdelivr.net/gh/voodooq/DisasterSandbox@main/docs/screenshots/04_endgame_survivors_lineage.jpg"
+                data-local="./screenshots/04_endgame_survivors_lineage.jpg"
                 data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/04_endgame_survivors_lineage.jpg"
                 alt="终局幸存者名录与下一轮老兵记忆传承操作栏，每条幸存者均可点击飞镜头定位"
                 loading="lazy"
@@ -2275,11 +2279,21 @@ $env:LLM_LOCAL_TIMEOUT_MS = "90000"
       ];
 
       const shotImgs = Array.from(document.querySelectorAll(".shot-trigger img"));
+      const isLocalFile = window.location.protocol === "file:";
       shotImgs.forEach(function (img) {
+        if (isLocalFile && img.getAttribute("data-local")) {
+          img.src = img.getAttribute("data-local");
+        }
         img.addEventListener("error", function () {
-          const fb = img.getAttribute("data-fallback");
-          if (fb && img.src !== fb) {
-            img.src = fb;
+          const step = Number(img.getAttribute("data-err-step") || "0");
+          const localSrc = img.getAttribute("data-local");
+          const rawSrc = img.getAttribute("data-fallback");
+          if (step === 0 && rawSrc && img.src !== rawSrc) {
+            img.setAttribute("data-err-step", "1");
+            img.src = rawSrc;
+          } else if (step <= 1 && localSrc && img.src !== localSrc) {
+            img.setAttribute("data-err-step", "2");
+            img.src = localSrc;
           }
         });
       });
