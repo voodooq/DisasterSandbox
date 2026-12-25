@@ -786,12 +786,12 @@ public sealed class KolSystem
             var a = agents[i];
             if (!a.IsAlive) continue;
 
-            // 奔跑逃难消耗更多体力与口粮；未着火的安全区营地提供基础应急配给使消耗减半
+            // 奔跑逃难消耗更多体力与口粮；叠加性别/年龄/体型代谢率（健壮者耗粮偏快，长者/纤瘦更耐省粮）
             float localFire = grid.FireIntensity[grid.ToCellIndex(a.X, a.Z)];
             float mul = a.InSafeZone && localFire < 0.10f
                 ? 0.55f
                 : (a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate ? 1.15f : 1.0f);
-            a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - baseConsume * mul);
+            a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - baseConsume * mul * a.FoodConsumptionMultiplier);
 
             // 囤货或掠夺动作可获取物资，余粮自动上缴所属 KOL 势力公共粮仓！
             if (a.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
@@ -859,10 +859,11 @@ public sealed class KolSystem
                 }
             }
 
-            // 彻底断粮（SuppliesDays <= 0）：持续掉血直至活活饿死（留出断粮叛逃窗口）
+            // 彻底断粮（SuppliesDays <= 0）：持续生理衰竭直至饿死（断粮前已通过 FoodConsumptionMultiplier 体现代谢差异，断粮后老幼略更脆弱）
             if (a.SuppliesDays <= 0.001f)
             {
-                a.Health -= 0.015f * dtSec;
+                float starveMul = a.AgeGroup is AgeGroup.Senior or AgeGroup.Youth ? 1.12f : 1.00f;
+                a.Health -= 0.015f * starveMul * dtSec;
                 if (a.Health <= 0f)
                 {
                     a.Health = 0f;

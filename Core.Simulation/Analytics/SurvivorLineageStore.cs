@@ -14,6 +14,9 @@ public sealed class VeteranSurvivorRecord
     public string Name { get; set; } = string.Empty;
     public AgentRole Role { get; set; }
     public string Occupation { get; set; } = "市民";
+    public NpcGender Gender { get; set; } = NpcGender.Male;
+    public int Age { get; set; } // <=0 代表旧版档案，复生时自动安全推断
+    public BodyBuild Build { get; set; } = BodyBuild.Average;
     public string PersonaBio { get; set; } = string.Empty;
 
     public float RiskAversion { get; set; }
@@ -457,6 +460,9 @@ public sealed class SurvivorLineageStore
             Name = agent.Name,
             Role = agent.Role,
             Occupation = agent.Occupation,
+            Gender = agent.Gender,
+            Age = agent.Age,
+            Build = agent.Build,
             PersonaBio = agent.PersonaBio,
             RiskAversion = agent.Traits.RiskAversion,
             Conformity = agent.Traits.Conformity,

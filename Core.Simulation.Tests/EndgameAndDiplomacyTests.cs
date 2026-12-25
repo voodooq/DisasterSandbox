@@ -244,8 +244,18 @@ public sealed class EndgameAndDiplomacyTests
         v.IsAbandoned = false;
         v.IsDestroyed = false;
         v.Fuel = v.MaxFuel;
+        v.EdgeProgress = 0.25f;
+        v.TurnBlend = 1f;
+        // 清理同路段前方近距离车辆，避免测试受特定随机种子偶发贴脸堵车干扰
+        for (int i = 1; i < engine.Vehicles.Count; i++)
+        {
+            if (engine.Vehicles[i].CurrentEdgeId == v.CurrentEdgeId && engine.Vehicles[i].EdgeProgress > v.EdgeProgress)
+                engine.Vehicles[i].EdgeProgress = 0.05f;
+        }
+        var (vx, vz, hx, hz) = engine.Roads.SampleVehiclePose(v.CurrentEdgeId, v.EdgeProgress, v.LaneSlot);
+        v.X = vx; v.Z = vz; v.HeadingX = hx; v.HeadingZ = hz;
 
-        // 将一名僵尸放到行驶车辆正前方 2m 处
+        // 将一名僵尸放到行驶车辆正前方 1.8m 处
         var z = engine.Agents[10];
         z.IsZombie = true;
         z.X = v.X + v.HeadingX * 1.8f;

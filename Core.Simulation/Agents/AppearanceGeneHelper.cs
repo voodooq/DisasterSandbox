@@ -10,7 +10,7 @@ public static class AppearanceGeneHelper
         var rng = new Random(worldSeed ^ 0x5A3C19);
         var genes = new AppearanceGene[agents.Count];
         for (int i = 0; i < agents.Count; i++)
-            genes[i] = AppearanceGene.Generate(rng, agents[i].Role);
+            genes[i] = AppearanceGene.Generate(rng, agents[i]);
         return genes;
     }
 }

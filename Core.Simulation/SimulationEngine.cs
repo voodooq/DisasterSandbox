@@ -499,7 +499,7 @@ public sealed class SimulationEngine
         var appearanceRng = new Random(worldSeed ^ 0x5A3C19);
         var genes = new List<AppearanceGene>(agents.Count);
         for (int i = 0; i < agents.Count; i++)
-            genes.Add(AppearanceGene.Generate(appearanceRng, agents[i].Role));
+            genes.Add(AppearanceGene.Generate(appearanceRng, agents[i]));
         return genes;
     }
 
@@ -534,6 +534,7 @@ public sealed class SimulationEngine
             for (int i = 0; i < Roads.Edges.Count; i++) cityEdges.Add(i);
 
         var usedNames = new HashSet<string>(cfg.PopulationCount);
+        var demoRng = new Random(cfg.Seed ^ 0x3C71A9);
         int vetCount = inheritedVeterans != null ? Math.Min(cfg.PopulationCount, inheritedVeterans.Count) : 0;
         StartingVeteranCount = vetCount;
         StartingNewcomerCount = cfg.PopulationCount - vetCount;
@@ -546,6 +547,9 @@ public sealed class SimulationEngine
             AgentRole role;
             string npcName;
             string occupation;
+            NpcGender gender;
+            int age;
+            BodyBuild build;
             AgentTraits traits;
             string personaBio = string.Empty;
 
@@ -554,6 +558,16 @@ public sealed class SimulationEngine
                 role = vet.Role;
                 npcName = vet.Name;
                 occupation = vet.Occupation;
+                if (vet.Age > 0)
+                {
+                    gender = vet.Gender;
+                    age = Math.Clamp(vet.Age, 12, 80);
+                    build = vet.Build;
+                }
+                else
+                {
+                    (gender, age, build) = NpcIdentityGenerator.InferFallbackDemographics(npcName, occupation, role, demoRng);
+                }
                 traits = vet.ToTraits();
                 personaBio = vet.PersonaBio;
                 usedNames.Add(npcName);
@@ -565,15 +579,43 @@ public sealed class SimulationEngine
                     : i % 17 == 0 ? AgentRole.Police
                     : i % 19 == 0 ? AgentRole.Engineer
                     : AgentRole.Civilian;
-                (npcName, occupation) = NpcIdentityGenerator.Generate(_rng, role, usedNames);
+                (npcName, occupation, gender, age, build) = NpcIdentityGenerator.GenerateWithDemographics(demoRng, role, usedNames);
+
+                // 按年龄段注入温和的统计性格先验（保持高度个体多样性，而非刻板一致）
+                var ag = age < 18 ? AgeGroup.Youth : age < 35 ? AgeGroup.YoungAdult : age < 55 ? AgeGroup.MiddleAged : AgeGroup.Senior;
+                float risk = (float)_rng.NextDouble();
+                float conf = (float)_rng.NextDouble();
+                float altr = role is AgentRole.Doctor or AgentRole.CommunityLeader ? 0.6f + (float)_rng.NextDouble() * 0.4f : (float)_rng.NextDouble();
+                float auth = (float)_rng.NextDouble();
+                float skep = (float)_rng.NextDouble();
+                float resi = 0.2f + (float)_rng.NextDouble() * 0.8f;
+
+                switch (ag)
+                {
+                    case AgeGroup.Youth:
+                        conf = Math.Clamp(conf + 0.12f, 0f, 1f);
+                        skep = Math.Clamp(skep - 0.10f, 0f, 1f);
+                        resi = Math.Clamp(resi - 0.10f, 0.15f, 1f);
+                        break;
+                    case AgeGroup.MiddleAged:
+                        risk = Math.Clamp(risk + 0.06f, 0f, 1f);
+                        resi = Math.Clamp(resi + 0.08f, 0.20f, 1f);
+                        break;
+                    case AgeGroup.Senior:
+                        skep = Math.Clamp(skep + 0.14f, 0f, 1f);
+                        auth = Math.Clamp(auth + 0.08f, 0f, 1f);
+                        conf = Math.Clamp(conf - 0.08f, 0f, 1f);
+                        break;
+                }
+
                 traits = new AgentTraits
                 {
-                    RiskAversion = (float)_rng.NextDouble(),
-                    Conformity = (float)_rng.NextDouble(),
-                    Altruism = role is AgentRole.Doctor or AgentRole.CommunityLeader ? 0.6f + (float)_rng.NextDouble() * 0.4f : (float)_rng.NextDouble(),
-                    AuthorityTrust = (float)_rng.NextDouble(),
-                    Skepticism = (float)_rng.NextDouble(),
-                    Resilience = 0.2f + (float)_rng.NextDouble() * 0.8f
+                    RiskAversion = risk,
+                    Conformity = conf,
+                    Altruism = altr,
+                    AuthorityTrust = auth,
+                    Skepticism = skep,
+                    Resilience = resi
                 };
             }
 
@@ -592,6 +634,9 @@ public sealed class SimulationEngine
                 Name = npcName,
                 Role = role,
                 Occupation = occupation,
+                Gender = gender,
+                Age = age,
+                Build = build,
                 PersonaBio = personaBio,
                 SurvivedGenerations = vet?.SurvivedRounds ?? 0,
                 VeteranBestToolHint = vet?.BestToolHint ?? string.Empty,
@@ -1277,6 +1322,7 @@ public sealed class SimulationEngine
                     ActionType.FortifyShelter => 0.0f,
                     _                         => 1.45f
                 };
+                speedMps *= npc.MoveSpeedMultiplier;
                 if (npc.IsTrapped || npc.IsShockFrozen)
                     speedMps = 0f;
                 else if (npc.IsBleeding)
@@ -1311,7 +1357,7 @@ public sealed class SimulationEngine
                 else if (immediateDanger)
                 {
                     // 行人灵活优势：一旦危险（火焰/尸群）就在身边，果断脱离当前道路跨空地狂奔切往另一条安全道路！
-                    float fleeSpeed = MathF.Max(speedMps, 4.45f);
+                    float fleeSpeed = MathF.Max(speedMps, 4.45f * npc.MoveSpeedMultiplier);
                     if (npc.InSafeZone)
                     {
                         float bestX = npc.X, bestZ = npc.Z, lowestF = localFire;
@@ -1496,7 +1542,7 @@ public sealed class SimulationEngine
 
             if (SocialChaosLevel > 0.52f && npc.Panic > 0.72f && !npc.InSafeZone && _rng.NextDouble() < 0.0008 * SocialChaosLevel * dtSec)
             {
-                npc.Health -= 0.25f;
+                npc.Health -= npc.ScaleIncomingDamage(0.25f);
                 if (npc.Health <= 0f)
                 {
                     npc.Health = 0f;
@@ -1896,7 +1942,7 @@ public sealed class SimulationEngine
                 else
                 {
                     float bleedDps = 0.008f + Math.Clamp(a.BleedingSeverity, 0.2f, 1.0f) * 0.011f;
-                    a.Health -= bleedDps * dtSec;
+                    a.Health -= a.ScaleIncomingDamage(bleedDps * dtSec);
                     a.Panic = Math.Clamp(a.Panic + 0.04f * dtSec, 0f, 1f);
                     if (a.Health <= 0f)
                     {
@@ -1909,11 +1955,11 @@ public sealed class SimulationEngine
                 }
             }
 
-            // 2. 废墟/障碍受困结算（无法独立行走并持续微掉血，久困后强韧者有微弱概率挣脱）
+            // 2. 废墟/障碍受困结算（无法独立行走并持续微掉血，久困后强韧或力量健壮者有概率自脱，老幼几乎必须等救）
             if (a.IsTrapped)
             {
                 a.TrappedTimerSec += dtSec;
-                a.Health -= 0.0045f * dtSec;
+                a.Health -= a.ScaleIncomingDamage(0.0045f * dtSec);
                 a.Panic = Math.Clamp(a.Panic + 0.05f * dtSec, 0f, 1f);
                 if (a.Health <= 0f)
                 {
@@ -1923,7 +1969,8 @@ public sealed class SimulationEngine
                     a.PushMemory(ElapsedSimHours, "被废墟重物压困迟迟无人施救，最终体力耗尽遇难", 1.0f);
                     continue;
                 }
-                if (a.TrappedTimerSec > 75f && a.Traits.Resilience >= 0.72f && _rng.NextDouble() < 0.06 * dtSec)
+                bool canSelfEscape = a.PhysicalStrength >= 1.06f || (a.Traits.Resilience >= 0.72f && a.PhysicalStrength >= 0.88f);
+                if (a.TrappedTimerSec > 75f && canSelfEscape && _rng.NextDouble() < 0.06 * a.PhysicalStrength * dtSec)
                 {
                     a.IsTrapped = false;
                     a.TrappedTimerSec = 0f;
@@ -2545,16 +2592,31 @@ public sealed class SimulationEngine
                 if (looter.IsKol && victim.FollowingKolId == looter.Id) continue;
                 if (victim.IsKol && looter.FollowingKolId == victim.Id) continue;
 
-                // 若受害者持有强近战防卫武器，可能成功击退掠夺者！
-                if (victim.EquippedTool != null && victim.EquippedTool.CombatPower >= 0.45f && _rng.NextDouble() < 0.60)
+                // 若受害者持有强近战防卫武器，或自身体格明显比掠夺者强壮，可能成功击退掠夺者！
+                float strAdvantage = victim.PhysicalStrength - looter.PhysicalStrength;
+                bool repelledByWeapon = victim.EquippedTool != null && victim.EquippedTool.CombatPower >= 0.45f && _rng.NextDouble() < 0.60;
+                bool repelledByStrength = !repelledByWeapon && strAdvantage >= 0.18f && _rng.NextDouble() < Math.Clamp(0.28 + strAdvantage * 0.75, 0.20, 0.62);
+
+                if (repelledByWeapon)
                 {
-                    looter.Health = MathF.Max(0.15f, looter.Health - 0.12f);
-                    looter.PushMemory(ElapsedSimHours, $"试图强抢 {victim.Name} 口粮，被对方【{victim.EquippedTool.Name}】打退！", 0.85f);
+                    looter.Health = MathF.Max(0.15f, looter.Health - looter.ScaleIncomingDamage(0.12f));
+                    looter.PushMemory(ElapsedSimHours, $"试图强抢 {victim.Name} 口粮，被对方【{victim.EquippedTool!.Name}】打退！", 0.85f);
                     victim.PushMemory(ElapsedSimHours, $"用自制【{victim.EquippedTool.Name}】击退了企图抢粮的 {looter.Name}！", 0.88f);
                     PushWorldFeedEvent(
                         WorldFeedKind.Conflict,
                         "angry_fight",
                         $"⚔️ 抢粮反击：{looter.Occupation}{looter.Name} 试图强抢 {victim.Name}，被对方【{victim.EquippedTool.Name}】击退！",
+                        victim.Id, victim.X, victim.Z);
+                }
+                else if (repelledByStrength)
+                {
+                    looter.Health = MathF.Max(0.15f, looter.Health - looter.ScaleIncomingDamage(0.08f));
+                    looter.PushMemory(ElapsedSimHours, $"试图强抢体格强壮的 {victim.Name} 口粮，反被推倒击退！", 0.84f);
+                    victim.PushMemory(ElapsedSimHours, $"凭借体格优势徒手推开了企图抢粮的 {looter.Name}！", 0.86f);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Conflict,
+                        "angry_fight",
+                        $"⚔️ 徒手击退：{victim.Occupation}{victim.Name}({victim.GetDemographicShortTag()}) 凭体格优势推开了抢粮的 {looter.Name}！",
                         victim.Id, victim.X, victim.Z);
                 }
                 else
@@ -2563,7 +2625,7 @@ public sealed class SimulationEngine
                     victim.SuppliesDays = MathF.Max(0f, victim.SuppliesDays - stolen);
                     looter.SuppliesDays += stolen;
                     victim.Panic = Math.Clamp(victim.Panic + 0.25f, 0f, 1f);
-                    victim.Health = MathF.Max(0.10f, victim.Health - 0.08f);
+                    victim.Health = MathF.Max(0.10f, victim.Health - victim.ScaleIncomingDamage(0.08f));
                     looter.PushMemory(ElapsedSimHours, $"趁乱从 {victim.Occupation}{victim.Name} 手中强抢了 {stolen:F1} 天口粮！", 0.86f);
                     victim.PushMemory(ElapsedSimHours, $"遭 {looter.Occupation}{looter.Name} 趁乱暴力抢走 {stolen:F1} 天口粮！", 0.90f);
                     if (_rng.NextDouble() < 0.45 && !victim.IsBleeding)

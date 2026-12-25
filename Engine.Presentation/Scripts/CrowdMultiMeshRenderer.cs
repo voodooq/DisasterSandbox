@@ -24,8 +24,9 @@ public partial class CrowdMultiMeshRenderer : Node3D
 	[Export] public float CharacterModelScale { get; set; } = 2.6f;
 	[Export] public float CharacterYawOffsetDeg { get; set; } = 0.0f;
 
-	// Kenney 多款式角色池
-	private readonly List<MultiMeshInstance3D> _civilianPools = new();
+	// Kenney 多款式角色池（严格区分男/女模型池，搭配年龄与体型基因缩放实现清晰 3D 区分）
+	private readonly List<MultiMeshInstance3D> _maleCivilianPools = new();
+	private readonly List<MultiMeshInstance3D> _femaleCivilianPools = new();
 	private MultiMeshInstance3D? _workerPool;
 	private MultiMeshInstance3D? _policePool;
 	private MultiMeshInstance3D? _zombiePool;
@@ -58,14 +59,18 @@ public partial class CrowdMultiMeshRenderer : Node3D
 
 	private bool TrySetupKenneyCharacterPools()
 	{
-		string[] civilianPaths =
+		string[] malePaths =
 		{
 			"res://Assets/Models/Characters/character-male-a.glb",
 			"res://Assets/Models/Characters/character-male-b.glb",
 			"res://Assets/Models/Characters/character-male-c.glb",
 			"res://Assets/Models/Characters/character-male-d.glb",
 			"res://Assets/Models/Characters/character-male-e.glb",
-			"res://Assets/Models/Characters/character-male-f.glb",
+			"res://Assets/Models/Characters/character-male-f.glb"
+		};
+
+		string[] femalePaths =
+		{
 			"res://Assets/Models/Characters/character-female-a.glb",
 			"res://Assets/Models/Characters/character-female-b.glb",
 			"res://Assets/Models/Characters/character-female-c.glb",
@@ -75,14 +80,20 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		};
 
 		int perPoolCap = Math.Max(300, MaxPopulation / 3);
-		for (int i = 0; i < civilianPaths.Length; i++)
+		for (int i = 0; i < malePaths.Length; i++)
 		{
-			var mesh = GlbMeshExtractor.ExtractMergedMesh(civilianPaths[i]);
+			var mesh = GlbMeshExtractor.ExtractMergedMesh(malePaths[i]);
 			if (mesh != null)
-				_civilianPools.Add(CreateCharacterPool($"CivChar_{i}", mesh, perPoolCap));
+				_maleCivilianPools.Add(CreateCharacterPool($"MaleCivChar_{i}", mesh, perPoolCap));
+		}
+		for (int i = 0; i < femalePaths.Length; i++)
+		{
+			var mesh = GlbMeshExtractor.ExtractMergedMesh(femalePaths[i]);
+			if (mesh != null)
+				_femaleCivilianPools.Add(CreateCharacterPool($"FemaleCivChar_{i}", mesh, perPoolCap));
 		}
 
-		if (_civilianPools.Count == 0)
+		if (_maleCivilianPools.Count == 0 && _femaleCivilianPools.Count == 0)
 			return false;
 
 		var workerMesh = GlbMeshExtractor.ExtractMergedMesh("res://Assets/Models/Characters/character-worker.glb");
@@ -97,7 +108,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		if (zombieMesh != null)
 			_zombiePool = CreateCharacterPool("ZombieChar", zombieMesh, MaxPopulation);
 
-		GD.Print($"[CrowdMultiMeshRenderer] Kenney 人物自动提取完成: 市民={_civilianPools.Count}款, 工程={(_workerPool != null ? 1 : 0)}, 警员={(_policePool != null ? 1 : 0)}, 僵尸={(_zombiePool != null ? 1 : 0)}");
+		GD.Print($"[CrowdMultiMeshRenderer] Kenney 人物自动提取完成: 男={_maleCivilianPools.Count}款, 女={_femaleCivilianPools.Count}款, 工程={(_workerPool != null ? 1 : 0)}, 警员={(_policePool != null ? 1 : 0)}, 僵尸={(_zombiePool != null ? 1 : 0)}");
 		return true;
 	}
 
@@ -198,7 +209,8 @@ public partial class CrowdMultiMeshRenderer : Node3D
 	private void SyncKenneyCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid)
 	{
 		int count = Math.Min(agents.Count, MaxPopulation);
-		int[] civCounters = new int[_civilianPools.Count];
+		int[] maleCounters = new int[_maleCivilianPools.Count];
+		int[] femaleCounters = new int[_femaleCivilianPools.Count];
 		int workerIdx = 0, policeIdx = 0, zombieIdx = 0;
 		int bagIdx = 0, maskIdx = 0, ringIdx = 0;
 
@@ -239,31 +251,45 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			var pos = new Vector3(npc.X, (npc.IsAlive || npc.IsZombie) ? footY + bobY : footY + 0.18f, npc.Z);
 			var xform = new Transform3D(basis, pos);
 
-			// 按状态与职业路由到对应的 Kenney 角色 MultiMesh 池
+			// 按状态、性别与职业精准路由到对应的 Kenney 角色 MultiMesh 池（避免女性或少年错配男性胡子外观）
 			if (npc.IsZombie && _zombiePool != null)
 			{
 				var mm = _zombiePool.Multimesh;
 				if (zombieIdx < mm.InstanceCount)
 					mm.SetInstanceTransform(zombieIdx++, xform);
 			}
-			else if (npc.Role == AgentRole.Engineer && _workerPool != null)
+			else if (npc.Role == AgentRole.Engineer && npc.Gender == NpcGender.Male && _workerPool != null)
 			{
 				var mm = _workerPool.Multimesh;
 				if (workerIdx < mm.InstanceCount)
 					mm.SetInstanceTransform(workerIdx++, xform);
 			}
-			else if (npc.Role == AgentRole.Police && _policePool != null)
+			else if (npc.Role == AgentRole.Police && npc.Gender == NpcGender.Male && _policePool != null)
 			{
 				var mm = _policePool.Multimesh;
 				if (policeIdx < mm.InstanceCount)
 					mm.SetInstanceTransform(policeIdx++, xform);
 			}
-			else
+			else if (npc.Gender == NpcGender.Female && _femaleCivilianPools.Count > 0)
 			{
-				int poolId = Math.Abs(npc.Id) % _civilianPools.Count;
-				var mm = _civilianPools[poolId].Multimesh;
-				if (civCounters[poolId] < mm.InstanceCount)
-					mm.SetInstanceTransform(civCounters[poolId]++, xform);
+				int poolId = Math.Abs(npc.Id) % _femaleCivilianPools.Count;
+				var mm = _femaleCivilianPools[poolId].Multimesh;
+				if (femaleCounters[poolId] < mm.InstanceCount)
+					mm.SetInstanceTransform(femaleCounters[poolId]++, xform);
+			}
+			else if (_maleCivilianPools.Count > 0)
+			{
+				int poolId = Math.Abs(npc.Id) % _maleCivilianPools.Count;
+				var mm = _maleCivilianPools[poolId].Multimesh;
+				if (maleCounters[poolId] < mm.InstanceCount)
+					mm.SetInstanceTransform(maleCounters[poolId]++, xform);
+			}
+			else if (_femaleCivilianPools.Count > 0)
+			{
+				int poolId = Math.Abs(npc.Id) % _femaleCivilianPools.Count;
+				var mm = _femaleCivilianPools[poolId].Multimesh;
+				if (femaleCounters[poolId] < mm.InstanceCount)
+					mm.SetInstanceTransform(femaleCounters[poolId]++, xform);
 			}
 
 			if (!npc.IsAlive) continue;
@@ -292,8 +318,10 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			}
 		}
 
-		for (int p = 0; p < _civilianPools.Count; p++)
-			_civilianPools[p].Multimesh.VisibleInstanceCount = civCounters[p];
+		for (int p = 0; p < _maleCivilianPools.Count; p++)
+			_maleCivilianPools[p].Multimesh.VisibleInstanceCount = maleCounters[p];
+		for (int p = 0; p < _femaleCivilianPools.Count; p++)
+			_femaleCivilianPools[p].Multimesh.VisibleInstanceCount = femaleCounters[p];
 		if (_workerPool != null) _workerPool.Multimesh.VisibleInstanceCount = workerIdx;
 		if (_policePool != null) _policePool.Multimesh.VisibleInstanceCount = policeIdx;
 		if (_zombiePool != null) _zombiePool.Multimesh.VisibleInstanceCount = zombieIdx;

@@ -226,7 +226,9 @@ public sealed class ZombieDisasterModule : IDisasterModule
                 BeliefPropagator.ApplyMessage(victim, InfoSourceType.DirectWitness, 1.0f, simHour);
                 victim.Panic = Math.Clamp(victim.Panic + 0.45f, 0f, 1f);
 
-                float biteChance = victim.CurrentAction == ActionType.FortifyShelter ? 0.06f : 0.28f;
+                float baseBiteChance = victim.CurrentAction == ActionType.FortifyShelter ? 0.06f : 0.28f;
+                // 力量强壮的青壮年更易徒手挣脱尸爪，老幼体弱者近身被扑倒咬伤概率更高
+                float biteChance = baseBiteChance / MathF.Max(0.60f, victim.PhysicalStrength);
                 if (rng.NextDouble() < biteChance * dtSec)
                 {
                     victim.IsBitten = true;

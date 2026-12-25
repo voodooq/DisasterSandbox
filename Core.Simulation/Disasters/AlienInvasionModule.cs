@@ -162,7 +162,7 @@ public sealed class AlienInvasionModule : IDisasterModule
                     n.EquippedTool.Durability = MathF.Max(0f, n.EquippedTool.Durability - 0.22f);
                     n.ToolSavesCount++;
                 }
-                n.Health -= dmg;
+                n.Health -= n.ScaleIncomingDamage(dmg);
                 if (n.Health <= 0f)
                 {
                     n.Health = 0f;
@@ -195,7 +195,7 @@ public sealed class AlienInvasionModule : IDisasterModule
                 var p = npcs[pid];
                 p.VehicleId = null;
                 if (!p.IsAlive) continue;
-                p.Health -= 0.92f;
+                p.Health -= p.ScaleIncomingDamage(0.92f);
                 if (p.Health <= 0f)
                 {
                     p.Health = 0f;

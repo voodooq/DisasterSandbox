@@ -33,6 +33,77 @@ public struct AppearanceGene
     public byte BottomColorIndex;    // 0..7  (8 种裤装/裙装色)
     public AccessoryFlags Accessories;
 
+    /// <summary>
+    /// 根据 NPC 真实性别、年龄段与体型生成高辨识度的 3D 外观基因（少年明显娇小、长者略微矮瘦银发、健壮/敦实宽肩厚实）
+    /// </summary>
+    public static AppearanceGene Generate(Random rng, NPCAgent npc)
+    {
+        var silhouette = npc.AgeGroup switch
+        {
+            AgeGroup.Youth  => BodySilhouette.Youth,
+            AgeGroup.Senior => BodySilhouette.Elder,
+            _               => npc.Gender == NpcGender.Female ? BodySilhouette.AdultFemale : BodySilhouette.AdultMale
+        };
+
+        float baseHeight = npc.AgeGroup switch
+        {
+            AgeGroup.Youth  => 0.72f + (npc.Age - 12) * 0.020f + (float)rng.NextDouble() * 0.04f,
+            AgeGroup.Senior => (npc.Gender == NpcGender.Female ? 0.85f : 0.90f) + (float)rng.NextDouble() * 0.06f,
+            _               => npc.Gender == NpcGender.Female
+                ? 0.90f + (float)rng.NextDouble() * 0.07f
+                : 0.99f + (float)rng.NextDouble() * 0.10f
+        };
+
+        float baseWidth = npc.AgeGroup switch
+        {
+            AgeGroup.Youth  => 0.80f + (float)rng.NextDouble() * 0.07f,
+            AgeGroup.Senior => (npc.Gender == NpcGender.Female ? 0.86f : 0.91f) + (float)rng.NextDouble() * 0.07f,
+            _               => (npc.Gender == NpcGender.Female ? 0.89f : 0.97f) + (float)rng.NextDouble() * 0.07f
+        };
+
+        (float hMul, float wMul) = npc.Build switch
+        {
+            BodyBuild.Slim     => (0.99f, 0.86f),
+            BodyBuild.Athletic => (1.04f, 1.13f),
+            BodyBuild.Stocky   => (0.96f, 1.22f),
+            _                  => (1.00f, 1.00f)
+        };
+
+        float height = Math.Clamp(baseHeight * hMul, 0.70f, 1.16f);
+        float width = Math.Clamp(baseWidth * wMul, 0.72f, 1.28f);
+
+        byte topIdx = npc.Role switch
+        {
+            AgentRole.Doctor          => 12,
+            AgentRole.Police          => 13,
+            AgentRole.Engineer        => 14,
+            AgentRole.CommunityLeader => 15,
+            _                         => (byte)rng.Next(0, 12)
+        };
+
+        byte hairColor = npc.AgeGroup == AgeGroup.Senior
+            ? (byte)(rng.NextDouble() < 0.82 ? 4 : 5) // 长者高概率银白/灰发
+            : (byte)rng.Next(0, 4);
+
+        var acc = AccessoryFlags.None;
+        double glassesProb = npc.AgeGroup == AgeGroup.Senior ? 0.48 : (npc.AgeGroup == AgeGroup.Youth ? 0.25 : 0.18);
+        if (rng.NextDouble() < glassesProb) acc |= AccessoryFlags.Glasses;
+        if (npc.Role is AgentRole.Engineer or AgentRole.Police) acc |= AccessoryFlags.HardHat;
+
+        return new AppearanceGene
+        {
+            Silhouette = silhouette,
+            HeightScale = height,
+            WidthScale = width,
+            SkinToneIndex = (byte)rng.Next(0, 8),
+            HairStyleIndex = (byte)rng.Next(0, 8),
+            HairColorIndex = hairColor,
+            TopColorIndex = topIdx,
+            BottomColorIndex = (byte)rng.Next(0, 8),
+            Accessories = acc
+        };
+    }
+
     public static AppearanceGene Generate(Random rng, AgentRole role)
     {
         var silhouette = (BodySilhouette)(rng.NextDouble() switch

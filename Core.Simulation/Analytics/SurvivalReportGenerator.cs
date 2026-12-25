@@ -32,6 +32,9 @@ public readonly record struct SurvivorProfile(
     string Name,
     AgentRole Role,
     string Occupation,
+    NpcGender Gender,
+    int Age,
+    BodyBuild Build,
     bool IsKol,
     KolIdeology Ideology,
     string FactionLabel,
@@ -40,7 +43,11 @@ public readonly record struct SurvivorProfile(
     float SuppliesDays,
     bool InSafeZone,
     DeathCause CauseOfDeath,
-    string LastMemory);
+    string LastMemory)
+{
+    public string DemographicShortTag =>
+        $"{(Gender == NpcGender.Female ? "女" : "男")}·{Age}岁·{(Build switch { BodyBuild.Slim => "纤瘦", BodyBuild.Athletic => "健壮", BodyBuild.Stocky => "敦实", _ => "匀称" })}";
+}
 
 public sealed class SurvivalReport
 {
@@ -258,7 +265,7 @@ public static class SurvivalReportGenerator
 
             string lastMem = n.Memories.Count > 0 ? n.Memories[0].Summary : "历经灾难挣扎求生";
             var profile = new SurvivorProfile(
-                n.Id, n.Name, n.Role, n.Occupation, n.IsKol, ideology, factionLabel,
+                n.Id, n.Name, n.Role, n.Occupation, n.Gender, n.Age, n.Build, n.IsKol, ideology, factionLabel,
                 n.EquippedTool?.Name ?? string.Empty,
                 n.Health, n.SuppliesDays, n.InSafeZone, n.CauseOfDeath, lastMem);
 
@@ -282,10 +289,14 @@ public static class SurvivalReportGenerator
         {
             ["单打独斗(独立求生者)"] = CountGroup(npcs, n => !n.IsKol && n.FollowingKolId == null),
             ["派系抱团(KOL与追随者)"] = CountGroup(npcs, n => n.IsKol || n.FollowingKolId != null),
-            ["高风险厌恶(提前撤离)"] = CountGroup(npcs, n => n.Traits.RiskAversion > 0.65f),
-            ["高怀疑论者(观望不信)"] = CountGroup(npcs, n => n.Traits.Skepticism > 0.65f),
-            ["高利他性格(互助协作)"] = CountGroup(npcs, n => n.Traits.Altruism > 0.65f),
-            ["极度利己派(囤积掠夺)"] = CountGroup(npcs, n => n.Traits.Altruism < 0.30f)
+            ["少年群体(12-17岁)"]     = CountGroup(npcs, n => n.AgeGroup == AgeGroup.Youth),
+            ["青年群体(18-34岁)"]     = CountGroup(npcs, n => n.AgeGroup == AgeGroup.YoungAdult),
+            ["中年群体(35-54岁)"]     = CountGroup(npcs, n => n.AgeGroup == AgeGroup.MiddleAged),
+            ["长者群体(55岁及以上)"]  = CountGroup(npcs, n => n.AgeGroup == AgeGroup.Senior),
+            ["高风险厌恶(提前撤离)"]  = CountGroup(npcs, n => n.Traits.RiskAversion > 0.65f),
+            ["高怀疑论者(观望不信)"]  = CountGroup(npcs, n => n.Traits.Skepticism > 0.65f),
+            ["高利他性格(互助协作)"]  = CountGroup(npcs, n => n.Traits.Altruism > 0.65f),
+            ["极度利己派(囤积掠夺)"]  = CountGroup(npcs, n => n.Traits.Altruism < 0.30f)
         };
 
         return new SurvivalReport

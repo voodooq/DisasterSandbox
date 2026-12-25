@@ -188,6 +188,7 @@ public sealed class DualTrackLLMClient : IDisposable
                     id = n.Id,
                     name = n.Name,
                     job = n.Occupation,
+                    body = n.GetDemographicBriefForAi(),
                     traits = BuildTraitSummary(n.Traits, n.Role),
                     persona = string.IsNullOrWhiteSpace(n.PersonaBio) ? null : n.PersonaBio,
                     isKol = n.IsKol,
@@ -429,6 +430,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 id = npc.Id,
                 name = npc.Name,
                 job = npc.Occupation,
+                body = npc.GetDemographicBriefForAi(),
                 traits = BuildTraitSummary(npc.Traits, npc.Role),
                 persona = string.IsNullOrWhiteSpace(npc.PersonaBio) ? null : npc.PersonaBio,
                 isKol = npc.IsKol,
@@ -505,7 +507,7 @@ public sealed class DualTrackLLMClient : IDisposable
             }, CompactJsonOptions);
 
             const string singleSysPrompt =
-                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！你须结合job、traits、空间坐标、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主推理决定！\n" +
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！你须结合job、me.body(自身性别/年龄/体型/移速与抗灾体能，老幼体弱者更重避险搭车求援，青壮健壮者余力更足)、traits、空间坐标、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主推理决定！\n" +
                 "重要机制：灾前齐心拼凑线索、找专家合作(配药/造装置/外交谈判等)有机会彻底避免灾难；也可单打独斗、交互推举KOL带队、互助救人或抢夺自保，系统绝不强求！严格仅输出单个纯JSON对象。\n" +
                 "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
                 "2)互助施救、求助或抢夺(可选):当自身缺粮/流血/被困时,你可按性格选aidAction:{type:\"beg_help\",note:\"<=16字求助\"}向同伴求援(流血可去hospital),极端利己绝望者也可选LootSupplies强抢;当你自身安全有余力且见spatial.nearbyDistress有人流血/被困/缺粮/崩溃时,可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}施以援手(或冷漠自保)!\n" +

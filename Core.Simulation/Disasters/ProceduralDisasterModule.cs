@@ -450,11 +450,11 @@ public sealed class ProceduralDisasterModule : IDisasterModule
                 npc.SuppliesDays = MathF.Max(0f, npc.SuppliesDays - drain);
             }
 
-            // 生物感染/孢子异变
+            // 生物感染/孢子异变（受年龄与体质的免疫易感系数影响）
             if (Profile.BioMutation >= 0.35f && npc.InfectionState == HealthInfectionState.Susceptible)
             {
                 float medProt = npc.ActiveMedicalProtection;
-                float infectProb = 0.025f * Profile.BioMutation * intensity * MathF.Max(0.15f, 1f - medProt * 0.80f) * dtSec;
+                float infectProb = 0.025f * Profile.BioMutation * intensity * npc.InfectionSusceptibility * MathF.Max(0.15f, 1f - medProt * 0.80f) * dtSec;
                 if (rng.NextDouble() < infectProb)
                 {
                     npc.InfectionState = HealthInfectionState.Infected;
@@ -493,7 +493,7 @@ public sealed class ProceduralDisasterModule : IDisasterModule
             // 乘车可提供轻微短时车厢遮挡（30%）
             if (npc.VehicleId != null) rawDps *= 0.70f;
 
-            float dmg = rawDps * intensity * dtSec;
+            float dmg = npc.ScaleIncomingDamage(rawDps * intensity * dtSec);
             if (dmg > 0f)
             {
                 npc.Health -= dmg;
@@ -563,7 +563,7 @@ public sealed class ProceduralDisasterModule : IDisasterModule
                 n.EquippedTool.Durability = MathF.Max(0f, n.EquippedTool.Durability - 0.18f);
                 n.ToolSavesCount++;
             }
-            n.Health -= dmg;
+            n.Health -= n.ScaleIncomingDamage(dmg);
             n.Panic = Math.Clamp(n.Panic + 0.35f, 0f, 1f);
             if (n.Health <= 0f)
                 KillByDynamicAnomaly(n, simHour, $"遭【{Profile.Name}】突发冲击波击中（{Profile.DeathCauseLabel}）");
@@ -609,7 +609,7 @@ public sealed class ProceduralDisasterModule : IDisasterModule
                         pass.VehicleId = null;
                         if (pass.IsAlive)
                         {
-                            pass.Health -= 0.45f;
+                            pass.Health -= pass.ScaleIncomingDamage(0.45f);
                             if (pass.Health <= 0f)
                                 KillByDynamicAnomaly(pass, simHour, $"乘车遭遇【{Profile.Name}】冲击损毁遇难");
                         }

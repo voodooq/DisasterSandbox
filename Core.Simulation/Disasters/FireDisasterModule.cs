@@ -247,7 +247,7 @@ public sealed class FireDisasterModule : IDisasterModule
             float s = grid.SmokeDensity[idx];
             if (f > 0.22f || s > 0.55f)
             {
-                npc.Health -= (f * 0.036f + s * 0.010f) * dtSec;
+                npc.Health -= npc.ScaleIncomingDamage((f * 0.036f + s * 0.010f) * dtSec);
                 if (npc.Health <= 0f)
                 {
                     npc.Health = 0f;

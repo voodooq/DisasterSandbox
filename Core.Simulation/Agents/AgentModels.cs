@@ -11,6 +11,28 @@ public enum AgentRole
     CommunityLeader
 }
 
+public enum NpcGender : byte
+{
+    Male = 0,
+    Female = 1
+}
+
+public enum AgeGroup : byte
+{
+    Youth = 0,      // 12~17岁 少年
+    YoungAdult = 1, // 18~34岁 青年
+    MiddleAged = 2, // 35~54岁 中年
+    Senior = 3      // 55~76岁 长者
+}
+
+public enum BodyBuild : byte
+{
+    Slim = 0,       // 纤瘦
+    Average = 1,    // 匀称
+    Athletic = 2,   // 健壮
+    Stocky = 3      // 敦实
+}
+
 public enum ActionType
 {
     LiveNormally,
@@ -209,6 +231,184 @@ public sealed class NPCAgent
     /// 细粒度中文社会职业身份（如“急诊科医生”“外卖骑手”“自媒体博主”“超市老板”）
     /// </summary>
     public string Occupation { get; init; } = "市民";
+
+    // 人口学属性：性别、真实年龄与体型（直接决定 3D 造型比例、对外界认知风格、移速、口粮代谢及抗灾/抗伤能力）
+    public NpcGender Gender { get; init; } = NpcGender.Male;
+    public int Age { get; init; } = 30;
+    public BodyBuild Build { get; init; } = BodyBuild.Average;
+
+    public AgeGroup AgeGroup => Age < 18
+        ? AgeGroup.Youth
+        : Age < 35
+            ? AgeGroup.YoungAdult
+            : Age < 55
+                ? AgeGroup.MiddleAged
+                : AgeGroup.Senior;
+
+    /// <summary>
+    /// 步行/奔跑速度倍率（青壮健壮移速更快，高龄长者与敦实体型相对偏慢）
+    /// </summary>
+    public float MoveSpeedMultiplier
+    {
+        get
+        {
+            float ageFactor = AgeGroup switch
+            {
+                AgeGroup.Youth      => 0.94f,
+                AgeGroup.YoungAdult => 1.07f,
+                AgeGroup.MiddleAged => 0.97f,
+                _                   => 0.78f
+            };
+            float genderFactor = Gender == NpcGender.Male ? 1.03f : 0.97f;
+            float buildFactor = Build switch
+            {
+                BodyBuild.Athletic => 1.06f,
+                BodyBuild.Slim     => 1.02f,
+                BodyBuild.Stocky   => 0.92f,
+                _                  => 1.00f
+            };
+            return Math.Clamp(ageFactor * genderFactor * buildFactor, 0.68f, 1.18f);
+        }
+    }
+
+    /// <summary>
+    /// 物理/环境灾害综合抗伤系数（>1 抗性强更减伤，<1 较脆弱更易受重伤）
+    /// </summary>
+    public float PhysicalResistance
+    {
+        get
+        {
+            float ageFactor = AgeGroup switch
+            {
+                AgeGroup.Youth      => 0.82f,
+                AgeGroup.YoungAdult => 1.08f,
+                AgeGroup.MiddleAged => 1.00f,
+                _                   => 0.76f
+            };
+            float genderFactor = Gender == NpcGender.Male ? 1.04f : 0.96f;
+            float buildFactor = Build switch
+            {
+                BodyBuild.Athletic => 1.15f,
+                BodyBuild.Stocky   => 1.09f,
+                BodyBuild.Slim     => 0.88f,
+                _                  => 1.00f
+            };
+            return Math.Clamp(ageFactor * genderFactor * buildFactor, 0.65f, 1.35f);
+        }
+    }
+
+    /// <summary>
+    /// 传染病与生物异变易感倍率（长者与少年更易感染，健壮青年免疫力更强）
+    /// </summary>
+    public float InfectionSusceptibility
+    {
+        get
+        {
+            float ageFactor = AgeGroup switch
+            {
+                AgeGroup.Senior     => 1.30f,
+                AgeGroup.Youth      => 1.14f,
+                AgeGroup.YoungAdult => 0.86f,
+                _                   => 1.00f
+            };
+            float buildFactor = Build switch
+            {
+                BodyBuild.Athletic => 0.86f,
+                BodyBuild.Slim     => 1.08f,
+                BodyBuild.Stocky   => 1.03f,
+                _                  => 1.00f
+            };
+            return Math.Clamp(ageFactor * buildFactor, 0.72f, 1.45f);
+        }
+    }
+
+    /// <summary>
+    /// 每日基础口粮代谢倍率（健壮/敦实与男性体能强但耗粮稍多，长者/女性/纤瘦更耐省粮）
+    /// </summary>
+    public float FoodConsumptionMultiplier
+    {
+        get
+        {
+            float ageFactor = AgeGroup switch
+            {
+                AgeGroup.Senior     => 0.86f,
+                AgeGroup.Youth      => 0.95f,
+                AgeGroup.YoungAdult => 1.05f,
+                _                   => 1.00f
+            };
+            float genderFactor = Gender == NpcGender.Male ? 1.05f : 0.94f;
+            float buildFactor = Build switch
+            {
+                BodyBuild.Athletic => 1.08f,
+                BodyBuild.Stocky   => 1.10f,
+                BodyBuild.Slim     => 0.90f,
+                _                  => 1.00f
+            };
+            return Math.Clamp(ageFactor * genderFactor * buildFactor, 0.75f, 1.22f);
+        }
+    }
+
+    /// <summary>
+    /// 力量与徒手对抗系数（影响废墟自脱、挣脱丧尸扑咬及抢粮冲突体格博弈）
+    /// </summary>
+    public float PhysicalStrength
+    {
+        get
+        {
+            float ageFactor = AgeGroup switch
+            {
+                AgeGroup.YoungAdult => 1.10f,
+                AgeGroup.MiddleAged => 1.02f,
+                AgeGroup.Youth      => 0.76f,
+                _                   => 0.72f
+            };
+            float genderFactor = Gender == NpcGender.Male ? 1.08f : 0.92f;
+            float buildFactor = Build switch
+            {
+                BodyBuild.Athletic => 1.18f,
+                BodyBuild.Stocky   => 1.12f,
+                BodyBuild.Slim     => 0.84f,
+                _                  => 1.00f
+            };
+            return Math.Clamp(ageFactor * genderFactor * buildFactor, 0.58f, 1.40f);
+        }
+    }
+
+    /// <summary>
+    /// 按自身生理抗灾系数折算实际承受伤害（抗性强显著减伤，老幼纤瘦承受更高创伤）
+    /// </summary>
+    public float ScaleIncomingDamage(float rawDamage) =>
+        rawDamage <= 0f ? 0f : rawDamage / MathF.Max(0.55f, PhysicalResistance);
+
+    public string GetGenderLabel() => Gender == NpcGender.Female ? "女" : "男";
+
+    public string GetAgeGroupLabel() => AgeGroup switch
+    {
+        AgeGroup.Youth      => "少年",
+        AgeGroup.YoungAdult => "青年",
+        AgeGroup.MiddleAged => "中年",
+        _                   => "长者"
+    };
+
+    public string GetBuildLabel() => Build switch
+    {
+        BodyBuild.Slim     => "纤瘦",
+        BodyBuild.Athletic => "健壮",
+        BodyBuild.Stocky   => "敦实",
+        _                  => "匀称"
+    };
+
+    public string GetDemographicShortTag() => $"{GetGenderLabel()}·{Age}岁·{GetBuildLabel()}";
+
+    public string GetDemographicBriefForAi()
+    {
+        string spd = MoveSpeedMultiplier >= 1.06f ? "快步" : (MoveSpeedMultiplier <= 0.86f ? "慢步" : "常速");
+        string res = PhysicalResistance >= 1.12f ? "抗灾强" : (PhysicalResistance <= 0.86f ? "体弱抗性低" : "抗性中");
+        string extra = FoodConsumptionMultiplier <= 0.90f
+            ? "/省粮"
+            : (PhysicalStrength >= 1.15f ? "/力大" : string.Empty);
+        return $"{GetGenderLabel()}·{Age}岁({GetAgeGroupLabel()})·{GetBuildLabel()}·{spd}/{res}{extra}";
+    }
     /// <summary>
     /// 由大模型为该 NPC 独立生成的专属灵魂人格档案（性格、执念、价值观与处事风格，贯穿全剧）
     /// </summary>

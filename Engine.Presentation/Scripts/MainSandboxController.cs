@@ -2302,7 +2302,7 @@ public partial class MainSandboxController : Node3D
 					ClipText = true,
 					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
 					CustomMinimumSize = new Vector2(0, 28),
-					Text = $" #{i + 1,-3} {p.Name} [{roleTag}] · {p.FactionLabel}{toolTag} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
+					Text = $" #{i + 1,-3} {p.Name} ({p.DemographicShortTag}) [{roleTag}] · {p.FactionLabel}{toolTag} | 血{p.Health * 100:F0}% · 粮{p.SuppliesDays:F1}天 · {loc} | {p.LastMemory}"
 				};
 				itemBtn.AddThemeFontSizeOverride("font_size", 13);
 				if (p.IsKol)
@@ -2330,7 +2330,7 @@ public partial class MainSandboxController : Node3D
 					ClipText = true,
 					SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
 					CustomMinimumSize = new Vector2(0, 28),
-					Text = $" ☠️ {p.Name} [{(p.IsKol ? $"KOL·{p.Occupation}" : p.Occupation)}] · {p.FactionLabel} | 死因:{SurvivalReport.GetDeathCauseLabel(p.CauseOfDeath)} | 临终:{p.LastMemory}"
+					Text = $" ☠️ {p.Name} ({p.DemographicShortTag}) [{(p.IsKol ? $"KOL·{p.Occupation}" : p.Occupation)}] · {p.FactionLabel} | 死因:{SurvivalReport.GetDeathCauseLabel(p.CauseOfDeath)} | 临终:{p.LastMemory}"
 				};
 				itemBtn.AddThemeFontSizeOverride("font_size", 13);
 				itemBtn.AddThemeColorOverride("font_color", new Color(0.95f, 0.72f, 0.72f));
@@ -2672,8 +2672,9 @@ public partial class MainSandboxController : Node3D
 				? $"🏅第{n.SurvivedGenerations + 1}世老兵"
 				: "🌱本轮新人";
 			string followTag = _followSelectedNpc ? " · 🎯跟拍中" : string.Empty;
-			_lblNpcHeader.Text = $"{n.Name} · {n.Occupation}";
-			_lblNpcSubHeader.Text = $"{vetBadge} · {(n.InSafeZone ? "📍北山安全区" : "🏙️城区/途中")} · {(n.IsAlive ? n.CurrentAction.ToString() : $"☠️{SurvivalReport.GetAgentDeathCauseLabel(n)}")}{followTag}";
+			string genderIcon = n.Gender == NpcGender.Female ? "♀" : "♂";
+			_lblNpcHeader.Text = $"{n.Name} ({genderIcon}{n.Age}岁·{n.GetBuildLabel()}) · {n.Occupation}";
+			_lblNpcSubHeader.Text = $"{vetBadge} · {n.GetAgeGroupLabel()} · {(n.InSafeZone ? "📍北山安全区" : "🏙️城区/途中")} · {(n.IsAlive ? n.CurrentAction.ToString() : $"☠️{SurvivalReport.GetAgentDeathCauseLabel(n)}")}{followTag}";
 
 			// 更新 3 条可视化状态条（生命 / 口粮 / 恐慌）
 			_barNpcHp.Value = Math.Clamp(n.Health * 100f, 0f, 100f);
@@ -2685,6 +2686,8 @@ public partial class MainSandboxController : Node3D
 
 			// 使用 BBCode 清晰分层分色展示完整档案（高对比易扫读，零密麻视觉疲劳）
 			var bb = new StringBuilder(512);
+			string resColor = n.PhysicalResistance >= 1.10f ? "#6EE7B7" : (n.PhysicalResistance <= 0.88f ? "#FDBA74" : "#CBD5E1");
+			bb.AppendLine($"[color=#A5B4FC]🧬 体质与抗性：[/color][color={resColor}]移速{n.MoveSpeedMultiplier * 100:F0}% · 抗灾{n.PhysicalResistance * 100:F0}% · 力量{n.PhysicalStrength * 100:F0}% · 耗粮{n.FoodConsumptionMultiplier * 100:F0}%[/color]");
 			if (n.HasAnyDistress)
 				bb.AppendLine($"[color=#FCA5A5]🚨 危急困境：{EscapeBbcode(n.GetCompactDistressTag())}[/color]");
 			if (n.TimesHelpedOthers > 0 || n.TimesRescued > 0)

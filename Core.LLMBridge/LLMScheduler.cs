@@ -421,6 +421,9 @@ public sealed class LLMScheduler : IDisposable
                 Name = src.Name,
                 Role = src.Role,
                 Occupation = src.Occupation,
+                Gender = src.Gender,
+                Age = src.Age,
+                Build = src.Build,
                 PersonaBio = src.PersonaBio,
                 IsKol = src.IsKol,
                 IsPlayerAppointedKol = src.IsPlayerAppointedKol,
@@ -842,6 +845,7 @@ public sealed class LLMScheduler : IDisposable
                 id = other.Id,
                 name = other.Name,
                 job = other.Occupation,
+                who = other.GetDemographicShortTag(),
                 isKol = other.IsKol ? (bool?)true : null,
                 dist = MathF.Round(dist, 0),
                 pos = new[] { MathF.Round(other.X, 0), MathF.Round(other.Z, 0) }
@@ -873,6 +877,7 @@ public sealed class LLMScheduler : IDisposable
                 id = a.Id,
                 name = a.Name,
                 job = a.Occupation,
+                who = a.GetDemographicShortTag(),
                 need = a.GetCompactDistressTag(),
                 dist = MathF.Round(MathF.Sqrt((a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z)), 0)
             })
