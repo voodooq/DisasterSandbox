@@ -5,6 +5,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Core.Simulation.Agents;
+using Core.Simulation.Crises;
 
 namespace Core.LLMBridge;
 
@@ -366,18 +367,671 @@ public sealed class DualTrackLLMClient : IDisposable
     }
 
     /// <summary>
+    /// 【单人真 SSE 流式推理接口（stream: true）】：每次只驱动 1 位独立 AI 灵魂，逐 Token 实时回调内心独白与发言，
+    /// 彻底告别批量调用与批量涌现，支持完全自主路线规划（movePlan）与动态灾前危机破解尝试（crisisAction）！
+    /// </summary>
+    public async Task<LLMDirective?> DecideSingleStreamingAsync(
+        NPCAgent npc,
+        string disasterName,
+        float currentSimHour,
+        LLMTrack track,
+        object spatialContext,
+        object? crisisBoard,
+        IReadOnlyList<object>? activeKolIntel,
+        IReadOnlyList<object>? recentChats,
+        IReadOnlyList<string>? recentEvents,
+        string? sceneImageBase64,
+        float remainingCountdownHours,
+        int unaffiliatedCount,
+        int maxKols,
+        string? archiveCatalogHint,
+        Action<int, string, string>? onStreamPartial = null,
+        CancellationToken externalCt = default)
+    {
+        var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
+        if (string.IsNullOrWhiteSpace(ep.BaseUrl))
+        {
+            Interlocked.Increment(ref _failedRequests);
+            Volatile.Write(ref _lastStatus, "未配置 BaseUrl");
+            return null;
+        }
+        if (track == LLMTrack.CloudHighQuality && string.IsNullOrWhiteSpace(ep.ApiKey))
+        {
+            Interlocked.Increment(ref _failedRequests);
+            Volatile.Write(ref _lastStatus, "云端未配置 API Key");
+            return null;
+        }
+
+        Interlocked.Increment(ref _totalRequests);
+        var sw = Stopwatch.StartNew();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        cts.CancelAfter(ep.Timeout);
+
+        try
+        {
+            var mems = new string[Math.Min(3, npc.Memories.Count)];
+            for (int m = 0; m < mems.Length; m++) mems[m] = npc.Memories[m].Summary;
+
+            var npcPayload = new
+            {
+                id = npc.Id,
+                name = npc.Name,
+                job = npc.Occupation,
+                traits = BuildTraitSummary(npc.Traits, npc.Role),
+                persona = string.IsNullOrWhiteSpace(npc.PersonaBio) ? null : npc.PersonaBio,
+                isKol = npc.IsKol,
+                doctrine = npc.IsKol ? (!string.IsNullOrWhiteSpace(npc.CustomDoctrineName) ? npc.CustomDoctrineName : npc.Ideology.ToString()) : null,
+                manifesto = npc.IsKol && !string.IsNullOrWhiteSpace(npc.KolManifesto) ? npc.KolManifesto : null,
+                followingKolId = npc.FollowingKolId ?? -1,
+                followers = npc.IsKol ? (int?)npc.FollowerCount : null,
+                factionSupplies = npc.IsKol ? (float?)MathF.Round(npc.FactionSupplies, 1) : null,
+                alliedKolId = npc.AlliedKolId,
+                tool = npc.EquippedTool?.Name,
+                gen = npc.SurvivedGenerations > 0 ? $"老兵(已活{npc.SurvivedGenerations}轮)" : null,
+                pastLessons = npc.VeteranLessons.Count > 0 ? string.Join("；", npc.VeteranLessons.Take(2)) : null,
+                pastToolHint = !string.IsNullOrWhiteSpace(npc.VeteranBestToolHint) ? npc.VeteranBestToolHint : null,
+                studiedCase = npc.HasStudiedArchive && !string.IsNullOrWhiteSpace(npc.StudiedArchiveBrief) ? npc.StudiedArchiveBrief : null,
+                myClues = npc.KnownClues.Count > 0 ? npc.KnownClues.TakeLast(3).ToArray() : null,
+                foodDays = MathF.Round(npc.SuppliesDays, 1),
+                hp = MathF.Round(npc.Health, 2),
+                safe = npc.InSafeZone,
+                action = npc.CurrentAction.ToString(),
+                mem = mems.Length > 0 ? mems : null
+            };
+
+            string phaseDesc = remainingCountdownHours > 0f
+                ? $"灾前倒计时(还剩{MathF.Round(remainingCountdownHours, 1)}小时)"
+                : $"灾难已爆发(灾后{MathF.Round(MathF.Abs(remainingCountdownHours), 1)}小时)";
+
+            int activeKolCount = activeKolIntel?.Count ?? 0;
+            int kolSlotsLeft = Math.Max(0, maxKols - activeKolCount);
+
+            string userTextJson = JsonSerializer.Serialize(new
+            {
+                disaster = disasterName,
+                phase = phaseDesc,
+                remainingHours = MathF.Round(remainingCountdownHours, 1),
+                unaffiliatedCitizens = unaffiliatedCount,
+                maxKols,
+                kolSlotsLeft,
+                archiveCatalog = string.IsNullOrWhiteSpace(archiveCatalogHint) ? null : archiveCatalogHint,
+                crisisBoard,
+                spatial = spatialContext,
+                activeKols = activeKolIntel != null && activeKolIntel.Count > 0 ? activeKolIntel : null,
+                recentEvents = recentEvents != null && recentEvents.Count > 0 ? recentEvents : null,
+                recentChats = recentChats != null && recentChats.Count > 0 ? recentChats : null,
+                me = npcPayload
+            }, CompactJsonOptions);
+
+            const string singleSysPrompt =
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你须结合自身job、traits、空间坐标、myClues私有线索、crisisBoard公开线索、recentEvents死讯争斗，完全自主分析决定生存策略、行走路线与行动！\n" +
+                "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；也可选择单干、撤离、囤粮、抱团、建派或抢粮，一切由你独立推理！严格仅输出单个纯JSON对象。\n" +
+                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟某KOL填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+                "2)灾前解谜与线索交流(可选):若你掌握myClues愿分享给全城则填shareClue;若你决定采取实质举措尝试破解灾难难题(如调研/配药/造装置/和平外交谈判/联合专家合作)则填crisisAction:{approach(<=32字具体方案),partnerNpcId(协作伙伴id,无则省略)}。\n" +
+                "3)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(有图时写目击)。\n" +
+                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"医院线索和通信异常有关,先抄近道找工程师核对\",\"speech\":\"工程师在哪？我手上有医院的异常数据！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"shortcut_offroad\",\"reason\":\"找专家碰头\"},\"shareClue\":\"医院检出异常微粒\",\"crisisAction\":{\"approach\":\"去医院核对样本并与工程师比对源头\",\"partnerNpcId\":7}}";
+
+            bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
+            string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
+
+            string BuildStreamPayload(bool includeImage)
+            {
+                object userContent = includeImage
+                    ? new object[]
+                    {
+                        new { type = "text", text = userTextJson },
+                        new { type = "image_url", image_url = new { url = $"data:image/jpeg;base64,{sceneImageBase64}" } }
+                    }
+                    : userTextJson;
+
+                var messages = new object[]
+                {
+                    new { role = "system", content = singleSysPrompt },
+                    new { role = "user", content = userContent }
+                };
+
+                if (track == LLMTrack.LocalHighFreq)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        model = ep.Model,
+                        stream = true,
+                        temperature = 0.68,
+                        max_tokens = 1024,
+                        chat_template_kwargs = new { enable_thinking = false },
+                        messages
+                    }, CompactJsonOptions);
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    model = ep.Model,
+                    stream = true,
+                    temperature = 0.68,
+                    max_tokens = 900,
+                    messages
+                }, CompactJsonOptions);
+            }
+
+            async Task<HttpResponseMessage> SendStreamAsync(bool includeImage)
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, url);
+                if (!string.IsNullOrWhiteSpace(ep.ApiKey))
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
+                req.Content = new StringContent(BuildStreamPayload(includeImage), Encoding.UTF8, "application/json");
+                return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            }
+
+            using var firstResp = await SendStreamAsync(useVision);
+            HttpResponseMessage activeResp = firstResp;
+            HttpResponseMessage? fallbackResp = null;
+
+            if (useVision && ((int)firstResp.StatusCode is 400 or 415 or 422))
+            {
+                useVision = false;
+                fallbackResp = await SendStreamAsync(includeImage: false);
+                activeResp = fallbackResp;
+            }
+
+            try
+            {
+                if (!activeResp.IsSuccessStatusCode)
+                {
+                    Interlocked.Increment(ref _failedRequests);
+                    Volatile.Write(ref _lastStatus, $"HTTP {(int)activeResp.StatusCode} 流式降级");
+                    return null;
+                }
+
+                string contentType = activeResp.Content.Headers.ContentType?.MediaType ?? string.Empty;
+                string accumulatedContent;
+
+                if (contentType.Contains("event-stream", StringComparison.OrdinalIgnoreCase)
+                    || contentType.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
+                {
+                    accumulatedContent = await ReadSseContentAsync(activeResp, npc.Id, onStreamPartial, cts.Token);
+                }
+                else
+                {
+                    // 自动兼容部分返回非 SSE 或未标 event-stream 头但正文仍是 data: 的本地网关
+                    string rawText = await activeResp.Content.ReadAsStringAsync(cts.Token);
+                    if (rawText.TrimStart().StartsWith("data:", StringComparison.Ordinal))
+                    {
+                        accumulatedContent = ParseSseRawText(rawText, npc.Id, onStreamPartial);
+                    }
+                    else
+                    {
+                        accumulatedContent = ExtractMessageContentFromNonStream(rawText);
+                    }
+                }
+
+                var parsed = ParseSingleDirectiveContent(accumulatedContent, npc.Id, currentSimHour);
+                sw.Stop();
+                Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+
+                if (parsed != null)
+                {
+                    Interlocked.Increment(ref _succeededRequests);
+                    string vTag = useVision ? "👁️看图+" : "";
+                    Volatile.Write(ref _lastStatus, $"⚡流式{vTag}({ep.Model}) {sw.Elapsed.TotalMilliseconds:F0}ms");
+                    return parsed;
+                }
+
+                Interlocked.Increment(ref _failedRequests);
+                Volatile.Write(ref _lastStatus, "流式JSON解析为空");
+                return null;
+            }
+            finally
+            {
+                fallbackResp?.Dispose();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+            Interlocked.Increment(ref _timedOutRequests);
+            Volatile.Write(ref _lastStatus, $"流式超时({ep.Timeout.TotalMilliseconds:F0}ms)");
+            return null;
+        }
+        catch (HttpRequestException)
+        {
+            sw.Stop();
+            Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+            Interlocked.Increment(ref _failedRequests);
+            Volatile.Write(ref _lastStatus, track == LLMTrack.LocalHighFreq ? "本地LLM未连接" : "云端不可达");
+            return null;
+        }
+        catch (JsonException)
+        {
+            sw.Stop();
+            Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+            Interlocked.Increment(ref _failedRequests);
+            Volatile.Write(ref _lastStatus, "流式JSON畸形");
+            return null;
+        }
+        catch (InvalidOperationException)
+        {
+            sw.Stop();
+            Volatile.Write(ref _lastLatencyMs, sw.Elapsed.TotalMilliseconds);
+            Interlocked.Increment(ref _failedRequests);
+            Volatile.Write(ref _lastStatus, "端点无效");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 开局由本地大模型动态随机生成一套「本局专属隐藏 3 步灾前化解方案」（绝不写死固定剧本！）
+    /// </summary>
+    public async Task<CrisisSolutionPlan?> GenerateCrisisPlanAsync(
+        string disasterName,
+        IReadOnlyList<string> availableOccupations,
+        int seed,
+        LLMTrack track = LLMTrack.LocalHighFreq,
+        CancellationToken externalCt = default)
+    {
+        var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
+        if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
+        if (track == LLMTrack.CloudHighQuality && string.IsNullOrWhiteSpace(ep.ApiKey)) return null;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(ep.Timeout.TotalMilliseconds, 45000)));
+
+        try
+        {
+            string[] styleDirections =
+            {
+                "科学研制解药/阻断剂与医学溯源",
+                "跨派系外交和平谈判与停火沟通",
+                "精密工程抢修/信号破译与应急装置",
+                "源头精准隔离与全城协同调度共识"
+            };
+            var rng = new Random(seed ^ 0x2B9D41);
+            string inspiration = styleDirections[rng.Next(styleDirections.Length)];
+
+            string userJson = JsonSerializer.Serialize(new
+            {
+                disaster = disasterName,
+                seed,
+                randomAngleInspiration = inspiration,
+                availableJobsInCity = availableOccupations.Distinct().Take(18).ToArray()
+            }, CompactJsonOptions);
+
+            const string sysPrompt =
+                "你是灾难题材社会演化沙盒的幕后世界构筑者。请结合本局灾难类型与城中真实存在的职业，随机原创一套『如果市民们齐心协力、在爆发前就能彻底避免灾难』的3步隐藏化解流程（禁止千篇一律，可侧重科研配药、工程装置、信号破译、外交和平谈判、停火协作等任意合理路径）。\n" +
+                "同时生成3条互不完整的初始碎片线索(initialClues)，分别秘密交给3种不同职业，单看任何1条都不知道全貌，必须交流拼凑！\n" +
+                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议职业\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"},{...step2...},{...step3...}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=36字零散线索\"}]}";
+
+            string payload = JsonSerializer.Serialize(new
+            {
+                model = ep.Model,
+                temperature = 0.85,
+                max_tokens = 1200,
+                chat_template_kwargs = track == LLMTrack.LocalHighFreq ? new { enable_thinking = false } : null,
+                messages = new object[]
+                {
+                    new { role = "system", content = sysPrompt },
+                    new { role = "user", content = userJson }
+                }
+            }, CompactJsonOptions);
+
+            var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseUrl.TrimEnd('/')}/chat/completions");
+            if (!string.IsNullOrWhiteSpace(ep.ApiKey))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            string content = ExtractJsonObject(ExtractMessageContentFromNonStream(raw));
+            if (string.IsNullOrWhiteSpace(content)) return null;
+
+            return ParseCrisisPlanJson(content, disasterName);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 本地大模型客观裁决某位 NPC 提交的危机破解尝试（是否切中隐藏步骤、是否具备协作/装备/外交条件）
+    /// </summary>
+    public async Task<CrisisEvaluationResult?> EvaluateCrisisAttemptAsync(
+        CrisisSolutionPlan plan,
+        CrisisStep currentStep,
+        NPCAgent actor,
+        string approach,
+        string actorContextNote,
+        LLMTrack track = LLMTrack.LocalHighFreq,
+        CancellationToken externalCt = default)
+    {
+        var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
+        if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
+        if (track == LLMTrack.CloudHighQuality && string.IsNullOrWhiteSpace(ep.ApiKey)) return null;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(ep.Timeout.TotalMilliseconds, 30000)));
+
+        try
+        {
+            string userJson = JsonSerializer.Serialize(new
+            {
+                disaster = plan.DisasterType,
+                hiddenRootCause = plan.SecretRootCause,
+                currentStep = new
+                {
+                    stepIndex = currentStep.StepIndex,
+                    goal = currentStep.GoalTitle,
+                    secretMethod = currentStep.SecretMethodSummary,
+                    suggestedJobs = currentStep.SuggestedProfessions,
+                    venue = currentStep.VenueHint,
+                    needCollab = currentStep.RequiresCollaboration,
+                    needTool = currentStep.RequiresToolOrResearch,
+                    needDiplomacy = currentStep.RequiresDiplomacy,
+                    existingProgress = currentStep.ProgressPercent
+                },
+                actor = new
+                {
+                    name = actor.Name,
+                    job = actor.Occupation,
+                    hasTool = actor.EquippedTool?.Name,
+                    isKol = actor.IsKol,
+                    allied = actor.AlliedKolId.HasValue,
+                    cluesKnown = actor.KnownClues.TakeLast(3).ToArray(),
+                    context = actorContextNote
+                },
+                attemptApproach = approach
+            }, CompactJsonOptions);
+
+            const string sysPrompt =
+                "你是灾难沙盒的客观物理与逻辑裁判。请严格评估actor提出的attemptApproach对当前隐藏步骤currentStep的实际推进效果，切忌无脑放水！\n" +
+                "标准：1)完全无关或空喊口号：advanced=false,progressDelta=0；2)方向部分正确但缺关键职业/缺同伴协作/缺工具研发/缺外交共识：advanced=true,stepCompleted=false,progressDelta=25~50，在feedback中隐晦指出缺什么但不要直接剧透完整答案；3)高度切中核心方法且具备合理职业/协作/工具或外交行动，或叠加existingProgress已达100%：advanced=true,stepCompleted=true,progressDelta=60~100。\n" +
+                "仅输出纯JSON:{\"advanced\":true,\"stepCompleted\":false,\"progressDelta\":40,\"feedback\":\"<=26字客观结果\",\"unlockedClue\":\"可选<=30字新发现\"}";
+
+            string payload = JsonSerializer.Serialize(new
+            {
+                model = ep.Model,
+                temperature = 0.25,
+                max_tokens = 256,
+                chat_template_kwargs = track == LLMTrack.LocalHighFreq ? new { enable_thinking = false } : null,
+                messages = new object[]
+                {
+                    new { role = "system", content = sysPrompt },
+                    new { role = "user", content = userJson }
+                }
+            }, CompactJsonOptions);
+
+            var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseUrl.TrimEnd('/')}/chat/completions");
+            if (!string.IsNullOrWhiteSpace(ep.ApiKey))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            string content = ExtractJsonObject(ExtractMessageContentFromNonStream(raw));
+            if (string.IsNullOrWhiteSpace(content)) return null;
+
+            using var doc = JsonDocument.Parse(content);
+            var root = doc.RootElement;
+            bool advanced = root.TryGetProperty("advanced", out var adv) && adv.ValueKind == JsonValueKind.True;
+            bool completed = root.TryGetProperty("stepCompleted", out var cmp) && cmp.ValueKind == JsonValueKind.True;
+            int delta = TryGetInt(root, "progressDelta", out int dv) ? Math.Clamp(dv, 0, 100) : (completed ? 100 : (advanced ? 35 : 0));
+            string feedback = root.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.String
+                ? (fb.GetString() ?? string.Empty).Trim()
+                : (completed ? "关键突破达成！" : (advanced ? "方向正确，取得阶段性进展" : "未切中关键症结"));
+            string? unlocked = root.TryGetProperty("unlockedClue", out var uc) && uc.ValueKind == JsonValueKind.String
+                ? (uc.GetString() ?? string.Empty).Trim()
+                : null;
+            if (string.IsNullOrWhiteSpace(unlocked)) unlocked = null;
+
+            return new CrisisEvaluationResult(advanced, completed, delta, feedback, unlocked);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> ReadSseContentAsync(
+        HttpResponseMessage resp,
+        int npcId,
+        Action<int, string, string>? onStreamPartial,
+        CancellationToken ct)
+    {
+        var fullContent = new StringBuilder(512);
+        string lastSpeech = string.Empty;
+        string lastMono = string.Empty;
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        while (!ct.IsCancellationRequested)
+        {
+            string? line = await reader.ReadLineAsync(ct);
+            if (line == null) break;
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+
+            string data = line.Length > 5 ? line[5..].Trim() : string.Empty;
+            if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+
+            if (TryExtractSseDeltaContent(data, out string delta) && !string.IsNullOrEmpty(delta))
+            {
+                fullContent.Append(delta);
+                if (onStreamPartial != null)
+                {
+                    string snapshot = fullContent.ToString();
+                    string mono = TryExtractPartialJsonField(snapshot, "monologue");
+                    string speech = TryExtractPartialJsonField(snapshot, "speech");
+                    if (mono != lastMono || speech != lastSpeech)
+                    {
+                        lastMono = mono;
+                        lastSpeech = speech;
+                        onStreamPartial(npcId, mono, speech);
+                    }
+                }
+            }
+        }
+
+        return fullContent.ToString();
+    }
+
+    public static string ParseSseRawText(string rawSseText, int npcId, Action<int, string, string>? onStreamPartial)
+    {
+        var sb = new StringBuilder(512);
+        string lastSpeech = string.Empty, lastMono = string.Empty;
+        using var sr = new StringReader(rawSseText);
+        string? line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            string data = line.Length > 5 ? line[5..].Trim() : string.Empty;
+            if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+            if (TryExtractSseDeltaContent(data, out string delta) && !string.IsNullOrEmpty(delta))
+            {
+                sb.Append(delta);
+                if (onStreamPartial != null)
+                {
+                    string snap = sb.ToString();
+                    string mono = TryExtractPartialJsonField(snap, "monologue");
+                    string speech = TryExtractPartialJsonField(snap, "speech");
+                    if (mono != lastMono || speech != lastSpeech)
+                    {
+                        lastMono = mono;
+                        lastSpeech = speech;
+                        onStreamPartial(npcId, mono, speech);
+                    }
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool TryExtractSseDeltaContent(string dataJson, out string delta)
+    {
+        delta = string.Empty;
+        try
+        {
+            using var doc = JsonDocument.Parse(dataJson);
+            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                return false;
+            var first = choices[0];
+            if (first.TryGetProperty("delta", out var deltaEl)
+                && deltaEl.TryGetProperty("content", out var contentEl)
+                && contentEl.ValueKind == JsonValueKind.String)
+            {
+                delta = contentEl.GetString() ?? string.Empty;
+                return true;
+            }
+            if (first.TryGetProperty("message", out var msgEl)
+                && msgEl.TryGetProperty("content", out var mContent)
+                && mContent.ValueKind == JsonValueKind.String)
+            {
+                delta = mContent.GetString() ?? string.Empty;
+                return true;
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 流式半截 JSON 增量字段抽取器：即使 JSON 尚未闭合，也能逐字提取已生成的 monologue / speech 供实时打字机展示
+    /// </summary>
+    public static string TryExtractPartialJsonField(string partialJson, string fieldName)
+    {
+        string key = $"\"{fieldName}\"";
+        int keyIdx = partialJson.IndexOf(key, StringComparison.Ordinal);
+        if (keyIdx < 0) return string.Empty;
+
+        int colonIdx = partialJson.IndexOf(':', keyIdx + key.Length);
+        if (colonIdx < 0) return string.Empty;
+
+        int quoteStart = -1;
+        for (int i = colonIdx + 1; i < partialJson.Length; i++)
+        {
+            char c = partialJson[i];
+            if (char.IsWhiteSpace(c)) continue;
+            if (c == '"') { quoteStart = i + 1; break; }
+            return string.Empty;
+        }
+        if (quoteStart < 0 || quoteStart >= partialJson.Length) return string.Empty;
+
+        var sb = new StringBuilder(64);
+        bool escaped = false;
+        for (int i = quoteStart; i < partialJson.Length; i++)
+        {
+            char c = partialJson[i];
+            if (escaped)
+            {
+                sb.Append(c switch { 'n' => ' ', 'r' => ' ', 't' => ' ', '"' => '"', '\\' => '\\', _ => c });
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') { escaped = true; continue; }
+            if (c == '"') break;
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static string ExtractMessageContentFromNonStream(string rawResponse)
+    {
+        using var outerDoc = JsonDocument.Parse(rawResponse);
+        if (!outerDoc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+            return string.Empty;
+        if (!choices[0].TryGetProperty("message", out var msg) || !msg.TryGetProperty("content", out var contentElem))
+            return string.Empty;
+        return contentElem.GetString() ?? string.Empty;
+    }
+
+    public static LLMDirective? ParseSingleDirectiveContent(string contentText, int fallbackNpcId, float currentSimHour)
+    {
+        string json = ExtractJsonObject(contentText);
+        if (string.IsNullOrEmpty(json)) return null;
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        // 兼容直接返回单个对象 {...} 或包裹在 {"decisions":[{...}]} 中
+        JsonElement item = root;
+        if (root.TryGetProperty("decisions", out var arr) && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+            item = arr[0];
+
+        return ParseDirectiveItem(item, fallbackNpcId, currentSimHour, out _);
+    }
+
+    private static CrisisSolutionPlan? ParseCrisisPlanJson(string json, string disasterName)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        string title = root.TryGetProperty("title", out var tEl) && tEl.ValueKind == JsonValueKind.String ? (tEl.GetString() ?? string.Empty).Trim() : string.Empty;
+        string cause = root.TryGetProperty("secretRootCause", out var cEl) && cEl.ValueKind == JsonValueKind.String ? (cEl.GetString() ?? string.Empty).Trim() : string.Empty;
+        if (string.IsNullOrWhiteSpace(title)) return null;
+
+        var steps = new List<CrisisStep>(4);
+        if (root.TryGetProperty("steps", out var stepsArr) && stepsArr.ValueKind == JsonValueKind.Array)
+        {
+            int idx = 1;
+            foreach (var s in stepsArr.EnumerateArray())
+            {
+                string goal = s.TryGetProperty("goalTitle", out var gEl) && gEl.ValueKind == JsonValueKind.String ? (gEl.GetString() ?? string.Empty).Trim() : string.Empty;
+                string method = s.TryGetProperty("secretMethod", out var mEl) && mEl.ValueKind == JsonValueKind.String ? (mEl.GetString() ?? string.Empty).Trim() : string.Empty;
+                if (string.IsNullOrWhiteSpace(goal)) continue;
+
+                steps.Add(new CrisisStep
+                {
+                    StepIndex = idx++,
+                    GoalTitle = goal.Length > 18 ? goal[..18] : goal,
+                    SecretMethodSummary = method,
+                    SuggestedProfessions = s.TryGetProperty("suggestedJobs", out var jEl) && jEl.ValueKind == JsonValueKind.String ? (jEl.GetString() ?? string.Empty).Trim() : "专业人员",
+                    VenueHint = s.TryGetProperty("venue", out var vEl) && vEl.ValueKind == JsonValueKind.String ? (vEl.GetString() ?? "any").Trim().ToLowerInvariant() : "any",
+                    RequiresCollaboration = s.TryGetProperty("needCollab", out var nc) && nc.ValueKind == JsonValueKind.True,
+                    RequiresToolOrResearch = s.TryGetProperty("needTool", out var nt) && nt.ValueKind == JsonValueKind.True,
+                    RequiresDiplomacy = s.TryGetProperty("needDiplomacy", out var nd) && nd.ValueKind == JsonValueKind.True,
+                    UnlockClueOnComplete = s.TryGetProperty("unlockClue", out var uc) && uc.ValueKind == JsonValueKind.String ? (uc.GetString() ?? string.Empty).Trim() : "取得关键突破，可推进下一步合作！"
+                });
+                if (steps.Count >= 4) break;
+            }
+        }
+        if (steps.Count < 2) return null;
+
+        var clues = new List<InitialCrisisClue>(4);
+        if (root.TryGetProperty("initialClues", out var clueArr) && clueArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var cl in clueArr.EnumerateArray())
+            {
+                string kw = cl.TryGetProperty("jobKeyword", out var kwEl) && kwEl.ValueKind == JsonValueKind.String ? (kwEl.GetString() ?? string.Empty).Trim() : string.Empty;
+                string txt = cl.TryGetProperty("clue", out var txtEl) && txtEl.ValueKind == JsonValueKind.String ? (txtEl.GetString() ?? string.Empty).Trim() : string.Empty;
+                if (!string.IsNullOrWhiteSpace(txt))
+                    clues.Add(new InitialCrisisClue(kw, txt));
+                if (clues.Count >= 4) break;
+            }
+        }
+
+        return new CrisisSolutionPlan
+        {
+            Title = title.Length > 20 ? title[..20] : title,
+            SecretRootCause = cause,
+            DisasterType = disasterName,
+            GeneratedByLlm = true,
+            Steps = steps,
+            InitialClues = clues
+        };
+    }
+
+    /// <summary>
     /// 强容错 OpenAI chat/completions 响应解析（兼容小模型包裹 Markdown 代码块与字段缺省）
     /// </summary>
     public static void ParseCompletionJson(string rawResponse, float currentSimHour, Dictionary<int, LLMDirective> output)
     {
-        using var outerDoc = JsonDocument.Parse(rawResponse);
-        if (!outerDoc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
-            return;
-
-        if (!choices[0].TryGetProperty("message", out var msg) || !msg.TryGetProperty("content", out var contentElem))
-            return;
-
-        string content = ExtractJsonObject(contentElem.GetString() ?? string.Empty);
+        string content = ExtractJsonObject(ExtractMessageContentFromNonStream(rawResponse));
         if (string.IsNullOrEmpty(content)) return;
 
         using var innerDoc = JsonDocument.Parse(content);
@@ -386,7 +1040,20 @@ public sealed class DualTrackLLMClient : IDisposable
 
         foreach (var item in arr.EnumerateArray())
         {
-            if (!TryGetInt(item, "id", out int id)) continue;
+            var dir = ParseDirectiveItem(item, fallbackId: -1, currentSimHour, out int parsedId);
+            if (dir != null && parsedId >= 0)
+                output[parsedId] = dir;
+        }
+    }
+
+    private static LLMDirective? ParseDirectiveItem(JsonElement item, int fallbackId, float currentSimHour, out int resolvedId)
+    {
+        if (!TryGetInt(item, "id", out resolvedId))
+        {
+            if (fallbackId < 0) return null;
+            resolvedId = fallbackId;
+        }
+        int id = resolvedId;
 
             var biases = new Dictionary<ActionType, float>();
             TryAddBias(item, "evacuateBias", ActionType.Evacuate, biases);
@@ -514,7 +1181,87 @@ public sealed class DualTrackLLMClient : IDisposable
             if (TryGetFloat(item, "broadcastConfidence", out float bc))
                 broadcastConf = Math.Clamp(bc, 0f, 1f);
 
-            output[id] = new LLMDirective
+            // 解析 AI 自主行走路线规划（movePlan）
+            AutonomousMovePlan? movePlan = null;
+            if (item.TryGetProperty("movePlan", out var mp) && mp.ValueKind == JsonValueKind.Object)
+            {
+                string modeStr = mp.TryGetProperty("mode", out var mdEl) && mdEl.ValueKind == JsonValueKind.String
+                    ? (mdEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                    : string.Empty;
+                MoveMode mode = modeStr switch
+                {
+                    "goto_npc"      => MoveMode.GotoNpc,
+                    "goto_point"    => MoveMode.GotoPoint,
+                    "goto_landmark" => MoveMode.GotoLandmark,
+                    "patrol_crowd"  => MoveMode.PatrolCrowd,
+                    "hold"          => MoveMode.Hold,
+                    "evade"         => MoveMode.Evade,
+                    _               => MoveMode.None
+                };
+
+                string styleStr = mp.TryGetProperty("style", out var syEl) && syEl.ValueKind == JsonValueKind.String
+                    ? (syEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                    : string.Empty;
+                RouteStyle style = styleStr switch
+                {
+                    "shortcut_offroad" => RouteStyle.ShortcutOffroad,
+                    "detour_safe"      => RouteStyle.DetourSafe,
+                    _                  => RouteStyle.RoadOrderly
+                };
+
+                int? targetNpc = TryGetInt(mp, "targetNpcId", out int tnId) && tnId >= 0 && tnId != id ? tnId : null;
+                float? tx = null, tz = null;
+                if (mp.TryGetProperty("targetPos", out var posEl) && posEl.ValueKind == JsonValueKind.Array && posEl.GetArrayLength() >= 2)
+                {
+                    if (posEl[0].TryGetSingle(out float px) && posEl[1].TryGetSingle(out float pz))
+                    {
+                        tx = px;
+                        tz = pz;
+                    }
+                }
+                string landmark = mp.TryGetProperty("landmark", out var lmEl) && lmEl.ValueKind == JsonValueKind.String
+                    ? (lmEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                    : string.Empty;
+                string moveReason = mp.TryGetProperty("reason", out var mrEl) && mrEl.ValueKind == JsonValueKind.String
+                    ? (mrEl.GetString() ?? string.Empty).Trim()
+                    : string.Empty;
+
+                if (mode != MoveMode.None)
+                {
+                    movePlan = new AutonomousMovePlan
+                    {
+                        Mode = mode,
+                        TargetNpcId = targetNpc,
+                        TargetX = tx,
+                        TargetZ = tz,
+                        Landmark = landmark,
+                        Style = style,
+                        Reason = moveReason
+                    };
+                    if (string.IsNullOrWhiteSpace(targetIntent) && !string.IsNullOrWhiteSpace(landmark))
+                        targetIntent = landmark;
+                }
+            }
+
+            // 解析 AI 主动分享的线索碎片与灾前危机化解尝试（shareClue / crisisAction）
+            string sharedClue = item.TryGetProperty("shareClue", out var scEl) && scEl.ValueKind == JsonValueKind.String
+                ? (scEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+
+            CrisisAttemptOrder? crisisAction = null;
+            if (item.TryGetProperty("crisisAction", out var caObj) && caObj.ValueKind == JsonValueKind.Object)
+            {
+                string approach = caObj.TryGetProperty("approach", out var apEl) && apEl.ValueKind == JsonValueKind.String
+                    ? (apEl.GetString() ?? string.Empty).Trim()
+                    : string.Empty;
+                if (!string.IsNullOrWhiteSpace(approach))
+                {
+                    int? partner = TryGetInt(caObj, "partnerNpcId", out int pId) && pId >= 0 && pId != id ? pId : null;
+                    crisisAction = new CrisisAttemptOrder(approach, partner, string.IsNullOrWhiteSpace(sharedClue) ? null : sharedClue);
+                }
+            }
+
+            return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
                 GoalTag = goalTag,
@@ -533,9 +1280,11 @@ public sealed class DualTrackLLMClient : IDisposable
                 DiplomacyOrder = dipOrder,
                 ReplyToNpcId = replyToId,
                 StickerId = stickerId,
-                VisualObservation = visualNote
+                VisualObservation = visualNote,
+                MovePlan = movePlan,
+                CrisisAction = crisisAction,
+                SharedClue = sharedClue
             };
-        }
     }
 
     /// <summary>

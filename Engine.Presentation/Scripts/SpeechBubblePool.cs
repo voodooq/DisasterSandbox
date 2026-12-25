@@ -137,6 +137,61 @@ public partial class SpeechBubblePool : Control
 		}
 	}
 
+	/// <summary>
+	/// 实时流式逐字更新单个正在思考的 NPC 头顶气泡（SSE 增量打字机效果，无批量涌现感）
+	/// </summary>
+	public void ShowStreamingBubble(
+		int npcId,
+		string npcName,
+		string occupation,
+		bool isKol,
+		string partialMonologue,
+		string partialSpeech)
+	{
+		BubbleSlot? target = null;
+		for (int i = 0; i < _slots.Length; i++)
+		{
+			if (_slots[i].Active && _slots[i].NpcId == npcId)
+			{
+				target = _slots[i];
+				break;
+			}
+		}
+		if (target == null)
+		{
+			for (int i = 0; i < _slots.Length; i++)
+			{
+				if (!_slots[i].Active) { target = _slots[i]; break; }
+			}
+		}
+		if (target == null)
+		{
+			target = _slots[0];
+			for (int i = 1; i < _slots.Length; i++)
+				if (_slots[i].RemainingSec < target.RemainingSec) target = _slots[i];
+		}
+
+		string displayText;
+		if (!string.IsNullOrWhiteSpace(partialSpeech))
+			displayText = $"「{partialSpeech}▍」";
+		else if (!string.IsNullOrWhiteSpace(partialMonologue))
+			displayText = $"💭 {partialMonologue}▍";
+		else
+			displayText = "⚡ 正在独立分析路线与线索▍";
+
+		target.NpcId = npcId;
+		target.RemainingSec = 3.5f;
+		target.Style.BorderColor = new Color(0.56f, 0.72f, 1.0f, 0.96f);
+		target.StickerIcon.Texture = StickerTextureLibrary.GetSticker("craft_idea");
+		target.RoleLabel.Text = isKol
+			? $"⚡思考中 · 👑{npcName}({occupation})"
+			: $"⚡思考中 · {npcName}({occupation})";
+		target.ReplyLabel.Visible = false;
+		target.SpeechLabel.Text = displayText;
+		target.Panel.Modulate = Colors.White;
+		target.Panel.Visible = true;
+	}
+
 	public void ShowBubble(
 		int npcId,
 		string npcName,

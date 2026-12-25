@@ -8,6 +8,7 @@ using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
 using Core.Simulation.BeliefSystem;
 using Core.Simulation.Config;
+using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
 using Engine.Presentation.Camera;
 using Engine.Presentation.Crowd;
@@ -43,12 +44,15 @@ public partial class MainSandboxController : Node3D
 	private bool _followSelectedNpc;
 	private float _uiRefreshAccum;
 	private float _simAccum;
-	private float _visionCaptureAccum;
 	private bool _endgameShown;
 	private bool _chatFeedExpanded = true;
+	private int _streamingNpcId = -1;
+	private string _streamingMonologue = string.Empty;
+	private string _streamingSpeech = string.Empty;
 
-	// 底部全城实时互动聊天气泡流（含图片表情贴纸，点击可定位发言人）
+	// 底部全城实时互动聊天气泡流（含图片表情贴纸 + 顶部单人流式呼吸思考栏，点击可定位）
 	private PanelContainer _chatFeedPanel = null!;
+	private Label _lblStreamThinkingBar = null!;
 	private VBoxContainer _chatFeedList = null!;
 	private Button _btnToggleChatFeed = null!;
 	private Button _btnToggleVision = null!;
@@ -76,6 +80,7 @@ public partial class MainSandboxController : Node3D
 	private Button _btnUiScale = null!;
 	private Button _btnOpenLibrary = null!;
 	private Button _btnOpenEvolution = null!;
+	private Button _btnOpenCrisis = null!;
 	private Button _btnShowEndgame = null!;
 	private Button _btnEndgameNextGen = null!;
 
@@ -88,6 +93,11 @@ public partial class MainSandboxController : Node3D
 	private ColorRect _evolutionBackdrop = null!;
 	private Label _lblEvolutionSummary = null!;
 	private VBoxContainer _evolutionBodyBox = null!;
+
+	// 隐藏灾前危机线索与破解进度观察窗（对观察者全程保密，仅展示已公开线索与 AI 摸索进度）
+	private ColorRect _crisisBackdrop = null!;
+	private Label _lblCrisisSubtitle = null!;
+	private VBoxContainer _crisisBodyBox = null!;
 
 	// 突发快讯横幅控件
 	private PanelContainer _newsBannerPanel = null!;
@@ -125,16 +135,21 @@ public partial class MainSandboxController : Node3D
 
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
-			MinBatchSize = 2,
-			MaxBatchSize = 3, // 单线串行 + 2~3 人极简批次：纯文本 Qwen4-35B-A3B 仅 ~5~7s/批，吞吐提升 50% 让 50 人快速觉醒建派争霸！
-			MaxBatchWaitSeconds = 0.6,
+			MinBatchSize = 1,
+			MaxBatchSize = 1, // 严格 1 人 1 次真 SSE 流式调用：彻底告别批量调用与批量涌现，单人 3~5s 丝滑逐字输出！
+			MaxBatchWaitSeconds = 0.2,
 			MaxInFlightRequests = 1,
-			MaxRequestsPerSecond = 2,
-			CooldownP0Seconds = 4.0,
-			CooldownP1Seconds = 12.0,
-			CooldownP2Seconds = 16.0
-		});
+			MaxRequestsPerSecond = 3,
+			CooldownP0Seconds = 3.0,
+			CooldownP1Seconds = 10.0,
+			CooldownP2Seconds = 14.0
+		})
+		{
+			UseStreamingSingleMode = true,
+			AutoGenerateCrisisPlan = true
+		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
+		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
 
 		BuildOverlayHud();
 		StartNewSimulation(GetSelectedPureAiPopulation(), disasterIdx: 0);
@@ -163,9 +178,15 @@ public partial class MainSandboxController : Node3D
 
 	public override void _Input(InputEvent @event)
 	{
-		// 演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
+		// 危机/演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
 		if (@event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
 		{
+			if (_crisisBackdrop != null && _crisisBackdrop.Visible)
+			{
+				_crisisBackdrop.Visible = false;
+				GetViewport().SetInputAsHandled();
+				return;
+			}
 			if (_evolutionBackdrop != null && _evolutionBackdrop.Visible)
 			{
 				_evolutionBackdrop.Visible = false;
@@ -217,18 +238,11 @@ public partial class MainSandboxController : Node3D
 			OpenEndgameSummary();
 		}
 
-		// 异步 LLM 调度每帧非阻塞推进（耗时 < 0.05ms）；若开启多模态看图，每 16 秒自动抓一帧低分辨率现场缩略图喂给 AI
+		// 异步 LLM 单人真流式调度每帧非阻塞推进；每 5 位流式思考精准按需抓 1 帧低分辨率现场缩略图
 		if (!_paused && !_engine.IsCompleted)
 		{
-			if (_llmScheduler.EnableVision && _llmScheduler.Mode != LLMRunMode.DemoMock)
-			{
-				_visionCaptureAccum += dt;
-				if (_visionCaptureAccum >= 16.0f)
-				{
-					_visionCaptureAccum = 0f;
-					CaptureViewportForVision();
-				}
-			}
+			if (_llmScheduler.NeedsVisionCaptureNow)
+				CaptureViewportForVision();
 			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
 		}
 
@@ -263,6 +277,42 @@ public partial class MainSandboxController : Node3D
 		float alpha = 1f - Mathf.Exp(-12f * Mathf.Max(dt, 0.001f));
 		_camera.FocusTarget = _camera.FocusTarget.Lerp(desired, alpha);
 		_camera.UpdateTransform();
+	}
+
+	private void HandleStreamThinkingUpdate(StreamThinkingArgs evt)
+	{
+		if (evt.IsFinished)
+		{
+			if (_streamingNpcId == evt.NpcId)
+			{
+				_streamingNpcId = -1;
+				_streamingMonologue = string.Empty;
+				_streamingSpeech = string.Empty;
+			}
+			if (_lblStreamThinkingBar != null)
+				_lblStreamThinkingBar.Text = "⚡ 单人流式就绪：等待下一位独立灵魂开始实时思考...";
+			return;
+		}
+
+		_streamingNpcId = evt.NpcId;
+		_streamingMonologue = evt.PartialMonologue;
+		_streamingSpeech = evt.PartialSpeech;
+
+		// 1. 实时逐字更新该 NPC 3D 头顶气泡
+		_bubblePool.ShowStreamingBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, evt.PartialMonologue, evt.PartialSpeech);
+
+		// 2. 实时逐字更新底部广场顶部的流式思考呼吸栏
+		if (_lblStreamThinkingBar != null)
+		{
+			string livePiece = !string.IsNullOrWhiteSpace(evt.PartialSpeech)
+				? $"💬 「{evt.PartialSpeech}▍」"
+				: (!string.IsNullOrWhiteSpace(evt.PartialMonologue) ? $"💭 {evt.PartialMonologue}▍" : "正在自主分析路线、线索与策略▍");
+			string tag = evt.IsKol ? $"👑{evt.NpcName}({evt.Occupation})" : $"{evt.NpcName}({evt.Occupation})";
+			_lblStreamThinkingBar.Text = $"⚡ 实时流式思考：{tag} ▸ {livePiece}";
+		}
+
+		if (evt.NpcId == _selectedNpcId)
+			RefreshHudText();
 	}
 
 	private void HandleNpcSpeech(SpeechEventArgs evt)
@@ -346,6 +396,10 @@ public partial class MainSandboxController : Node3D
 		_endgameBackdrop.Visible = false;
 		if (_evolutionBackdrop != null) _evolutionBackdrop.Visible = false;
 		if (_libraryBackdrop != null) _libraryBackdrop.Visible = false;
+		if (_crisisBackdrop != null) _crisisBackdrop.Visible = false;
+		_streamingNpcId = -1;
+		_streamingMonologue = string.Empty;
+		_streamingSpeech = string.Empty;
 		_newsQueue.Clear();
 		_activeNews = null;
 		_newsTimerSec = 0f;
@@ -357,7 +411,9 @@ public partial class MainSandboxController : Node3D
 			foreach (Node child in _chatFeedList.GetChildren())
 				child.QueueFree();
 		}
-		_visionCaptureAccum = 13.0f; // 开局 3 秒后自动抓首帧现场图供多模态大模型观察
+		if (_lblStreamThinkingBar != null)
+			_lblStreamThinkingBar.Text = "⚡ 正在动态随机生成本局隐藏危机谜题并开启单人流式推演...";
+		_llmScheduler.LatestSceneImageBase64 = null;
 		_llmScheduler.ResetForNewSimulation(_engine);
 		ApplySelectedLlmTrack(_optLlmTrack.Selected);
 
@@ -484,6 +540,11 @@ public partial class MainSandboxController : Node3D
 		_btnOpenEvolution.Pressed += OpenEvolutionViewer;
 		topRow.AddChild(_btnOpenEvolution);
 
+		_btnOpenCrisis = new Button { Text = "🧩 线索(0/3)" };
+		_btnOpenCrisis.AddThemeColorOverride("font_color", new Color(1.0f, 0.84f, 0.44f));
+		_btnOpenCrisis.Pressed += OpenCrisisViewer;
+		topRow.AddChild(_btnOpenCrisis);
+
 		_btnShowEndgame = new Button { Text = "📊 终局总结", Visible = false };
 		_btnShowEndgame.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.40f));
 		_btnShowEndgame.Pressed += OpenEndgameSummary;
@@ -574,15 +635,15 @@ public partial class MainSandboxController : Node3D
 		};
 		leftBox.AddChild(_optLlmTrack);
 
-		_btnToggleVision = new Button { Text = "👁️ 多模态自动看图:开" };
+		_btnToggleVision = new Button { Text = "👁️ 低频看图(每5人1次):开" };
 		_btnToggleVision.Pressed += () =>
 		{
 			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
-			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 多模态自动看图:开" : "👁️ 多模态自动看图:关";
+			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 低频看图(每5人1次):开" : "👁️ 低频看图:关(纯文本流式)";
 			if (_llmScheduler.EnableVision)
 				CaptureViewportForVision();
 			else
-				_llmScheduler.LatestSceneImageBase64 = null; // 关闭看图时立刻清空缓存帧，下一批秒切极速纯文本！
+				_llmScheduler.LatestSceneImageBase64 = null; // 关闭看图时立刻清空缓存帧，下一位秒切极速纯文本流式！
 		};
 		leftBox.AddChild(_btnToggleVision);
 
@@ -700,10 +761,11 @@ public partial class MainSandboxController : Node3D
 		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
 		BuildLiveChatFeed(canvas, hudTheme);
 
-		// 顶层构建终局总结大屏、抗灾资料馆与跨轮演化趋势大屏（覆盖在所有 HUD 之上，初始隐藏）
+		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏与保密危机线索观察窗（初始隐藏）
 		BuildEndgameOverlay(canvas, hudTheme);
 		BuildArchiveLibraryOverlay(canvas, hudTheme);
 		BuildEvolutionOverlay(canvas, hudTheme);
+		BuildCrisisOverlay(canvas, hudTheme);
 	}
 
 	private void BuildLiveChatFeed(CanvasLayer canvas, Theme hudTheme)
@@ -715,7 +777,7 @@ public partial class MainSandboxController : Node3D
 		_chatFeedPanel.AnchorBottom = 1.0f;
 		_chatFeedPanel.OffsetLeft = 0f;
 		_chatFeedPanel.OffsetRight = 0f;
-		_chatFeedPanel.OffsetTop = -208f;
+		_chatFeedPanel.OffsetTop = -232f;
 		_chatFeedPanel.OffsetBottom = -10f;
 		_chatFeedPanel.ClipContents = true;
 		canvas.AddChild(_chatFeedPanel);
@@ -744,11 +806,22 @@ public partial class MainSandboxController : Node3D
 		{
 			_chatFeedExpanded = !_chatFeedExpanded;
 			_chatFeedList.GetParent<Control>().Visible = _chatFeedExpanded;
-			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -208f : -42f;
+			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -232f : -66f;
 			_btnToggleChatFeed.Text = _chatFeedExpanded ? "收起" : "展开";
 		};
 		header.AddChild(_btnToggleChatFeed);
 		root.AddChild(header);
+
+		// 实时单人 SSE 流式思考呼吸栏：逐字呈现当前正在思考的那 1 位独立 AI 灵魂
+		_lblStreamThinkingBar = new Label
+		{
+			Text = "⚡ 单人流式就绪：等待第一位独立灵魂开始思考...",
+			ClipText = true,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_lblStreamThinkingBar.AddThemeFontSizeOverride("font_size", 12);
+		_lblStreamThinkingBar.AddThemeColorOverride("font_color", new Color(0.84f, 0.78f, 1.0f));
+		root.AddChild(_lblStreamThinkingBar);
 
 		var scroll = new ScrollContainer
 		{
@@ -1573,13 +1646,201 @@ public partial class MainSandboxController : Node3D
 		_evolutionBodyBox.AddChild(card);
 	}
 
+	private void BuildCrisisOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_crisisBackdrop = new ColorRect
+		{
+			Visible = false,
+			Color = new Color(0.02f, 0.03f, 0.07f, 0.74f),
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f
+		};
+		_crisisBackdrop.GuiInput += @event =>
+		{
+			if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+				_crisisBackdrop.Visible = false;
+		};
+		canvas.AddChild(_crisisBackdrop);
+
+		var panel = new PanelContainer
+		{
+			Theme = hudTheme,
+			ClipContents = true,
+			AnchorLeft = 0.10f, AnchorRight = 0.90f,
+			AnchorTop = 0.06f, AnchorBottom = 0.94f,
+			OffsetLeft = 0f, OffsetRight = 0f,
+			OffsetTop = 0f, OffsetBottom = 0f
+		};
+		panel.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.05f, 0.08f, 0.14f, 0.97f),
+			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
+			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
+			BorderColor = new Color(1.0f, 0.80f, 0.36f, 0.90f),
+			BorderWidthLeft = 2, BorderWidthRight = 2, BorderWidthTop = 2, BorderWidthBottom = 2,
+			ContentMarginLeft = 20, ContentMarginRight = 20, ContentMarginTop = 14, ContentMarginBottom = 14
+		});
+		_crisisBackdrop.AddChild(panel);
+
+		var root = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		root.AddThemeConstantOverride("separation", 8);
+		panel.AddChild(root);
+
+		var headerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		root.AddChild(headerRow);
+
+		var titleBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		headerRow.AddChild(titleBox);
+
+		var lblTitle = new Label
+		{
+			Text = "🧩 灾前隐藏危机线索与 AI 自主破解进度（全程保密 · 突破或终局揭晓真相）",
+			HorizontalAlignment = HorizontalAlignment.Center
+		};
+		lblTitle.AddThemeFontSizeOverride("font_size", 19);
+		lblTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.48f));
+		titleBox.AddChild(lblTitle);
+
+		_lblCrisisSubtitle = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblCrisisSubtitle.AddThemeFontSizeOverride("font_size", 13);
+		_lblCrisisSubtitle.AddThemeColorOverride("font_color", new Color(0.78f, 0.88f, 0.98f));
+		titleBox.AddChild(_lblCrisisSubtitle);
+
+		var btnClose = new Button { Text = "✖ 关闭", CustomMinimumSize = new Vector2(76, 34) };
+		btnClose.AddThemeColorOverride("font_color", new Color(1.0f, 0.65f, 0.62f));
+		btnClose.Pressed += () => _crisisBackdrop.Visible = false;
+		headerRow.AddChild(btnClose);
+
+		root.AddChild(new HSeparator());
+
+		var scroll = new ScrollContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+		};
+		root.AddChild(scroll);
+
+		_crisisBodyBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_crisisBodyBox.AddThemeConstantOverride("separation", 10);
+		scroll.AddChild(_crisisBodyBox);
+	}
+
+	private void OpenCrisisViewer()
+	{
+		if (_engine == null || _crisisBodyBox == null) return;
+		var plan = _engine.CrisisPlan;
+
+		foreach (Node child in _crisisBodyBox.GetChildren())
+			child.QueueFree();
+
+		if (plan == null)
+		{
+			_lblCrisisSubtitle.Text = "正在由本地大模型结合本局灾难与 50 位 NPC 职业动态随机生成隐藏危机蓝图...";
+			_crisisBackdrop.Visible = true;
+			return;
+		}
+
+		bool revealedAll = _engine.IsCompleted || plan.IsFullySolved;
+		string sourceTag = plan.GeneratedByLlm ? "本地大模型本局动态随机原创" : "随机蓝图";
+		_lblCrisisSubtitle.Text = revealedAll
+			? $"真相已揭晓：《{plan.Title}》（{sourceTag}） | 总进度：{plan.SolvedStepCount}/{plan.TotalStepCount}"
+			: $"本局隐藏危机方案已就绪（{sourceTag} · 对观察者与 NPC 全程保密） | 攻克进度：{plan.SolvedStepCount}/{plan.TotalStepCount}";
+
+		void AddCard(string text, Color border)
+		{
+			var card = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+			card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+			{
+				BgColor = new Color(0.06f, 0.10f, 0.18f, 0.95f),
+				CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
+				CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+				BorderColor = border,
+				BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+				ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 10, ContentMarginBottom = 10
+			});
+			var l = new Label { Text = text, AutowrapMode = TextServer.AutowrapMode.WordSmart, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+			l.AddThemeFontSizeOverride("font_size", 13);
+			card.AddChild(l);
+			_crisisBodyBox.AddChild(card);
+		}
+
+		// 1. 阶段破解进度（未攻克步骤严守秘密，仅在突破或终局时揭晓！）
+		var stepSb = new StringBuilder();
+		stepSb.AppendLine("【🧩 灾前化解阶段进度（仅展示已突破环节，未突破环节保持迷雾）】");
+		for (int i = 0; i < plan.Steps.Count; i++)
+		{
+			var s = plan.Steps[i];
+			if (s.IsSolved || revealedAll)
+			{
+				string mark = s.IsSolved ? $"✅ 已攻克（由 {s.SolvedBySummary} 于 {s.SolvedAtSimHour:F1}h 完成）" : $"❌ 终局未攻克（进度 {s.ProgressPercent}%）";
+				stepSb.AppendLine($"  • 第 {s.StepIndex} 步：【{s.GoalTitle}】— {mark}");
+				stepSb.AppendLine($"      核心机制：{s.SecretMethodSummary}");
+			}
+			else
+			{
+				stepSb.AppendLine($"  • 第 {s.StepIndex} 步：🔒 未知难题（当前 AI 摸索进度：{s.ProgressPercent}%，待市民自主交流分析破解...）");
+			}
+		}
+		AddCard(stepSb.ToString().TrimEnd(), new Color(1.0f, 0.80f, 0.36f, 0.72f));
+
+		// 2. NPC 通过交流已经浮出水面的公开线索池
+		var clueSb = new StringBuilder();
+		clueSb.AppendLine($"【🔎 NPC 已通过交流公开的碎片线索（共 {plan.DiscoveredClues.Count} 条）】");
+		if (plan.DiscoveredClues.Count == 0)
+		{
+			clueSb.AppendLine("  目前尚无线索被公开分享（初始碎片线索秘密掌握在城中少数专业 NPC 手中，等待他们主动交流或面对面碰头互通）。");
+		}
+		else
+		{
+			for (int i = 0; i < plan.DiscoveredClues.Count; i++)
+				clueSb.AppendLine($"  {i + 1}. {plan.DiscoveredClues[i]}");
+		}
+		AddCard(clueSb.ToString().TrimEnd(), new Color(0.42f, 0.84f, 1.0f, 0.68f));
+
+		// 3. NPC 自主尝试解谜的历史记录
+		var attSb = new StringBuilder();
+		attSb.AppendLine($"【🧪 AI 自主化解危机尝试记录（最近 {plan.AttemptHistory.Count} 次）】");
+		if (plan.AttemptHistory.Count == 0)
+		{
+			attSb.AppendLine("  尚无 NPC 发起实质性破解尝试（大家可能还在各自逃生、囤粮或争斗）。");
+		}
+		else
+		{
+			for (int i = 0; i < plan.AttemptHistory.Count; i++)
+			{
+				var a = plan.AttemptHistory[i];
+				string icon = a.StepCompleted ? "🌟突破" : (a.Advanced ? "📈进展" : "🔍受挫");
+				attSb.AppendLine($"  • [{a.SimHour:F1}h] {icon} {a.NpcLabel}（第{a.StepIndex}步→{a.NewProgressPercent}%）：「{a.Approach}」 → {a.Feedback}");
+			}
+		}
+		AddCard(attSb.ToString().TrimEnd(), new Color(0.54f, 0.94f, 0.72f, 0.65f));
+
+		_crisisBackdrop.Visible = true;
+	}
+
 	private void OpenEndgameSummary()
 	{
 		if (_engine == null) return;
 		var report = _engine.GenerateReport();
-		bool disasterWon = report.EndState == SimulationEndState.DisasterVictory || report.Survivors == 0;
+		bool averted = report.EndState == SimulationEndState.DisasterAvertedVictory;
+		bool disasterWon = !averted && (report.EndState == SimulationEndState.DisasterVictory || report.Survivors == 0);
 
-		if (disasterWon)
+		if (averted)
+		{
+			_endgamePanelStyle.BorderColor = new Color(0.32f, 0.96f, 0.78f, 0.96f);
+			_lblEndgameTitle.Text = "🌟 人类齐心奇迹 — 灾前成功化解危机！";
+			_lblEndgameTitle.AddThemeColorOverride("font_color", new Color(0.45f, 0.98f, 0.80f));
+			_lblEndgameSubtitle.Text = $"破解方案：《{report.CrisisPlanTitle}》({report.CrisisSolvedSteps}/{report.CrisisTotalSteps}) | 灾难：{report.DisasterSummary} | 存活 {report.Survivors}/{report.TotalPopulation} ({report.SurvivalRatePercent:F1}%) | 历时 {report.ElapsedSimHours:F1}h";
+		}
+		else if (disasterWon)
 		{
 			_endgamePanelStyle.BorderColor = new Color(1.0f, 0.28f, 0.26f, 0.95f);
 			_lblEndgameTitle.Text = "☠️ 灾难一方获胜 — 人类社会彻底覆灭";
@@ -1613,8 +1874,15 @@ public partial class MainSandboxController : Node3D
 				_btnEndgameNextGen.Text = $"🧬 携 {nextVet} 老兵+{nextNew} 新人开启第 {gm.GenerationNumber + 1} 轮";
 		}
 
-		// 左侧：死因归因（含饿死）+ 交通 + 外交统计 + 发明战绩 + 性格存活对比
+		// 左侧：本局隐藏化解方案大揭秘 + 死因归因 + 交通 + 外交统计 + 发明战绩 + 性格存活对比
 		var leftSb = new StringBuilder();
+		if (report.CrisisSecretRevealLines.Count > 0)
+		{
+			leftSb.AppendLine($"【🧩 本局隐藏化解方案真相揭晓 ({report.CrisisSolvedSteps}/{report.CrisisTotalSteps})】");
+			for (int i = 0; i < report.CrisisSecretRevealLines.Count; i++)
+				leftSb.AppendLine(report.CrisisSecretRevealLines[i]);
+			leftSb.AppendLine("");
+		}
 		leftSb.AppendLine($"【宏观与死因归因】安全区存活: {report.SafeZoneSurvivors}人 | 峰值死锁路: {report.PeakRoadDeadlockPercent:F1}% | 弃车: {report.AbandonedVehicles}辆");
 		leftSb.AppendLine($"【权谋与发明】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 断粮叛逃:{report.TotalStarvationDefections} | 自制工具:{report.TotalToolsCrafted}件(生效{report.TotalToolSaves}次)");
 		if (report.NotableInventions.Count > 0)
@@ -1786,6 +2054,11 @@ public partial class MainSandboxController : Node3D
 			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
 		if (_btnOpenEvolution != null)
 			_btnOpenEvolution.Text = $"🧬 演化({_lineageStore.CompletedGenerations}轮)";
+		if (_btnOpenCrisis != null)
+		{
+			var cp = _engine.CrisisPlan;
+			_btnOpenCrisis.Text = cp != null ? $"🧩 线索({cp.SolvedStepCount}/{cp.TotalStepCount})" : "🧩 线索(生成中)";
+		}
 		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
@@ -1853,9 +2126,18 @@ public partial class MainSandboxController : Node3D
 
 			string llmBlock;
 			var dir = n.ActiveDirective;
-			if (dir != null)
+			string routeDesc = n.MovePlan != null
+				? n.MovePlan.DescribeShort(_engine.Agents)
+				: (!string.IsNullOrWhiteSpace(n.AiTargetIntent) ? n.AiTargetIntent : "自主巡游");
+			if (_streamingNpcId == n.Id)
 			{
-				string intentText = !string.IsNullOrWhiteSpace(n.AiTargetIntent) ? n.AiTargetIntent : "自主巡游";
+				llmBlock =
+					$"--- ⚡ 正在流式独立思考中... ---\n" +
+					$"实时独白: {(_streamingMonologue.Length > 0 ? _streamingMonologue + "▍" : "正在分析线索与路线▍")}\n" +
+					$"实时发言: {(_streamingSpeech.Length > 0 ? $"「{_streamingSpeech}▍」" : "构思中...")}";
+			}
+			else if (dir != null)
+			{
 				string followDecision = dir.WantFollowKolId is int fk && fk >= 0 && fk < _engine.Agents.Count
 					? $"投靠 {_engine.Agents[fk].Name}"
 					: (n.IsKol ? "领袖自主号召" : "保持独立观望");
@@ -1863,12 +2145,15 @@ public partial class MainSandboxController : Node3D
 					$"--- AI 最近独立决策 (累计思考 {n.AiDecisionCount} 次) ---\n" +
 					$"喊话: 「{(string.IsNullOrEmpty(dir.SpeechBubble) ? "沉默观察" : dir.SpeechBubble)}」\n" +
 					$"独白: {(string.IsNullOrEmpty(dir.InnerMonologue) ? "暂无" : dir.InnerMonologue)}\n" +
-					$"意图: {intentText} | 站队态度: {followDecision}";
+					$"自主路线: {routeDesc} | 态度: {followDecision}";
 			}
 			else
 			{
-				llmBlock = "--- AI 独立决策 ---\n排队等待 AI 大脑首次灵魂唤醒...";
+				llmBlock = "--- AI 独立决策 ---\n排队等待 AI 大脑首次流式唤醒...";
 			}
+			string clueStatusLine = n.KnownClues.Count > 0
+				? $"🔎 掌握保密线索: {n.KnownClues.Count} 条（贡献化解尝试:{n.CrisisContributionsCount}次）\n"
+				: string.Empty;
 
 			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";
 			string vehicleLine = string.Empty;
@@ -1907,6 +2192,7 @@ public partial class MainSandboxController : Node3D
 				personaLine +
 				vetMemLine +
 				studyLine +
+				clueStatusLine +
 				vehicleLine +
 				toolLine +
 				$"{kolStatus}\n" +

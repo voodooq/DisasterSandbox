@@ -1,6 +1,7 @@
 using System.Text;
 using Core.Simulation.Agents;
 using Core.Simulation.BeliefSystem;
+using Core.Simulation.Crises;
 using Core.Simulation.Traffic;
 
 namespace Core.Simulation.Analytics;
@@ -67,6 +68,12 @@ public sealed class SurvivalReport
     public List<SurvivorProfile> SurvivorProfiles { get; init; } = new();
     public List<SurvivorProfile> FinalCasualties { get; init; } = new();
 
+    // 本局隐藏灾前化解危机终局揭晓字段（局中保密，终局一次性揭晓真相）
+    public string CrisisPlanTitle { get; init; } = string.Empty;
+    public int CrisisSolvedSteps { get; init; }
+    public int CrisisTotalSteps { get; init; }
+    public List<string> CrisisSecretRevealLines { get; init; } = new();
+
     public static string GetDeathCauseLabel(DeathCause cause) => cause switch
     {
         DeathCause.Fire          => "大火焚烧/飞火",
@@ -83,9 +90,10 @@ public sealed class SurvivalReport
     {
         string verdict = EndState switch
         {
-            SimulationEndState.DisasterVictory  => "【终局：灾难一方获胜 — 人类社会全员覆灭】",
-            SimulationEndState.SurvivorsVictory => "【终局：人类文明幸存 — 熬过灾难考验】",
-            _                                   => "【阶段快照（尚未终局）】"
+            SimulationEndState.DisasterAvertedVictory => "【终局：🌟 全城齐心协力 — 成功在灾难失控前化解危机！】",
+            SimulationEndState.DisasterVictory        => "【终局：灾难一方获胜 — 人类社会全员覆灭】",
+            SimulationEndState.SurvivorsVictory       => "【终局：人类文明幸存 — 熬过灾难考验】",
+            _                                         => "【阶段快照（尚未终局）】"
         };
 
         var sb = new StringBuilder();
@@ -145,7 +153,8 @@ public static class SurvivalReportGenerator
         IReadOnlyList<NPCAgent> npcs,
         RoadGraph roadGraph,
         KolSystem? kols,
-        double avgTickMs)
+        double avgTickMs,
+        CrisisSolutionPlan? crisisPlan = null)
     {
         int survivors = 0, safeZone = 0;
         var deaths = new Dictionary<DeathCause, int>();
@@ -281,7 +290,11 @@ public static class SurvivalReportGenerator
             NotableInventions = kols != null ? new List<CraftedTool>(kols.NotableInventions) : new List<CraftedTool>(),
             TopFactions = factions,
             SurvivorProfiles = survivorProfiles,
-            FinalCasualties = casualtyProfiles
+            FinalCasualties = casualtyProfiles,
+            CrisisPlanTitle = crisisPlan?.Title ?? string.Empty,
+            CrisisSolvedSteps = crisisPlan?.SolvedStepCount ?? 0,
+            CrisisTotalSteps = crisisPlan?.TotalStepCount ?? 0,
+            CrisisSecretRevealLines = crisisPlan?.BuildEndgameSecretRevealLines() ?? new List<string>()
         };
     }
 

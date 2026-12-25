@@ -2,6 +2,9 @@ using System.Collections.Concurrent;
 using Core.Simulation;
 using Core.Simulation.Agents;
 using Core.Simulation.BeliefSystem;
+using Core.Simulation.Crises;
+using Core.Simulation.Disasters;
+using Core.Simulation.World;
 
 namespace Core.LLMBridge;
 
@@ -49,6 +52,19 @@ public sealed record SpeechEventArgs(
 );
 
 /// <summary>
+/// 单人真 SSE 流式思考实时增量事件（驱动 3D 气泡、底部流式思考条与右侧面板逐字呈现）
+/// </summary>
+public sealed record StreamThinkingArgs(
+    int NpcId,
+    string NpcName,
+    string Occupation,
+    bool IsKol,
+    string PartialMonologue,
+    string PartialSpeech,
+    bool IsFinished
+);
+
+/// <summary>
 /// 异步 LLM 桥接调度器（零阻塞主线程）：
 /// - 自动筛选 P1（领袖/医生/警员）与 P2（信念跃迁/危机事件市民）入队 TriggerGate；
 /// - 响应玩家点击触发 P0 立即发言；
@@ -61,9 +77,24 @@ public sealed class LLMScheduler : IDisposable
     public DualTrackLLMClient Client { get; }
     public LLMRunMode Mode { get; set; } = LLMRunMode.LocalOllama;
     /// <summary>
-    /// 是否开启多模态视觉看图（将 Godot 3D 视口缩略图随请求发给支持图片识别的大模型）
+    /// 是否开启多模态视觉看图（每 5 位流式思考附带 1 次低频看图，兼顾 3~5s 极速流式与画面感知）
     /// </summary>
     public bool EnableVision { get; set; } = true;
+    /// <summary>
+    /// 是否启用严格单人真 SSE 流式思考模式（告别批量调用与批量涌现！）
+    /// </summary>
+    public bool UseStreamingSingleMode { get; set; } = true;
+    /// <summary>
+    /// 是否在开局自动调用本地大模型动态生成本局随机隐藏危机化解蓝图（默认 false 保持无额外 HTTP 副作用，表现层显式开启）
+    /// </summary>
+    public bool AutoGenerateCrisisPlan { get; set; } = false;
+    /// <summary>
+    /// 指示表现层当前是否正好轮到低频看图周期（每 5 位流式 AI 抓 1 帧缩略图）
+    /// </summary>
+    public bool NeedsVisionCaptureNow =>
+        EnableVision && Mode != LLMRunMode.DemoMock
+        && (_streamTurnCounter % VisionEveryNTurns == 0)
+        && string.IsNullOrWhiteSpace(LatestSceneImageBase64);
     /// <summary>
     /// 最近一帧 3D 场景轻量化 JPEG Base64 截图（由表现层定期注入）
     /// </summary>
@@ -74,8 +105,14 @@ public sealed class LLMScheduler : IDisposable
     public IReadOnlyList<PublicChatEntry> RecentChats => _recentChats;
 
     public event Action<SpeechEventArgs>? OnSpeechGenerated;
+    public event Action<StreamThinkingArgs>? OnStreamThinkingUpdated;
+
+    private const int VisionEveryNTurns = 5;
 
     private readonly ConcurrentQueue<(int NpcId, LLMDirective Directive, TriggerPriority Priority, bool IsMock)> _completed = new();
+    private readonly ConcurrentQueue<StreamThinkingArgs> _streamUpdates = new();
+    private readonly ConcurrentQueue<CrisisSolutionPlan> _generatedCrisisPlans = new();
+    private readonly ConcurrentQueue<(int ActorId, string Approach, CrisisEvaluationResult Eval)> _completedCrisisEvals = new();
     private readonly List<TriggerRequest> _dequeueBuf = new(8);
     private readonly List<PublicChatEntry> _recentChats = new(24);
     private readonly List<int> _diverseAwakeningOrder = new(64);
@@ -91,6 +128,10 @@ public sealed class LLMScheduler : IDisposable
     private int _roundRobinCursor;
     private int _kolDiplomacyCursor;
     private int _deliveredCount;
+    private int _streamTurnCounter;
+    private bool _crisisPlanRequested;
+    private bool _crisisPlanGenerating;
+    private int _crisisEvalInFlight;
 
     public int DeliveredCount => _deliveredCount;
     public string StatusSummary =>
@@ -110,6 +151,9 @@ public sealed class LLMScheduler : IDisposable
     {
         Gate.Reset();
         while (_completed.TryDequeue(out _)) { }
+        while (_streamUpdates.TryDequeue(out _)) { }
+        while (_generatedCrisisPlans.TryDequeue(out _)) { }
+        while (_completedCrisisEvals.TryDequeue(out _)) { }
         _recentChats.Clear();
         _clockSec = 0;
         _p1ScanTimerSec = 0;
@@ -119,6 +163,10 @@ public sealed class LLMScheduler : IDisposable
         _roundRobinCursor = 0;
         _kolDiplomacyCursor = 0;
         _deliveredCount = 0;
+        _streamTurnCounter = 0;
+        _crisisPlanRequested = false;
+        _crisisPlanGenerating = false;
+        Volatile.Write(ref _crisisEvalInFlight, 0);
 
         BuildDiverseAwakeningOrder(engine);
 
@@ -217,8 +265,45 @@ public sealed class LLMScheduler : IDisposable
     {
         _clockSec += deltaSec;
 
+        // 0. 消费实时 SSE 流式增量（驱动 3D 气泡与底部流式思考条逐字浮现）
+        while (_streamUpdates.TryDequeue(out var sEvt))
+            OnStreamThinkingUpdated?.Invoke(sEvt);
+
+        // 0.2 接收开局动态生成的本局随机隐藏危机化解蓝图并秘密分发初始碎片线索
+        while (_generatedCrisisPlans.TryDequeue(out var genPlan))
+        {
+            _crisisPlanGenerating = false;
+            if (engine.CrisisPlan == null)
+            {
+                engine.InstallCrisisPlan(genPlan);
+                // 把拿到初始碎片线索的 NPC 适度提前进队列，让线索自然开始发酵交流
+                for (int i = 0; i < engine.Agents.Count; i++)
+                {
+                    if (engine.Agents[i].IsAlive && engine.Agents[i].KnownClues.Count > 0)
+                        Gate.Enqueue(engine.Agents[i].Id, TriggerPriority.P1_KeyRole, "发现私下异常线索开始分析", _clockSec, bypassCooldown: true);
+                }
+            }
+        }
+
+        // 0.4 消费危机破解尝试的客观裁决结果
+        while (_completedCrisisEvals.TryDequeue(out var evalItem))
+        {
+            if (evalItem.ActorId >= 0 && evalItem.ActorId < engine.Agents.Count)
+                engine.ApplyCrisisAttemptEvaluation(engine.Agents[evalItem.ActorId], evalItem.Approach, evalItem.Eval);
+        }
+
+        // 0.6 纯 AI 模式下按配置开局自动触发一次动态危机蓝图生成（绝不写死剧本！）
+        if (AutoGenerateCrisisPlan && engine.Config.PureAiMode && engine.CrisisPlan == null && !_crisisPlanRequested)
+        {
+            _crisisPlanRequested = true;
+            RequestDynamicCrisisPlanGeneration(engine, disasterName);
+        }
+
         // 1. 线程安全回收后台已返回的 LLMDirective
         DrainCompletedDirectives(engine);
+
+        // 等待开局危机蓝图就绪（最多 2~3 秒）再发出首个单人流式思考，避免本地单卡同时争抢
+        if (_crisisPlanGenerating) return;
 
         // 1.5 监听新自动涌现或刚被玩家册封的 KOL，立即高优触发首次布道喊话
         while (engine.Kols.NewlyEmergedKolIds.Count > 0)
@@ -295,6 +380,8 @@ public sealed class LLMScheduler : IDisposable
                 StudiedArchiveBrief = src.StudiedArchiveBrief,
                 SurvivedGenerations = src.SurvivedGenerations,
                 VeteranBestToolHint = src.VeteranBestToolHint,
+                X = src.X,
+                Z = src.Z,
                 SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
@@ -307,6 +394,8 @@ public sealed class LLMScheduler : IDisposable
                 snap.Memories.Add(src.Memories[m]);
             for (int v = 0; v < Math.Min(2, src.VeteranLessons.Count); v++)
                 snap.VeteranLessons.Add(src.VeteranLessons[v]);
+            for (int c = 0; c < Math.Min(3, src.KnownClues.Count); c++)
+                snap.KnownClues.Add(src.KnownClues[c]);
 
             batchSnapshots.Add((snap, req.Priority));
         }
@@ -368,13 +457,19 @@ public sealed class LLMScheduler : IDisposable
             recentEventPayload.Add(txt.Length > 48 ? txt[..48] : txt);
         }
 
-        // 仅消费最新一帧新截图一次，用后置空避免连续多批重复发送同一张旧图拖慢 35B 预填充！
+        // 每 5 位流式思考附带 1 次低频看图（其余 4 位极速纯文本流式，3~5s 丝滑轮转！）
+        bool singleStreaming = UseStreamingSingleMode && batchSnapshots.Count == 1;
         string? visionFrame = null;
         if (EnableVision && !string.IsNullOrWhiteSpace(LatestSceneImageBase64))
         {
-            visionFrame = LatestSceneImageBase64;
-            LatestSceneImageBase64 = null;
+            if (!singleStreaming || (_streamTurnCounter % VisionEveryNTurns == 0))
+            {
+                visionFrame = LatestSceneImageBase64;
+                LatestSceneImageBase64 = null;
+            }
         }
+        if (singleStreaming)
+            _streamTurnCounter++;
 
         int unaffiliatedCount = 0;
         for (int a = 0; a < engine.Agents.Count; a++)
@@ -385,6 +480,10 @@ public sealed class LLMScheduler : IDisposable
         float simHour = engine.ElapsedSimHours;
         int maxKols = engine.Kols.MaxKols;
         string? archiveCatalogHint = engine.ArchiveLibrary?.GetCatalogHintForDisaster(disasterName);
+        object? crisisBoard = engine.CrisisPlan?.BuildNonSpoilerBoardForAi();
+        object? singleSpatialContext = singleStreaming
+            ? BuildSpatialContextForNpc(engine, batchSnapshots[0].Snapshot)
+            : null;
         LLMRunMode modeSnapshot = Mode;
 
         _ = Task.Run(async () =>
@@ -393,12 +492,12 @@ public sealed class LLMScheduler : IDisposable
             {
                 if (modeSnapshot == LLMRunMode.DemoMock)
                 {
-                    // 模拟轻度异步延迟，演示 100% 离线气泡、@回复互动、图片表情与自由发明工具链路
                     await Task.Delay(120, _lifetimeCts.Token);
                     PublicChatEntry? latestChat = _recentChats.Count > 0 ? _recentChats[0] : null;
                     foreach (var (snap, prio) in batchSnapshots)
                     {
                         var dir = BuildDeterministicDemoDirective(snap, disasterName, simHour, latestChat);
+                        _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, dir.InnerMonologue, dir.SpeechBubble, IsFinished: true));
                         _completed.Enqueue((snap.Id, dir, prio, true));
                     }
                     return;
@@ -407,6 +506,44 @@ public sealed class LLMScheduler : IDisposable
                 var track = modeSnapshot == LLMRunMode.LocalOllama
                     ? LLMTrack.LocalHighFreq
                     : LLMTrack.CloudHighQuality;
+
+                if (singleStreaming)
+                {
+                    var (snap, prio) = batchSnapshots[0];
+                    _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, "正在独立研判局势与路线...", string.Empty, IsFinished: false));
+
+                    var dir = await Client.DecideSingleStreamingAsync(
+                        snap,
+                        disasterName,
+                        simHour,
+                        track,
+                        singleSpatialContext!,
+                        crisisBoard,
+                        activeKolIntel,
+                        recentChatPayload,
+                        recentEventPayload,
+                        visionFrame,
+                        remainingHours,
+                        unaffiliatedCount,
+                        maxKols,
+                        archiveCatalogHint,
+                        onStreamPartial: (id, mono, sp) =>
+                        {
+                            _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, mono, sp, IsFinished: false));
+                        },
+                        externalCt: _lifetimeCts.Token);
+
+                    if (dir != null)
+                    {
+                        _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, dir.InnerMonologue, dir.SpeechBubble, IsFinished: true));
+                        _completed.Enqueue((snap.Id, dir, prio, false));
+                    }
+                    else
+                    {
+                        _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, string.Empty, string.Empty, IsFinished: true));
+                    }
+                    return;
+                }
 
                 var npcsOnly = new List<NPCAgent>(batchSnapshots.Count);
                 var prioMap = new Dictionary<int, TriggerPriority>(batchSnapshots.Count);
@@ -448,6 +585,93 @@ public sealed class LLMScheduler : IDisposable
         });
     }
 
+    private void RequestDynamicCrisisPlanGeneration(SimulationEngine engine, string disasterName)
+    {
+        if (Mode == LLMRunMode.DemoMock)
+        {
+            engine.InstallCrisisPlan(CrisisSolutionPlan.CreateRandomizedFallback(disasterName, engine.Agents, engine.Config.Seed));
+            return;
+        }
+
+        _crisisPlanGenerating = true;
+        var occupations = engine.Agents.Select(a => a.Occupation).Distinct().Take(20).ToList();
+        int seed = engine.Config.Seed;
+        var track = Mode == LLMRunMode.LocalOllama ? LLMTrack.LocalHighFreq : LLMTrack.CloudHighQuality;
+        var fallbackPlan = CrisisSolutionPlan.CreateRandomizedFallback(disasterName, engine.Agents, seed);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var llmPlan = await Client.GenerateCrisisPlanAsync(disasterName, occupations, seed, track, _lifetimeCts.Token);
+                _generatedCrisisPlans.Enqueue(llmPlan ?? fallbackPlan);
+            }
+            catch (OperationCanceledException)
+            {
+                _generatedCrisisPlans.Enqueue(fallbackPlan);
+            }
+        });
+    }
+
+    /// <summary>
+    /// 为单个 AI 构建极简空间地图认知（自身位置、城市关键方位坐标与 5 位附近/不同专业同行坐标），赋能自主自由寻路！
+    /// </summary>
+    private static object BuildSpatialContextForNpc(SimulationEngine engine, NPCAgent me)
+    {
+        var layout = engine.Layout;
+        string zoneName = layout.ClassifyZone(me.X, me.Z) switch
+        {
+            ZoneType.CentralPark      => "中心资料馆广场",
+            ZoneType.UrbanCore        => "城市核心区",
+            ZoneType.SuburbanRural    => "郊区乡村",
+            ZoneType.Wilderness       => "北部旷野高速",
+            ZoneType.MountainSafeZone => "北山安全区",
+            _                         => "城区"
+        };
+
+        // 挑选最多 5 位关键同行（优先：最近 2 位活人 + 1 位活跃 KOL + 2 位不同专业如医生/工程师/通信工）
+        var peers = new List<object>(5);
+        var picked = new HashSet<int> { me.Id };
+
+        void TryAddPeer(NPCAgent other)
+        {
+            if (peers.Count >= 5 || !other.IsAlive || !picked.Add(other.Id)) return;
+            float dist = MathF.Sqrt((other.X - me.X) * (other.X - me.X) + (other.Z - me.Z) * (other.Z - me.Z));
+            peers.Add(new
+            {
+                id = other.Id,
+                name = other.Name,
+                job = other.Occupation,
+                isKol = other.IsKol ? (bool?)true : null,
+                dist = MathF.Round(dist, 0),
+                pos = new[] { MathF.Round(other.X, 0), MathF.Round(other.Z, 0) }
+            });
+        }
+
+        // 1. 距离最近 2 位活人
+        var nearest = engine.Agents
+            .Where(a => a.IsAlive && a.Id != me.Id)
+            .OrderBy(a => (a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z))
+            .Take(2)
+            .ToList();
+        foreach (var n in nearest) TryAddPeer(n);
+
+        // 2. 城中代表性专业人士与 KOL（便于 AI 自主决定 goto_npc 找专家协作破解灾难！）
+        var specialists = engine.Agents
+            .Where(a => a.IsAlive && a.Id != me.Id && (a.IsKol || a.Role is AgentRole.Doctor or AgentRole.Engineer or AgentRole.Police or AgentRole.CommunityLeader))
+            .Take(6)
+            .ToList();
+        foreach (var sp in specialists) TryAddPeer(sp);
+
+        return new
+        {
+            myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
+            myZone = zoneName,
+            landmarks = $"北山(0,{layout.SafeZoneZ:F0}) 资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
+            knownPeers = peers
+        };
+    }
+
     private void DrainCompletedDirectives(SimulationEngine engine)
     {
         var agents = engine.Agents;
@@ -470,15 +694,38 @@ public sealed class LLMScheduler : IDisposable
             if (!string.IsNullOrWhiteSpace(item.Directive.VisualObservation))
                 npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
 
-            // 0. 纯 AI 直接行动执行：由该 NPC 自己的大模型亲口拍板动作与去向（零数学公式干涉！）
+            // 0. 纯 AI 直接行动执行：完全由该 NPC 自己的大模型亲口拍板动作、自由路线规划与去向（零数学公式干涉！）
             ActionType prevAction = npc.CurrentAction;
             if (item.Directive.ChosenAction is ActionType aiChosen)
             {
-                engine.ApplyAiActionDecision(npc, aiChosen, item.Directive.TargetIntent);
+                engine.ApplyAiActionDecision(npc, aiChosen, item.Directive.TargetIntent, item.Directive.MovePlan);
             }
             else if (engine.Config.PureAiMode)
             {
-                npc.AiDecisionCount++;
+                if (item.Directive.MovePlan != null)
+                    engine.ApplyAiActionDecision(npc, npc.CurrentAction, item.Directive.TargetIntent, item.Directive.MovePlan);
+                else
+                    npc.AiDecisionCount++;
+            }
+
+            // 0.2 线索公开分享与自主灾前危机化解尝试（异步由本地 LLM 客观裁决推进！）
+            if (engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+            {
+                if (!string.IsNullOrWhiteSpace(item.Directive.SharedClue)
+                    && engine.CrisisPlan.TryAddPublicClue(item.Directive.SharedClue))
+                {
+                    engine.PushWorldFeedEvent(
+                        WorldFeedKind.Milestone,
+                        "craft_idea",
+                        $"🔎 公开线索：{npc.Occupation}{npc.Name} 分享发现「{item.Directive.SharedClue}」",
+                        npc.Id, npc.X, npc.Z);
+                }
+
+                if (item.Directive.CrisisAction is CrisisAttemptOrder cOrder
+                    && !string.IsNullOrWhiteSpace(cOrder.Approach))
+                {
+                    DispatchCrisisAttemptEvaluation(engine, npc, cOrder);
+                }
             }
 
             // 当 KOL 亲自判断撤离时机已到、首次改选 Evacuate/FleeDanger 时，立刻向全阵营发送集结撤离号令并唤醒追随者思考跟随！
@@ -690,6 +937,100 @@ public sealed class LLMScheduler : IDisposable
                     item.Directive.VisualObservation));
             }
         }
+    }
+
+    /// <summary>
+    /// 异步派发 NPC 危机化解尝试的客观裁决（本地大模型严格评估，Mock 或离线时走客观条件规则兜底）
+    /// </summary>
+    private void DispatchCrisisAttemptEvaluation(SimulationEngine engine, NPCAgent actor, CrisisAttemptOrder order)
+    {
+        var plan = engine.CrisisPlan;
+        if (plan == null || plan.IsFullySolved) return;
+        var currentStep = plan.GetCurrentActiveStep();
+        if (currentStep == null) return;
+
+        // 限制同时仅 1 个裁决在途，避免多请求竞争本地显存
+        if (Interlocked.CompareExchange(ref _crisisEvalInFlight, 1, 0) != 0) return;
+
+        string partnerNote = "独自尝试";
+        bool hasPartner = false;
+        if (order.PartnerNpcId is int pid && pid >= 0 && pid < engine.Agents.Count && engine.Agents[pid].IsAlive)
+        {
+            var p = engine.Agents[pid];
+            float dist = MathF.Sqrt((p.X - actor.X) * (p.X - actor.X) + (p.Z - actor.Z) * (p.Z - actor.Z));
+            partnerNote = $"协作伙伴:{p.Occupation}{p.Name}(相距{dist:F0}m)";
+            hasPartner = true;
+        }
+        else if (actor.LastMetNpcId is int mid && engine.ElapsedSimHours - actor.LastMetSimHour <= 6f)
+        {
+            partnerNote = $"近期已与同行#{mid}会面交换线索";
+            hasPartner = true;
+        }
+        else if (actor.AlliedKolId.HasValue || actor.FollowerCount >= 2 || actor.FollowingKolId.HasValue)
+        {
+            partnerNote = "处于阵营/同盟协作状态";
+            hasPartner = true;
+        }
+
+        string zoneName = engine.Layout.ClassifyZone(actor.X, actor.Z).ToString();
+        string actorContext = $"区域:{zoneName} | {partnerNote} | 持有工具:{actor.EquippedTool?.Name ?? "无"} | 公开线索数:{plan.DiscoveredClues.Count}";
+
+        var actorSnap = new NPCAgent
+        {
+            Id = actor.Id, Name = actor.Name, Occupation = actor.Occupation,
+            IsKol = actor.IsKol, AlliedKolId = actor.AlliedKolId, EquippedTool = actor.EquippedTool
+        };
+        foreach (string cl in actor.KnownClues) actorSnap.KnownClues.Add(cl);
+
+        var modeSnap = Mode;
+        var track = modeSnap == LLMRunMode.LocalOllama ? LLMTrack.LocalHighFreq : LLMTrack.CloudHighQuality;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                CrisisEvaluationResult? eval = null;
+                if (modeSnap != LLMRunMode.DemoMock)
+                {
+                    eval = await Client.EvaluateCrisisAttemptAsync(plan, currentStep, actorSnap, order.Approach, actorContext, track, _lifetimeCts.Token);
+                }
+
+                eval ??= EvaluateCrisisAttemptDeterministically(currentStep, actorSnap, order.Approach, hasPartner);
+                _completedCrisisEvals.Enqueue((actorSnap.Id, order.Approach, eval));
+            }
+            catch (OperationCanceledException)
+            {
+                // 静默取消
+            }
+            finally
+            {
+                Volatile.Write(ref _crisisEvalInFlight, 0);
+            }
+        });
+    }
+
+    private static CrisisEvaluationResult EvaluateCrisisAttemptDeterministically(
+        CrisisStep step,
+        NPCAgent actor,
+        string approach,
+        bool hasPartner)
+    {
+        int score = 20;
+        if (!string.IsNullOrWhiteSpace(step.SuggestedProfessions)
+            && step.SuggestedProfessions.Contains(actor.Occupation[..Math.Min(2, actor.Occupation.Length)], StringComparison.Ordinal))
+            score += 35;
+
+        if (!step.RequiresCollaboration || hasPartner) score += 20;
+        if (!step.RequiresToolOrResearch || actor.EquippedTool != null || approach.Contains("药") || approach.Contains("装置") || approach.Contains("工具") || approach.Contains("修"))
+            score += 20;
+        if (!step.RequiresDiplomacy || actor.IsKol || actor.AlliedKolId.HasValue || approach.Contains("谈判") || approach.Contains("停火") || approach.Contains("和平") || approach.Contains("共识"))
+            score += 20;
+
+        if (score >= 75)
+            return new CrisisEvaluationResult(true, true, 100, "方案精准且协同到位，成功攻克本阶段难题！", step.UnlockClueOnComplete);
+        if (score >= 45)
+            return new CrisisEvaluationResult(true, false, 40, "方向接近，但还需跨专业同伴协作或更针对性的工具/沟通", null);
+        return new CrisisEvaluationResult(false, false, 0, "缺乏关键线索支撑或专业配合，未能推动危机破解", null);
     }
 
     private static void PropagateLeaderShout(SimulationEngine engine, NPCAgent speaker, float claimedConfidence)

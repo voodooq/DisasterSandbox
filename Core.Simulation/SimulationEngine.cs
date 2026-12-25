@@ -3,6 +3,7 @@ using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
 using Core.Simulation.BeliefSystem;
 using Core.Simulation.Config;
+using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
 using Core.Simulation.Spatial;
 using Core.Simulation.Traffic;
@@ -12,13 +13,14 @@ using Core.Simulation.World;
 namespace Core.Simulation;
 
 /// <summary>
-/// 沙盒单局终局状态：进行中 / 灾难一方获胜（全员覆灭）/ 人类幸存（时间走完仍有活口）
+/// 沙盒单局终局状态：进行中 / 灾难一方获胜（全员覆灭）/ 人类幸存 / 齐心协力灾前成功化解危机！
 /// </summary>
 public enum SimulationEndState
 {
     Running = 0,
     DisasterVictory = 1,
-    SurvivorsVictory = 2
+    SurvivorsVictory = 2,
+    DisasterAvertedVictory = 3
 }
 
 public sealed class SimulationEngine
@@ -59,6 +61,10 @@ public sealed class SimulationEngine
     public int StartingNewcomerCount { get; private set; }
     public GenerationRunMetric? LastGenerationMetric { get; private set; }
 
+    /// <summary>
+    /// 本局动态随机生成的隐藏灾前化解危机方案（局中保密，待 AI 交流摸索或终局揭晓）
+    /// </summary>
+    public CrisisSolutionPlan? CrisisPlan { get; private set; }
     public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
@@ -74,6 +80,7 @@ public sealed class SimulationEngine
     private bool _loggedFirstSafeArrival;
     private readonly bool[] _wasAlive;
     private float _lootConflictTimerSec;
+    private float _faceToFaceTimerSec;
 
     private readonly Random _rng;
     private readonly SpatialHashGrid _spatial;
@@ -170,22 +177,182 @@ public sealed class SimulationEngine
     }
 
     /// <summary>
-    /// 纯 AI 模式核心执行入口：完全按该 NPC 自己的大模型亲自做出的动作与目的地意图执行（绝不走数学公式覆盖！）
+    /// 纯 AI 模式核心执行入口：完全按该 NPC 自己的大模型亲自做出的动作、自由路线规划与目的地意图执行
     /// </summary>
-    public void ApplyAiActionDecision(NPCAgent npc, ActionType chosenAction, string? targetIntent)
+    public void ApplyAiActionDecision(NPCAgent npc, ActionType chosenAction, string? targetIntent, AutonomousMovePlan? movePlan = null)
     {
         if (!npc.IsAlive || chosenAction == ActionType.Dead) return;
 
         npc.AiDecisionCount++;
         if (!string.IsNullOrWhiteSpace(targetIntent))
             npc.AiTargetIntent = targetIntent.Trim().ToLowerInvariant();
+        if (movePlan != null && movePlan.Mode != MoveMode.None)
+        {
+            float half = Config.MapSizeMeters * 0.46f;
+            npc.MovePlan = new AutonomousMovePlan
+            {
+                Mode = movePlan.Mode,
+                TargetNpcId = movePlan.TargetNpcId,
+                TargetX = movePlan.TargetX.HasValue ? Math.Clamp(movePlan.TargetX.Value, -half, half) : null,
+                TargetZ = movePlan.TargetZ.HasValue ? Math.Clamp(movePlan.TargetZ.Value, -half, half) : null,
+                Landmark = movePlan.Landmark ?? string.Empty,
+                Style = movePlan.Style,
+                Reason = movePlan.Reason ?? string.Empty
+            };
+        }
 
         bool changed = npc.CurrentAction != chosenAction;
         npc.CurrentAction = chosenAction;
         npc.ActionLockTimer = 999f; // 保持 AI 的决定直到该灵魂下一次独立思考
 
-        if (changed || !string.IsNullOrWhiteSpace(targetIntent))
+        if (changed || !string.IsNullOrWhiteSpace(targetIntent) || movePlan != null)
             OnNpcActionChanged(npc);
+    }
+
+    /// <summary>
+    /// 挂载本局由本地大模型（或随机兜底）动态生成的隐藏危机化解蓝图，并将初始碎片线索秘密分发给不同职业的 NPC
+    /// </summary>
+    public void InstallCrisisPlan(CrisisSolutionPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        CrisisPlan = plan;
+
+        var usedNpcIds = new HashSet<int>();
+        for (int c = 0; c < plan.InitialClues.Count; c++)
+        {
+            var clue = plan.InitialClues[c];
+            if (string.IsNullOrWhiteSpace(clue.ClueText)) continue;
+
+            // 优先将碎片线索秘密分给对应职业的存活 NPC；若未命中则随机选一位不重复的存活市民
+            NPCAgent? holder = null;
+            if (!string.IsNullOrWhiteSpace(clue.PreferredOccupationKeyword))
+            {
+                for (int i = 0; i < Agents.Count; i++)
+                {
+                    var a = Agents[i];
+                    if (!a.IsAlive || usedNpcIds.Contains(a.Id)) continue;
+                    if (a.Occupation.Contains(clue.PreferredOccupationKeyword, StringComparison.Ordinal))
+                    {
+                        holder = a;
+                        break;
+                    }
+                }
+            }
+            if (holder == null)
+            {
+                for (int tries = 0; tries < 20; tries++)
+                {
+                    var cand = Agents[_rng.Next(Agents.Count)];
+                    if (cand.IsAlive && !usedNpcIds.Contains(cand.Id))
+                    {
+                        holder = cand;
+                        break;
+                    }
+                }
+            }
+            if (holder == null) continue;
+
+            usedNpcIds.Add(holder.Id);
+            if (!holder.KnownClues.Contains(clue.ClueText))
+                holder.KnownClues.Add(clue.ClueText);
+            holder.PushMemory(ElapsedSimHours, $"[私下异常线索] {clue.ClueText}", 0.90f);
+        }
+    }
+
+    /// <summary>
+    /// 应用某位 NPC 自主尝试化解当前危机难题的裁决结果；一旦全部步骤完成即刻在灾前化解危机并结算胜利！
+    /// </summary>
+    public bool ApplyCrisisAttemptEvaluation(
+        NPCAgent actor,
+        string approach,
+        CrisisEvaluationResult eval)
+    {
+        if (CrisisPlan == null || IsCompleted || !actor.IsAlive) return false;
+        var step = CrisisPlan.GetCurrentActiveStep();
+        if (step == null) return false;
+
+        int delta = Math.Clamp(eval.ProgressDelta, 0, 100);
+        bool completedNow = false;
+        if (eval.Advanced || eval.StepCompleted || delta > 0)
+        {
+            step.ProgressPercent = Math.Min(100, step.ProgressPercent + Math.Max(delta, eval.StepCompleted ? 100 : 0));
+            actor.CrisisContributionsCount++;
+            if (eval.StepCompleted || step.ProgressPercent >= 100)
+            {
+                step.ProgressPercent = 100;
+                step.IsSolved = true;
+                step.SolvedBySummary = $"{actor.Occupation}{actor.Name}";
+                step.SolvedAtSimHour = ElapsedSimHours;
+                completedNow = true;
+            }
+        }
+
+        string unlocked = !string.IsNullOrWhiteSpace(eval.UnlockedClue)
+            ? eval.UnlockedClue.Trim()
+            : (completedNow ? step.UnlockClueOnComplete : string.Empty);
+
+        if (!string.IsNullOrWhiteSpace(unlocked))
+        {
+            CrisisPlan.TryAddPublicClue(unlocked);
+            if (!actor.KnownClues.Contains(unlocked))
+            {
+                actor.KnownClues.Add(unlocked);
+                if (actor.KnownClues.Count > 6) actor.KnownClues.RemoveAt(0);
+            }
+        }
+
+        var record = new CrisisAttemptRecord(
+            ElapsedSimHours,
+            actor.Id,
+            $"{actor.Occupation}{actor.Name}",
+            step.StepIndex,
+            approach.Length > 48 ? approach[..48] : approach,
+            eval.Advanced || completedNow,
+            completedNow,
+            step.ProgressPercent,
+            eval.Feedback);
+
+        CrisisPlan.AttemptHistory.Insert(0, record);
+        if (CrisisPlan.AttemptHistory.Count > 24)
+            CrisisPlan.AttemptHistory.RemoveAt(CrisisPlan.AttemptHistory.Count - 1);
+
+        actor.PushMemory(ElapsedSimHours, $"[化解尝试] {approach} → {eval.Feedback}", completedNow ? 0.96f : 0.80f);
+
+        if (completedNow)
+        {
+            string headline = $"💡 关键难题突破({CrisisPlan.SolvedStepCount}/{CrisisPlan.TotalStepCount})：{actor.Occupation}{actor.Name} 攻克【{step.GoalTitle}】！{eval.Feedback}";
+            RecordTimelineStep("危机突破", headline);
+            PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", headline, actor.Id, actor.X, actor.Z);
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, actor.X, actor.Z));
+        }
+        else if (eval.Advanced && delta >= 15)
+        {
+            string progLine = $"🧩 摸索进展({step.ProgressPercent}%)：{actor.Occupation}{actor.Name} 推进难题探索 — {eval.Feedback}";
+            PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", progLine, actor.Id, actor.X, actor.Z);
+        }
+        else
+        {
+            PushWorldFeedEvent(
+                WorldFeedKind.Milestone,
+                "skeptic_eye",
+                $"🔍 探索受挫：{actor.Occupation}{actor.Name} 尝试化解失败 — {eval.Feedback}",
+                actor.Id, actor.X, actor.Z);
+        }
+
+        // 若全部破解步骤已完成且灾难尚未摧毁人类，立刻中和灾害并宣告灾前化解大捷！
+        if (CrisisPlan.IsFullySolved && AliveCount > 0)
+        {
+            Array.Clear(Grid.FireIntensity, 0, Grid.FireIntensity.Length);
+            Array.Clear(Grid.PathogenDensity, 0, Grid.PathogenDensity.Length);
+            EndState = SimulationEndState.DisasterAvertedVictory;
+            string winHeadline = $"🌟 奇迹！全城齐心协力破解《{CrisisPlan.Title}》，成功在灾难失控前化解危机（{AliveCount}/{Agents.Count} 生还）！";
+            RecordTimelineStep("化解成功", winHeadline);
+            PushWorldFeedEvent(WorldFeedKind.Alliance, "salute_rally", winHeadline, actor.Id, actor.X, actor.Z);
+            TryFinalizeArchive();
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, winHeadline, actor.X, actor.Z));
+        }
+
+        return completedNow;
     }
 
     private void SeedInitialKols()
@@ -583,10 +750,11 @@ public sealed class SimulationEngine
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
         StepCraftedTools(dtSec);
 
-        // 6. 灾难实体伤害结算 + 掠夺者抢粮冲突互动
+        // 6. 灾难实体伤害结算 + 掠夺者抢粮冲突 + 面对面情报线索交换
         foreach (var d in Disasters)
             d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
 
+        StepFaceToFaceExchanges(dtSec);
         StepLootConflicts(dtSec);
         DetectAndBroadcastDeaths();
 
@@ -1065,11 +1233,19 @@ public sealed class SimulationEngine
                 bool zombieClose = TryGetNearestZombieEscape(npc.X, npc.Z, out float zEscX, out float zEscZ);
                 bool immediateDanger = localFire > 0.16f || aheadFire > 0.24f || zombieClose;
 
-                if (npc.CurrentAction == ActionType.FortifyShelter && !immediateDanger)
+                bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
+                if ((npc.CurrentAction == ActionType.FortifyShelter || holdByPlan) && !immediateDanger)
                 {
-                    // 原地加固掩体，安静驻留不抽动（但近身起火或尸群逼近必须立刻破门逃生）
+                    // 原地加固掩体或 AI 自主决定原地驻守，安静停留不抽动（近身遇险立刻避险）
                     desiredVx = 0f;
                     desiredVz = 0f;
+                }
+                else if (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz))
+                {
+                    // AI 自主选择抄近道（shortcut_offroad）或抵达自由坐标/目标人物 28m 内精准走位！
+                    desiredVx = autoVx;
+                    desiredVz = autoVz;
+                    npc.WalkEdgeId = -1;
                 }
                 else if (immediateDanger)
                 {
@@ -1327,6 +1503,37 @@ public sealed class SimulationEngine
 
     private int SelectNextWalkEdge(NPCAgent npc, int currentNode, int prevNode)
     {
+        // 0. 优先严格执行 AI 自主规划的自由路线与目的地（MovePlan）
+        if (npc.MovePlan is AutonomousMovePlan plan && plan.Mode != MoveMode.None)
+        {
+            bool preferSafe = plan.Style == RouteStyle.DetourSafe;
+            if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive)
+            {
+                int e = PickEdgeTowardPoint(currentNode, prevNode, Agents[tid].X, Agents[tid].Z, avoidHazard: preferSafe);
+                if (e >= 0) return e;
+            }
+            else if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
+            {
+                int e = PickEdgeTowardPoint(currentNode, prevNode, plan.TargetX.Value, plan.TargetZ.Value, avoidHazard: preferSafe);
+                if (e >= 0) return e;
+            }
+            else if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
+            {
+                if (plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase))
+                {
+                    int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+                    if (evacE >= 0) return evacE;
+                }
+                int e = PickEdgeTowardPoint(currentNode, prevNode, lx, lz, avoidHazard: preferSafe);
+                if (e >= 0) return e;
+            }
+            else if (plan.Mode == MoveMode.Evade)
+            {
+                int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+                if (evacE >= 0) return evacE;
+            }
+        }
+
         // 支持 AI 亲定的精细目的地意图：rally_crowd（KOL 主动巡游前往未站队散人最密集区演讲拉人！）
         if (npc.AiTargetIntent == "rally_crowd" || (npc.IsKol && npc.CurrentAction == ActionType.HelpOthers && RemainingCountdownHours > 3f))
         {
@@ -1386,11 +1593,11 @@ public sealed class SimulationEngine
         return Roads.PickCruiseNextEdge(currentNode, prevNode, allowOffRoad: false, _rng);
     }
 
-    private int PickEdgeTowardPoint(int currentNode, int prevNode, float tx, float tz)
+    private int PickEdgeTowardPoint(int currentNode, int prevNode, float tx, float tz, bool avoidHazard = false)
     {
         var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
         int bestEdge = -1;
-        float bestD2 = float.MaxValue;
+        float bestScore = float.MaxValue;
         for (int i = 0; i < outs.Count; i++)
         {
             var e = Roads.Edges[outs[i]];
@@ -1399,9 +1606,143 @@ public sealed class SimulationEngine
             float dx = nb.X - tx;
             float dz = nb.Z - tz;
             float d2 = dx * dx + dz * dz;
-            if (d2 < bestD2) { bestD2 = d2; bestEdge = e.Id; }
+            // 安全绕行模式：对有火焰/高危路段施加高昂代价惩罚，自动切向安全支路
+            float hazardPenalty = avoidHazard ? SampleEdgeFire(e.Id) * 28000f : 0f;
+            float score = d2 + hazardPenalty;
+            if (score < bestScore) { bestScore = score; bestEdge = e.Id; }
         }
         return bestEdge;
+    }
+
+    private bool TryResolveLandmarkPoint(string landmark, out float x, out float z)
+    {
+        float half = Config.MapSizeMeters * 0.42f;
+        switch ((landmark ?? string.Empty).Trim().ToLowerInvariant())
+        {
+            case "library":
+            case "center":
+                x = Layout.LibraryPoint.X; z = Layout.LibraryPoint.Z; return true;
+            case "hospital":
+                x = Layout.HospitalPoint.X; z = Layout.HospitalPoint.Z; return true;
+            case "supermarket":
+                x = Layout.SupermarketPoint.X; z = Layout.SupermarketPoint.Z; return true;
+            case "north_camp":
+                x = 0f; z = Layout.SafeZoneZ - 14f; return true;
+            case "south_gate":
+                x = 0f; z = half * 0.85f; return true;
+            case "east_suburb":
+                x = half * 0.78f; z = Layout.UrbanCenterZ; return true;
+            case "west_suburb":
+                x = -half * 0.78f; z = Layout.UrbanCenterZ; return true;
+            default:
+                x = 0f; z = 0f; return false;
+        }
+    }
+
+    /// <summary>
+    /// 当 AI 自主选择抄近道（ShortcutOffroad）或已靠近自由坐标/目标人物最后 28m 时，直接精准步行移动（自动贴建筑避障）
+    /// </summary>
+    private bool TryComputeDirectAutonomousMove(NPCAgent npc, float speedMps, bool immediateDanger, out float vx, out float vz)
+    {
+        vx = 0f;
+        vz = 0f;
+        if (immediateDanger || npc.MovePlan is not AutonomousMovePlan plan) return false;
+
+        float tx, tz;
+        float stopDist;
+        if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive)
+        {
+            tx = Agents[tid].X;
+            tz = Agents[tid].Z;
+            stopDist = 6.5f;
+        }
+        else if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
+        {
+            tx = plan.TargetX.Value;
+            tz = plan.TargetZ.Value;
+            stopDist = 4.0f;
+        }
+        else if (plan.Mode == MoveMode.GotoLandmark && plan.Style == RouteStyle.ShortcutOffroad && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
+        {
+            tx = lx;
+            tz = lz;
+            stopDist = 8.0f;
+        }
+        else
+        {
+            return false;
+        }
+
+        float dx = tx - npc.X;
+        float dz = tz - npc.Z;
+        float dist = MathF.Sqrt(dx * dx + dz * dz);
+
+        // 仅当 AI 明确选择抄近道，或已接近自由坐标/目标 NPC 最后 28m 时接管自由步进；其余远距循路仍顺滑沿街道走
+        bool allowDirect = plan.Style == RouteStyle.ShortcutOffroad || dist <= 28f;
+        if (!allowDirect) return false;
+
+        if (dist <= stopDist)
+        {
+            vx = 0f;
+            vz = 0f;
+            return true;
+        }
+
+        float moveSpd = MathF.Max(1.65f, speedMps);
+        vx = (dx / dist) * moveSpd;
+        vz = (dz / dist) * moveSpd;
+        return true;
+    }
+
+    /// <summary>
+    /// 面对面线索互通：当两位存活 NPC 靠近 18m 内（尤其是 AI 专门执行 goto_npc 寻访同行时），自动交换彼此掌握的私有灾难碎片线索！
+    /// </summary>
+    private void StepFaceToFaceExchanges(float dtSec)
+    {
+        if (CrisisPlan == null || CrisisPlan.IsFullySolved) return;
+        _faceToFaceTimerSec += dtSec;
+        if (_faceToFaceTimerSec < 2.5f) return;
+        _faceToFaceTimerSec = 0f;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.VehicleId != null || a.KnownClues.Count == 0) continue;
+
+            _spatial.QueryRadius(a, 18f, _neighborBuf);
+            for (int j = 0; j < _neighborBuf.Count; j++)
+            {
+                var b = _neighborBuf[j];
+                if (!b.IsAlive || b.Id == a.Id || b.VehicleId != null) continue;
+
+                // 寻找 a 知道但 b 尚不知道的新线索
+                string? newClue = null;
+                for (int c = 0; c < a.KnownClues.Count; c++)
+                {
+                    if (!b.KnownClues.Contains(a.KnownClues[c]))
+                    {
+                        newClue = a.KnownClues[c];
+                        break;
+                    }
+                }
+                if (newClue == null) continue;
+
+                b.KnownClues.Add(newClue);
+                if (b.KnownClues.Count > 6) b.KnownClues.RemoveAt(0);
+                a.LastMetNpcId = b.Id; a.LastMetSimHour = ElapsedSimHours;
+                b.LastMetNpcId = a.Id; b.LastMetSimHour = ElapsedSimHours;
+                CrisisPlan.TryAddPublicClue(newClue);
+
+                a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
+                b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
+                PushWorldFeedEvent(
+                    WorldFeedKind.Alliance,
+                    "ally_shake",
+                    $"🔎 线索互通：{a.Occupation}{a.Name} 与 {b.Occupation}{b.Name} 会面交换了灾情线索！",
+                    a.Id, a.X, a.Z);
+                break;
+            }
+        }
     }
 
     private void OnNpcActionChanged(NPCAgent npc)
@@ -1759,6 +2100,7 @@ public sealed class SimulationEngine
             Agents,
             Roads,
             Kols,
-            _tickCount > 0 ? _totalTickMs / _tickCount : 0);
+            _tickCount > 0 ? _totalTickMs / _tickCount : 0,
+            CrisisPlan);
     }
 }

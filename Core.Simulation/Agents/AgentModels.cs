@@ -1,3 +1,5 @@
+using Core.Simulation.Crises;
+
 namespace Core.Simulation.Agents;
 
 public enum AgentRole
@@ -150,6 +152,18 @@ public sealed class LLMDirective
     public int? ReplyToNpcId { get; init; }
     public string StickerId { get; init; } = string.Empty;
     public string VisualObservation { get; init; } = string.Empty;
+    /// <summary>
+    /// AI 完全自主分析决策的行走路线与目的地规划
+    /// </summary>
+    public AutonomousMovePlan? MovePlan { get; init; }
+    /// <summary>
+    /// AI 自主发起的灾前危机化解尝试（研发、调研、协作、外交和谈等）
+    /// </summary>
+    public CrisisAttemptOrder? CrisisAction { get; init; }
+    /// <summary>
+    /// AI 决定在公开频道向全城分享的线索碎片
+    /// </summary>
+    public string SharedClue { get; init; } = string.Empty;
 }
 
 public sealed class NPCAgent
@@ -255,6 +269,13 @@ public sealed class NPCAgent
     public int SurvivedGenerations { get; set; }
     public string VeteranBestToolHint { get; set; } = string.Empty;
     public List<string> VeteranLessons { get; } = new(4);
+
+    // 完全自主行走路线规划 + 动态危机碎片线索掌握状态
+    public AutonomousMovePlan? MovePlan { get; set; }
+    public List<string> KnownClues { get; } = new(6);
+    public int? LastMetNpcId { get; set; }
+    public float LastMetSimHour { get; set; } = -99f;
+    public int CrisisContributionsCount { get; set; }
 
     public float ActiveBlastShield => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.BlastShielding : 0f;
     public float ActiveMedicalProtection => (EquippedTool != null && EquippedTool.Durability > 0.01f) ? EquippedTool.MedicalProtection : 0f;
