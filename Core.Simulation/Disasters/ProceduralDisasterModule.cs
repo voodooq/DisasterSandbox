@@ -567,6 +567,22 @@ public sealed class ProceduralDisasterModule : IDisasterModule
             n.Panic = Math.Clamp(n.Panic + 0.35f, 0f, 1f);
             if (n.Health <= 0f)
                 KillByDynamicAnomaly(n, simHour, $"遭【{Profile.Name}】突发冲击波击中（{Profile.DeathCauseLabel}）");
+            else if (Profile.KineticShock >= 0.45f)
+            {
+                // 遭遇地震/陨石/龙卷风等高动能冲击但未毙命时，真实伴生流血创伤或废墟压困
+                if (!n.IsBleeding && rng.NextDouble() < 0.38)
+                {
+                    n.IsBleeding = true;
+                    n.BleedingSeverity = 0.55f;
+                    n.PushMemory(simHour, $"被【{Profile.Name}】飞溅碎片砸伤流血，急需止血包扎！", 0.93f);
+                }
+                else if (!n.IsTrapped && rng.NextDouble() < 0.22)
+                {
+                    n.IsTrapped = true;
+                    n.TrappedTimerSec = 0f;
+                    n.PushMemory(simHour, $"被【{Profile.Name}】震塌的碎石压住无法移动，急需同伴施救！", 0.95f);
+                }
+            }
         }
 
         // 高动能打击可摧毁范围载具

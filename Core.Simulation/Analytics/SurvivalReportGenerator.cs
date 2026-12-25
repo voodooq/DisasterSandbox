@@ -67,6 +67,7 @@ public sealed class SurvivalReport
     public int TotalStarvationDefections { get; init; }
     public int TotalToolsCrafted { get; init; }
     public int TotalToolSaves { get; init; }
+    public int TotalMutualAidSaves { get; init; }
     public List<CraftedTool> NotableInventions { get; init; } = new();
     public List<KolFactionSummary> TopFactions { get; init; } = new();
     public List<SurvivorProfile> SurvivorProfiles { get; init; } = new();
@@ -86,9 +87,11 @@ public sealed class SurvivalReport
         DeathCause.ZombieBite     => "丧尸围城/尸变",
         DeathCause.AlienStrike    => "外星轨道洗地",
         DeathCause.WarBombing     => "战争轰炸/流弹",
-        DeathCause.Starvation     => "断粮饿死",
-        DeathCause.DynamicAnomaly => "动态异变灾害",
-        _                         => "其他"
+        DeathCause.Starvation        => "断粮饿死",
+        DeathCause.DynamicAnomaly    => "动态异变灾害",
+        DeathCause.UntreatedBleeding => "失血过多未获救治",
+        DeathCause.DelayedRescue     => "受困失救遇难",
+        _                            => "其他"
     };
 
     public static string GetAgentDeathCauseLabel(NPCAgent agent) =>
@@ -305,6 +308,7 @@ public static class SurvivalReportGenerator
             TotalStarvationDefections = kols?.TotalStarvationDefections ?? 0,
             TotalToolsCrafted = kols?.TotalToolsCrafted ?? 0,
             TotalToolSaves = kols?.TotalToolSaves ?? 0,
+            TotalMutualAidSaves = npcs.Sum(n => n.TimesHelpedOthers),
             NotableInventions = kols != null ? new List<CraftedTool>(kols.NotableInventions) : new List<CraftedTool>(),
             TopFactions = factions,
             SurvivorProfiles = survivorProfiles,

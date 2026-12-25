@@ -69,6 +69,8 @@ public sealed class SimulationEngine
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
     public int KnowledgeTeachingsThisRun { get; private set; }
+    public int MutualAidSavesThisRun { get; private set; }
+    public int DistressCallsThisRun { get; private set; }
     /// <summary>
     /// 供表现层底部互动广场实时消费的事件队列（含 NPC 死因、争斗、抢粮、结盟、站队与造物）
     /// </summary>
@@ -82,6 +84,7 @@ public sealed class SimulationEngine
     private readonly bool[] _wasAlive;
     private float _lootConflictTimerSec;
     private float _faceToFaceTimerSec;
+    private float _afflictionTimerSec;
 
     private readonly Random _rng;
     private readonly SpatialHashGrid _spatial;
@@ -797,10 +800,11 @@ public sealed class SimulationEngine
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
         StepCraftedTools(dtSec);
 
-        // 6. 灾难实体伤害结算 + 掠夺者抢粮冲突 + 面对面情报线索交换
+        // 6. 灾难实体伤害结算 + 突发意外伤病与持续失血演化 + 掠夺者抢粮冲突 + 面对面互助/线索/传授
         foreach (var d in Disasters)
             d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
 
+        StepAfflictionsAndAccidents(dtSec);
         StepFaceToFaceExchanges(dtSec);
         StepLootConflicts(dtSec);
         DetectAndBroadcastDeaths();
@@ -1273,6 +1277,10 @@ public sealed class SimulationEngine
                     ActionType.FortifyShelter => 0.0f,
                     _                         => 1.45f
                 };
+                if (npc.IsTrapped || npc.IsShockFrozen)
+                    speedMps = 0f;
+                else if (npc.IsBleeding)
+                    speedMps *= 0.65f;
 
                 float desiredVx = 0f, desiredVz = 0f;
                 float localFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X, npc.Z)];
@@ -1281,7 +1289,13 @@ public sealed class SimulationEngine
                 bool immediateDanger = localFire > 0.16f || aheadFire > 0.24f || zombieClose;
 
                 bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
-                if ((npc.CurrentAction == ActionType.FortifyShelter || holdByPlan) && !immediateDanger)
+                if (npc.IsTrapped || npc.IsShockFrozen)
+                {
+                    // 被废墟压困或急性惊恐僵直，无法自行走脱，迫切等待同伴拉出或安抚！
+                    desiredVx = 0f;
+                    desiredVz = 0f;
+                }
+                else if ((npc.CurrentAction == ActionType.FortifyShelter || holdByPlan) && !immediateDanger)
                 {
                     // 原地加固掩体或 AI 自主决定原地驻守，安静停留不抽动（近身遇险立刻避险）
                     desiredVx = 0f;
@@ -1766,11 +1780,16 @@ public sealed class SimulationEngine
             bool canTeachInsight = a.PersonalInsights.Count > 0
                                    && a.CurrentAction != ActionType.LootSupplies
                                    && (ElapsedSimHours - a.LastFaceTeachSimHour >= 1.2f);
-            if (!hasClue && !canTeachInsight) continue;
+            // 第一原则：先保证自己安全存活且无重伤/未受困，有余力且非极端利己者才顺路对 18m 内遇险同伴施救
+            bool canOfferMutualAid = a.Health >= 0.58f && !a.IsBleeding && !a.IsTrapped && !a.IsShockFrozen
+                                     && a.CurrentAction != ActionType.LootSupplies
+                                     && (a.Traits.Altruism >= 0.42f || a.Role is AgentRole.Doctor or AgentRole.Police or AgentRole.CommunityLeader);
+            if (!hasClue && !canTeachInsight && !canOfferMutualAid) continue;
 
             _spatial.QueryRadius(a, 18f, _neighborBuf);
             bool exchangedClueThisNpc = false;
             bool taughtInsightThisNpc = false;
+            bool helpedDistressedThisNpc = false;
 
             for (int j = 0; j < _neighborBuf.Count; j++)
             {
@@ -1818,10 +1837,334 @@ public sealed class SimulationEngine
                     }
                 }
 
-                if ((!hasClue || exchangedClueThisNpc) && (!canTeachInsight || taughtInsightThisNpc))
+                // 3) 面对面余力施救：路遇流血、被困、惊恐僵直或极度缺粮同伴，在确保自身存活前提下施以援手！
+                if (canOfferMutualAid && !helpedDistressedThisNpc && b.HasAnyDistress && b.CurrentAction != ActionType.LootSupplies)
+                {
+                    if (b.IsTrapped && ApplyNpcAidAction(a, new NpcAidOrder("rescue", b.Id, "街头合力拉出脱困")))
+                        helpedDistressedThisNpc = true;
+                    else if ((b.IsBleeding || b.InfectionState == HealthInfectionState.Infected)
+                             && (a.Role == AgentRole.Doctor || a.ActiveMedicalProtection > 0.25f || a.Traits.Altruism >= 0.55f)
+                             && ApplyNpcAidAction(a, new NpcAidOrder("heal", b.Id, "现场紧急包扎止血")))
+                        helpedDistressedThisNpc = true;
+                    else if (b.IsShockFrozen && ApplyNpcAidAction(a, new NpcAidOrder("calm", b.Id, "现场安抚稳心")))
+                        helpedDistressedThisNpc = true;
+                    else if (b.SuppliesDays < 0.75f && a.SuppliesDays >= 2.1f && a.Traits.Altruism >= 0.55f
+                             && ApplyNpcAidAction(a, new NpcAidOrder("share_food", b.Id, "分出口粮应急")))
+                        helpedDistressedThisNpc = true;
+                }
+
+                if ((!hasClue || exchangedClueThisNpc) && (!canTeachInsight || taughtInsightThisNpc) && (!canOfferMutualAid || helpedDistressedThisNpc))
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// 持续伤病困境演化 + 真实突发意外（摔伤刮伤流血、废墟压困、急性惊恐僵直与医院自救）
+    /// </summary>
+    private void StepAfflictionsAndAccidents(float dtSec)
+    {
+        float hospX = Layout.HospitalPoint.X;
+        float hospZ = Layout.HospitalPoint.Z;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive) continue;
+
+            // 1. 持续流血失血结算（未及时止血将流血致死！）
+            if (a.IsBleeding)
+            {
+                // 自己坚持走到医院 22m 内可自行取医疗包止血
+                float hdx = a.X - hospX;
+                float hdz = a.Z - hospZ;
+                if (hdx * hdx + hdz * hdz <= 22f * 22f)
+                {
+                    a.IsBleeding = false;
+                    a.BleedingSeverity = 0f;
+                    a.Health = MathF.Min(1f, a.Health + 0.16f);
+                    a.PushMemory(ElapsedSimHours, "撑到市中心医院自行找到急救包完成止血包扎！", 0.90f);
+                }
+                else if (a.ActiveMedicalProtection >= 0.45f)
+                {
+                    // 持有自制医疗防护工具可应急自救止血
+                    a.IsBleeding = false;
+                    a.BleedingSeverity = 0f;
+                    a.Health = MathF.Min(1f, a.Health + 0.12f);
+                    a.PushMemory(ElapsedSimHours, $"紧急使用自制【{a.EquippedTool!.Name}】自行止血脱险！", 0.90f);
+                }
+                else
+                {
+                    float bleedDps = 0.008f + Math.Clamp(a.BleedingSeverity, 0.2f, 1.0f) * 0.011f;
+                    a.Health -= bleedDps * dtSec;
+                    a.Panic = Math.Clamp(a.Panic + 0.04f * dtSec, 0f, 1f);
+                    if (a.Health <= 0f)
+                    {
+                        a.Health = 0f;
+                        a.CurrentAction = ActionType.Dead;
+                        a.CauseOfDeath = DeathCause.UntreatedBleeding;
+                        a.PushMemory(ElapsedSimHours, "意外负伤后持续流血且未能获得及时救治，失血过多身亡", 1.0f);
+                        continue;
+                    }
+                }
+            }
+
+            // 2. 废墟/障碍受困结算（无法独立行走并持续微掉血，久困后强韧者有微弱概率挣脱）
+            if (a.IsTrapped)
+            {
+                a.TrappedTimerSec += dtSec;
+                a.Health -= 0.0045f * dtSec;
+                a.Panic = Math.Clamp(a.Panic + 0.05f * dtSec, 0f, 1f);
+                if (a.Health <= 0f)
+                {
+                    a.Health = 0f;
+                    a.CurrentAction = ActionType.Dead;
+                    a.CauseOfDeath = DeathCause.DelayedRescue;
+                    a.PushMemory(ElapsedSimHours, "被废墟重物压困迟迟无人施救，最终体力耗尽遇难", 1.0f);
+                    continue;
+                }
+                if (a.TrappedTimerSec > 75f && a.Traits.Resilience >= 0.72f && _rng.NextDouble() < 0.06 * dtSec)
+                {
+                    a.IsTrapped = false;
+                    a.TrappedTimerSec = 0f;
+                    a.PushMemory(ElapsedSimHours, "耗尽全力独自推开碎石勉强爬出困境！", 0.88f);
+                }
+            }
+
+            // 3. 急性创伤惊恐僵直倒计时
+            if (a.IsShockFrozen)
+            {
+                a.ShockFrozenTimerSec -= dtSec;
+                if (a.ShockFrozenTimerSec <= 0f)
+                {
+                    a.IsShockFrozen = false;
+                    a.ShockFrozenTimerSec = 0f;
+                }
+            }
+        }
+
+        // 每 5.5 秒抽检一次突发意外事件（保持真实频率，不会满城全员同时流血）
+        _afflictionTimerSec += dtSec;
+        if (_afflictionTimerSec < 5.5f) return;
+        _afflictionTimerSec = 0f;
+
+        int bleedingCount = 0, trappedCount = 0;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            if (Agents[i].IsAlive && Agents[i].IsBleeding) bleedingCount++;
+            if (Agents[i].IsAlive && Agents[i].IsTrapped) trappedCount++;
+        }
+
+        int maxBleed = Math.Max(3, Agents.Count / 8);
+        int maxTrap = Math.Max(2, Agents.Count / 16);
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.VehicleId != null) continue;
+
+            float hazard = Grid.SampleHazardAt(a.X, a.Z);
+            // A) 意外刮伤/摔伤流血（逃跑高恐慌踩踏、或刚在灾害中受创血量下降）
+            if (!a.IsBleeding && bleedingCount < maxBleed)
+            {
+                bool risky = (a.Health < 0.78f) || (hazard > 0.24f) || (a.Panic > 0.65f && a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate);
+                if (risky && _rng.NextDouble() < (a.Health < 0.78f ? 0.045 : 0.018))
+                {
+                    string cause = hazard > 0.24f ? "躲避险情时被飞溅玻璃/碎石划伤" : "惊慌奔逃中摔倒划破动脉";
+                    InflictBleeding(a, severity: 0.45f + (float)_rng.NextDouble() * 0.40f, cause);
+                    bleedingCount++;
+                }
+            }
+
+            // B) 灾期高危区碎石压困
+            if (!a.IsTrapped && trappedCount < maxTrap && RemainingCountdownHours <= 0f && hazard > 0.42f && a.Health < 0.85f && _rng.NextDouble() < 0.016)
+            {
+                InflictTrapped(a, "附近建筑物碎裂倒塌压住双腿");
+                trappedCount++;
+            }
+
+            // C) 急性恐慌崩溃僵直
+            if (!a.IsShockFrozen && !a.IsTrapped && a.Panic > 0.88f && a.Traits.Resilience < 0.48f && _rng.NextDouble() < 0.03)
+            {
+                a.IsShockFrozen = true;
+                a.ShockFrozenTimerSec = 14f;
+                a.PushMemory(ElapsedSimHours, "目睹惨烈灾情陷入急性惊恐僵直，急需同伴安抚拉一把！", 0.85f);
+                PushWorldFeedEvent(
+                    WorldFeedKind.Conflict,
+                    "sos_help",
+                    $"😱 崩溃僵直：{a.Occupation}{a.Name} 过度惊恐呆立原地，急需同伴安抚带离！",
+                    a.Id, a.X, a.Z);
+            }
+        }
+    }
+
+    public void InflictBleeding(NPCAgent npc, float severity, string reason)
+    {
+        if (!npc.IsAlive || npc.IsBleeding) return;
+        npc.IsBleeding = true;
+        npc.BleedingSeverity = Math.Clamp(severity, 0.25f, 1.0f);
+        npc.Panic = Math.Clamp(npc.Panic + 0.25f, 0f, 1f);
+        npc.PushMemory(ElapsedSimHours, $"[意外流血] {reason}，伤口持续流血急需医生或急救包止血！", 0.94f);
+        PushWorldFeedEvent(
+            WorldFeedKind.Conflict,
+            "medic_heart",
+            $"🩸 意外流血：{npc.Occupation}{npc.Name} {reason}，持续掉血急需止血救治！",
+            npc.Id, npc.X, npc.Z);
+    }
+
+    public void InflictTrapped(NPCAgent npc, string reason)
+    {
+        if (!npc.IsAlive || npc.IsTrapped) return;
+        npc.IsTrapped = true;
+        npc.TrappedTimerSec = 0f;
+        npc.Panic = Math.Clamp(npc.Panic + 0.35f, 0f, 1f);
+        npc.PushMemory(ElapsedSimHours, $"[压困求救] {reason}，动弹不得急需同伴拉出脱困！", 0.96f);
+        PushWorldFeedEvent(
+            WorldFeedKind.Conflict,
+            "sos_help",
+            $"🪨 受困求救：{npc.Occupation}{npc.Name} {reason}，动弹不得急需施救！",
+            npc.Id, npc.X, npc.Z);
+    }
+
+    /// <summary>
+    /// 统一互助施救与危难呼救落地入口（严格遵守「第一原则：先保自己活下去，余力之下再救更多人」！）
+    /// </summary>
+    public bool ApplyNpcAidAction(NPCAgent actor, NpcAidOrder order)
+    {
+        if (!actor.IsAlive) return false;
+        string act = (order.ActionType ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(act)) return false;
+
+        // 1) 陷入危难时的主动呼救（beg_help）
+        if (act is "beg_help" or "beg_food" or "sos")
+        {
+            if (ElapsedSimHours - actor.LastDistressCallSimHour < 0.8f) return false;
+            actor.LastDistressCallSimHour = ElapsedSimHours;
+            DistressCallsThisRun++;
+            string need = actor.HasAnyDistress ? actor.GetCompactDistressTag() : "物资短缺求援";
+            string note = string.IsNullOrWhiteSpace(order.Note) ? $"急需援助({need})" : order.Note.Trim();
+            actor.PushMemory(ElapsedSimHours, $"向全城发出危难呼救：{note}", 0.88f);
+            PushWorldFeedEvent(
+                WorldFeedKind.Milestone,
+                "sos_help",
+                $"🆘 危难求助：{actor.Occupation}{actor.Name} [{need}] —「{note}」",
+                actor.Id, actor.X, actor.Z);
+            return true;
+        }
+
+        // 查找施救对象（若未填 targetId 但需要自救止血则支持自救）
+        NPCAgent? target = (order.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive)
+            ? Agents[tid]
+            : null;
+
+        if (act == "heal")
+        {
+            // 允许流血者靠医院/医疗工具自救，或有余力的同伴为伤员止血治疗
+            if (target == null || target.Id == actor.Id)
+            {
+                if (!actor.IsBleeding && actor.InfectionState != HealthInfectionState.Infected) return false;
+                if (actor.Role != AgentRole.Doctor && actor.ActiveMedicalProtection < 0.25f) return false;
+                actor.IsBleeding = false;
+                actor.BleedingSeverity = 0f;
+                actor.Health = MathF.Min(1f, actor.Health + 0.18f);
+                if (actor.InfectionState == HealthInfectionState.Infected)
+                    actor.InfectionState = HealthInfectionState.Recovered;
+                actor.PushMemory(ElapsedSimHours, "凭借医疗技能/药具成功完成自救止血！", 0.90f);
+                return true;
+            }
+
+            // 第一原则保护：自己重伤濒危或被困时无法顾及他人
+            if (actor.Health < 0.40f || actor.IsTrapped) return false;
+            if (!target.IsBleeding && target.Health >= 0.88f && target.InfectionState != HealthInfectionState.Infected) return false;
+
+            bool isMedic = actor.Role == AgentRole.Doctor || actor.ActiveMedicalProtection >= 0.30f;
+            float healAmt = isMedic ? 0.32f : 0.18f;
+            bool stoppedBleed = target.IsBleeding;
+            bool curedInf = isMedic && target.InfectionState == HealthInfectionState.Infected;
+
+            target.IsBleeding = false;
+            target.BleedingSeverity = 0f;
+            target.Health = MathF.Min(1.0f, target.Health + healAmt);
+            if (curedInf) target.InfectionState = HealthInfectionState.Recovered;
+
+            RecordAidBond(actor, target, stoppedBleed ? "紧急止血包扎" : (curedInf ? "给药压制感染" : "紧急包扎救治"), "medic_heart", "🩹 急救止血");
+            return true;
+        }
+
+        if (target == null || target.Id == actor.Id) return false;
+
+        if (act == "share_food")
+        {
+            // 严格遵守生存第一原则：先留够自己活命的口粮，绝不把自己饿死！
+            float giveAmt = 0f;
+            if (actor.IsKol && actor.FactionSupplies >= 2.0f)
+            {
+                giveAmt = 1.1f;
+                actor.FactionSupplies -= giveAmt;
+            }
+            else if (actor.SuppliesDays >= 1.60f)
+            {
+                giveAmt = MathF.Min(1.05f, actor.SuppliesDays - 0.95f);
+                actor.SuppliesDays -= giveAmt;
+            }
+            if (giveAmt <= 0.20f) return false;
+
+            target.SuppliesDays += giveAmt;
+            target.Panic = MathF.Max(0f, target.Panic - 0.18f);
+            RecordAidBond(actor, target, $"分出 {giveAmt:F1} 天口粮救命", "ally_shake", "🍞 分粮互助");
+            return true;
+        }
+
+        if (act == "rescue")
+        {
+            if (actor.Health < 0.45f || actor.IsTrapped || !target.IsTrapped) return false;
+            target.IsTrapped = false;
+            target.TrappedTimerSec = 0f;
+            target.Health = MathF.Min(1f, target.Health + 0.08f);
+            target.Panic = MathF.Max(0f, target.Panic - 0.22f);
+            RecordAidBond(actor, target, "合力推开废墟拉出脱困", "salute_rally", "🛟 废墟施救");
+            return true;
+        }
+
+        if (act == "calm")
+        {
+            if (actor.Health < 0.40f || (!target.IsShockFrozen && target.Panic < 0.60f)) return false;
+            target.IsShockFrozen = false;
+            target.ShockFrozenTimerSec = 0f;
+            target.Panic = MathF.Max(0.15f, target.Panic - 0.40f);
+            RecordAidBond(actor, target, "安抚稳住惊恐心神", "medic_heart", "💚 心理安抚");
+            return true;
+        }
+
+        if (act == "share_tool")
+        {
+            if (actor.EquippedTool == null || actor.EquippedTool.Durability < 0.30f || target.EquippedTool != null) return false;
+            target.EquippedTool = actor.EquippedTool.CloneForFollower();
+            RecordAidBond(actor, target, $"共享防护工具【{actor.EquippedTool.Name}】", "craft_idea", "🛠️ 工具援手");
+            return true;
+        }
+
+        return false;
+    }
+
+    private void RecordAidBond(NPCAgent helper, NPCAgent recipient, string actionDesc, string stickerId, string feedPrefix)
+    {
+        helper.TimesHelpedOthers++;
+        recipient.TimesRescued++;
+        recipient.LastSavedByNpcId = helper.Id;
+        MutualAidSavesThisRun++;
+
+        helper.PushMemory(ElapsedSimHours, $"在保住自身前提下对 {recipient.Occupation}{recipient.Name} {actionDesc}", 0.88f);
+        recipient.PushMemory(ElapsedSimHours, $"[救命之恩] 危难之际获 {helper.Occupation}{helper.Name} {actionDesc}，铭记于心！", 0.95f);
+
+        if (MutualAidSavesThisRun <= 10)
+            RecordTimelineStep("互助施救", $"{helper.Occupation}{helper.Name}对{recipient.Occupation}{recipient.Name}{actionDesc}");
+
+        PushWorldFeedEvent(
+            WorldFeedKind.Alliance,
+            stickerId,
+            $"{feedPrefix}：{helper.Occupation}{helper.Name} 为 {recipient.Occupation}{recipient.Name} {actionDesc}！",
+            helper.Id, helper.X, helper.Z);
     }
 
     private void OnNpcActionChanged(NPCAgent npc)
@@ -2223,6 +2566,8 @@ public sealed class SimulationEngine
                     victim.Health = MathF.Max(0.10f, victim.Health - 0.08f);
                     looter.PushMemory(ElapsedSimHours, $"趁乱从 {victim.Occupation}{victim.Name} 手中强抢了 {stolen:F1} 天口粮！", 0.86f);
                     victim.PushMemory(ElapsedSimHours, $"遭 {looter.Occupation}{looter.Name} 趁乱暴力抢走 {stolen:F1} 天口粮！", 0.90f);
+                    if (_rng.NextDouble() < 0.45 && !victim.IsBleeding)
+                        InflictBleeding(victim, 0.45f, $"遭 {looter.Name} 暴力抢粮推搡割伤");
                     PushWorldFeedEvent(
                         WorldFeedKind.Conflict,
                         "knife_betray",

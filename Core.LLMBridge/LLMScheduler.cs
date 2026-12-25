@@ -446,6 +446,13 @@ public sealed class LLMScheduler : IDisposable
                 SuppliesDays = src.SuppliesDays,
                 Health = src.Health,
                 Panic = src.Panic,
+                IsBleeding = src.IsBleeding,
+                BleedingSeverity = src.BleedingSeverity,
+                IsTrapped = src.IsTrapped,
+                IsShockFrozen = src.IsShockFrozen,
+                InfectionState = src.InfectionState,
+                TimesHelpedOthers = src.TimesHelpedOthers,
+                TimesRescued = src.TimesRescued,
                 DisasterConfidence = src.DisasterConfidence,
                 CurrentAction = src.CurrentAction,
                 InSafeZone = src.InSafeZone,
@@ -856,12 +863,28 @@ public sealed class LLMScheduler : IDisposable
             .ToList();
         foreach (var sp in specialists) TryAddPeer(sp);
 
+        // 3. 周边处于危急困境（流血/被困/极度缺粮/感染/僵直）的存活同伴（最多 2 位，供有余力的 AI 自主决定救还是不救！）
+        var distressPeers = engine.Agents
+            .Where(a => a.Id != me.Id && a.HasAnyDistress)
+            .OrderBy(a => (a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z))
+            .Take(2)
+            .Select(a => (object)new
+            {
+                id = a.Id,
+                name = a.Name,
+                job = a.Occupation,
+                need = a.GetCompactDistressTag(),
+                dist = MathF.Round(MathF.Sqrt((a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z)), 0)
+            })
+            .ToList();
+
         return new
         {
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
             landmarks = $"北山(0,{layout.SafeZoneZ:F0}) 资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
-            knownPeers = peers
+            knownPeers = peers,
+            nearbyDistress = distressPeers.Count > 0 ? distressPeers : null
         };
     }
 
@@ -928,6 +951,41 @@ public sealed class LLMScheduler : IDisposable
                 && agents[studentId].IsAlive)
             {
                 engine.ApplyKnowledgeTeaching(npc, agents[studentId], item.Directive.StudyInsight, viaFaceToFace: false);
+            }
+
+            // 0.15 AI 自主互助施救或陷入危难时的求助行动（严格遵循“先保自己活下去，余力再救更多人”）
+            if (item.Directive.AidOrder is NpcAidOrder aidOrder)
+            {
+                bool isBeg = aidOrder.ActionType is "beg_help" or "beg_food" or "sos";
+                if (isBeg)
+                {
+                    if (engine.ApplyNpcAidAction(npc, aidOrder))
+                        QueuePotentialHelperForDistressCall(engine, npc);
+                }
+                else
+                {
+                    // 若目标同伴在 32m 内直接现场施救；若较远且未指定其他路线则先令其朝伤员赶去（到达 18m 内面对面自动完成施救）
+                    bool closeEnough = aidOrder.TargetNpcId == null || aidOrder.TargetNpcId == npc.Id;
+                    if (!closeEnough && aidOrder.TargetNpcId is int tid && tid >= 0 && tid < agents.Count && agents[tid].IsAlive)
+                    {
+                        float dx = agents[tid].X - npc.X;
+                        float dz = agents[tid].Z - npc.Z;
+                        closeEnough = (dx * dx + dz * dz) <= 32f * 32f;
+                        if (!closeEnough && item.Directive.MovePlan == null)
+                        {
+                            npc.MovePlan = new AutonomousMovePlan
+                            {
+                                Mode = MoveMode.GotoNpc,
+                                TargetNpcId = tid,
+                                Style = RouteStyle.ShortcutOffroad,
+                                Reason = "赶往施救同伴"
+                            };
+                        }
+                    }
+
+                    if (closeEnough)
+                        engine.ApplyNpcAidAction(npc, aidOrder);
+                }
             }
 
             // 0.2 线索公开分享与自主灾前危机化解尝试（异步由本地 LLM 客观裁决推进！）
@@ -1508,15 +1566,18 @@ public sealed class LLMScheduler : IDisposable
         }
         if (queued >= 3) return;
 
-        // 3. 危机插队：脚下着火或断粮的灵魂优先重新思考自救
+        // 3. 危机插队：脚下着火、流血、被困或断粮的灵魂优先重新思考自救（求助/就医/抢粮）
         for (int i = 0; i < count && queued < 3; i++)
         {
             var a = agents[i];
             if (!a.IsAlive) continue;
             float hazard = engine.Grid.SampleHazardAt(a.X, a.Z);
-            if (hazard > 0.16f || a.SuppliesDays < 0.65f)
+            if (hazard > 0.16f || a.SuppliesDays < 0.65f || a.IsBleeding || a.IsTrapped)
             {
-                if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, hazard > 0.16f ? "身陷火海/险境自主决策" : "面临断粮自主决策", _clockSec))
+                string reason = a.IsTrapped ? "被困废墟急需呼救"
+                    : a.IsBleeding ? "意外流血急需止血求助"
+                    : (hazard > 0.16f ? "身陷火海/险境自主决策" : "面临断粮自主决策");
+                if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, reason, _clockSec))
                     queued++;
             }
         }
@@ -1532,6 +1593,43 @@ public sealed class LLMScheduler : IDisposable
             if (!a.IsAlive) continue;
             if (Gate.Enqueue(a.Id, a.IsKol ? TriggerPriority.P1_KeyRole : TriggerPriority.P2_EventCitizen, "独立人格持续思考", _clockSec))
                 queued++;
+        }
+    }
+
+    /// <summary>
+    /// 当遇险 NPC 发出呼救（beg_help）时，通知最近 1 位自身安全有余力的同伴（流血时优先通知医护），由对方 AI 自己决定施救还是冷漠自保
+    /// </summary>
+    private void QueuePotentialHelperForDistressCall(SimulationEngine engine, NPCAgent caller)
+    {
+        var agents = engine.Agents;
+        NPCAgent? best = null;
+        float bestScore = float.MaxValue;
+
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            if (!a.IsAlive || a.Id == caller.Id || a.IsBleeding || a.IsTrapped || a.Health < 0.55f) continue;
+            float dx = a.X - caller.X;
+            float dz = a.Z - caller.Z;
+            float dist = MathF.Sqrt(dx * dx + dz * dz);
+            // 伤员流血/感染时优先通知较近的医生/护士，断粮时优先通知余粮充裕者
+            float roleBonus = (caller.IsBleeding || caller.InfectionState == HealthInfectionState.Infected) && a.Role == AgentRole.Doctor
+                ? -110f
+                : (caller.SuppliesDays < 0.85f && a.SuppliesDays >= 2.0f ? -60f : 0f);
+            float score = dist + roleBonus;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = a;
+            }
+        }
+
+        if (best != null && Gate.Enqueue(best.Id, TriggerPriority.P1_KeyRole, $"听见{caller.Name}危难呼救决定是否施救", _clockSec))
+        {
+            best.PushMemory(
+                engine.ElapsedSimHours,
+                $"听见附近 {caller.Occupation}{caller.Name} 发出紧急呼救({caller.GetCompactDistressTag()})，权衡自身安危后决定是否施救",
+                0.86f);
         }
     }
 

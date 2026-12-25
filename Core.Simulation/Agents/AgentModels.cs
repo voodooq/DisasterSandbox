@@ -42,7 +42,8 @@ public enum DeathCause
     AlienStrike,
     WarBombing,
     Starvation,
-    DynamicAnomaly
+    DynamicAnomaly,
+    UntreatedBleeding
 }
 
 /// <summary>
@@ -128,6 +129,14 @@ public readonly record struct AIDiplomacyOrder(
     int TargetKolId,
     string Reason);
 
+/// <summary>
+/// AI 自主发起的互助施救或危难求助指令（先保自己活下去，余力之下决定是否救人）
+/// </summary>
+public readonly record struct NpcAidOrder(
+    string ActionType, // heal / share_food / rescue / calm / share_tool / beg_help
+    int? TargetNpcId,
+    string Note);
+
 public sealed class LLMDirective
 {
     public float ActiveUntilHour { get; init; }
@@ -185,6 +194,10 @@ public sealed class LLMDirective
     /// 现役 KOL 主动选择卸任解散团队、回归单打独斗
     /// </summary>
     public bool WantStepDownKol { get; init; }
+    /// <summary>
+    /// AI 自主决定的互助施救或陷入危难时的求助动作
+    /// </summary>
+    public NpcAidOrder? AidOrder { get; init; }
 }
 
 public sealed class NPCAgent
@@ -247,6 +260,33 @@ public sealed class NPCAgent
     // 瘟疫 SEIR 状态
     public HealthInfectionState InfectionState { get; set; } = HealthInfectionState.Susceptible;
     public float InfectionTimerHours { get; set; }
+
+    // 突发意外困境与互助施救状态（流血持续掉血 / 废墟受困 / 急性惊恐僵直 / 施救与受助记录）
+    public bool IsBleeding { get; set; }
+    public float BleedingSeverity { get; set; } // [0.2, 1.0] 决定持续流血速率
+    public bool IsTrapped { get; set; }
+    public float TrappedTimerSec { get; set; }
+    public bool IsShockFrozen { get; set; }
+    public float ShockFrozenTimerSec { get; set; }
+    public int TimesHelpedOthers { get; set; }
+    public int TimesRescued { get; set; }
+    public int? LastSavedByNpcId { get; set; }
+    public float LastDistressCallSimHour { get; set; } = -99f;
+
+    public bool HasAnyDistress =>
+        IsAlive && (IsBleeding || IsTrapped || IsShockFrozen || InfectionState == HealthInfectionState.Infected || SuppliesDays < 0.85f || Health < 0.45f);
+
+    public string GetCompactDistressTag()
+    {
+        var tags = new List<string>(3);
+        if (IsTrapped) tags.Add("被困求救");
+        if (IsBleeding) tags.Add("流血掉血");
+        if (InfectionState == HealthInfectionState.Infected) tags.Add("感染急需药");
+        if (SuppliesDays < 0.85f) tags.Add("极度缺粮");
+        if (IsShockFrozen) tags.Add("惊恐僵直");
+        if (tags.Count == 0 && Health < 0.45f) tags.Add("重伤垂危");
+        return string.Join("/", tags.Take(2));
+    }
 
     // 僵尸转化状态
     public bool IsBitten { get; set; }

@@ -450,6 +450,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 myClues = npc.KnownClues.Count > 0 ? npc.KnownClues.TakeLast(3).ToArray() : null,
                 foodDays = MathF.Round(npc.SuppliesDays, 1),
                 hp = MathF.Round(npc.Health, 2),
+                myAfflictions = npc.HasAnyDistress ? npc.GetCompactDistressTag() : null,
                 safe = npc.InSafeZone,
                 action = npc.CurrentAction.ToString(),
                 mem = mems.Length > 0 ? mems : null
@@ -504,14 +505,13 @@ public sealed class DualTrackLLMClient : IDisposable
             }, CompactJsonOptions);
 
             const string singleSysPrompt =
-                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你须结合自身job、traits、空间坐标、myClues私有线索、myInsights学习心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主分析决定生存策略、行走路线与行动！\n" +
-                "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；你们也可以自主决定是否通过交互推举出KOL带队共度难关，或者完全不建派各自单打独斗、三两互助、撤离、囤粮或抢粮，系统绝不强求出现KOL！严格仅输出单个纯JSON对象。\n" +
-                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单打独斗或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-                "2)灾前解谜与线索交流(可选):若你掌握myClues愿分享给全城则填shareClue;若你决定采取实质举措尝试破解灾难难题(如调研/配药/造装置/和平外交谈判/联合专家合作)则填crisisAction:{approach(<=32字具体方案),partnerNpcId(协作伙伴id,无则省略)}。\n" +
-                "3)资料馆自主选学与传授(可选):若archiveIndex非空,可按自身职业挑1卷填studyCaseId(如\"C1\")并设movePlan去library借阅;若me.readingCase非空,须结合职业视角提炼<=28字个人感悟写studyInsight(消化后原文立即卸下不占内存);若me.myInsights非空,可自主选填teachNpcId(knownPeers中某id)将心得传授给同伴。\n" +
-                "4)交互共决KOL或单打独斗(均可选):若认为值得有人带队且愿牵头,可填becomeKol:true+doctrineName+manifesto发起公开倡议(仅在获得同伴交互响应支持后才会真正成团,无人响应则不成团);若你在交流中认可leaderCandidates或某位同行值得带领大家,可填endorseNpcId:对方id推举或响应他带队;若偏好单打独斗则都不填!现役KOL若想解散队伍回归单干可填stepDownKol:true。\n" +
-                "5)其他自由选择(可选):diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时解读图中图形/波形/局部异常细节)。\n" +
-                "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"老周是疾控专家还发现了线索,推举他带队更稳妥\",\"speech\":\"@周明 你最懂毒理,我支持你牵头带大家共度难关!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"endorseNpcId\":7,\"replyToId\":7,\"sticker\":\"salute_rally\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"road_orderly\",\"reason\":\"找专家汇合\"}}";
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！你须结合job、traits、空间坐标、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，完全自主推理决定！\n" +
+                "重要机制：灾前齐心拼凑线索、找专家合作(配药/造装置/外交谈判等)有机会彻底避免灾难；也可单打独斗、交互推举KOL带队、互助救人或抢夺自保，系统绝不强求！严格仅输出单个纯JSON对象。\n" +
+                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+                "2)互助施救、求助或抢夺(可选):当自身缺粮/流血/被困时,你可按性格选aidAction:{type:\"beg_help\",note:\"<=16字求助\"}向同伴求援(流血可去hospital),极端利己绝望者也可选LootSupplies强抢;当你自身安全有余力且见spatial.nearbyDistress有人流血/被困/缺粮/崩溃时,可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}施以援手(或冷漠自保)!\n" +
+                "3)灾前解谜与资料馆选学传授(可选):shareClue;crisisAction:{approach(<=32字),partnerNpcId};若archiveIndex非空可挑1卷填studyCaseId(如\"C1\")去library借阅;若me.readingCase非空须写<=28字个人感悟studyInsight(读后即卸卷);若me.myInsights非空可填teachNpcId传授心得。\n" +
+                "4)交互共决KOL或单打独斗(均可选):becomeKol:true+doctrineName+manifesto(发起公开倡议,获同伴交互响应才成团);endorseNpcId(推举或响应leaderCandidates/专家带队);stepDownKol:true(KOL卸任单干);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote(仅附图时解读图中细节)。\n" +
+                "输出格式示例:{\"id\":3,\"persona\":\"冷静热心但讲究自保底线\",\"monologue\":\"我余粮充足且没受伤,附近7号动脉流血必须赶紧止血\",\"speech\":\"@王梅 坚持住别动，我这就过来给你包扎止血！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"medic_heart\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"shortcut_offroad\",\"reason\":\"急奔救伤员\"},\"aidAction\":{\"type\":\"heal\",\"targetId\":7,\"note\":\"现场压迫止血\"}}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -1521,6 +1521,24 @@ public sealed class DualTrackLLMClient : IDisposable
 
             bool wantStepDownKol = item.TryGetProperty("stepDownKol", out var sdEl) && sdEl.ValueKind == JsonValueKind.True;
 
+            // 解析 AI 自主互助施救 / 危难求助动作（aidAction）
+            NpcAidOrder? aidOrder = null;
+            if (item.TryGetProperty("aidAction", out var aidEl) && aidEl.ValueKind == JsonValueKind.Object)
+            {
+                string aType = aidEl.TryGetProperty("type", out var atEl) && atEl.ValueKind == JsonValueKind.String
+                    ? (atEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+                    : string.Empty;
+                if (!string.IsNullOrWhiteSpace(aType) && aType != "none")
+                {
+                    int? aTarget = TryGetInt(aidEl, "targetId", out int tid) && tid >= 0 ? tid : null;
+                    string aNote = aidEl.TryGetProperty("note", out var anEl) && anEl.ValueKind == JsonValueKind.String
+                        ? (anEl.GetString() ?? string.Empty).Trim()
+                        : string.Empty;
+                    if (aNote.Length > 28) aNote = aNote[..28];
+                    aidOrder = new NpcAidOrder(aType, aTarget, aNote);
+                }
+            }
+
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1548,7 +1566,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 StudyInsight = studyInsight,
                 TeachTargetNpcId = teachTargetNpcId,
                 EndorseLeaderNpcId = endorseLeaderNpcId,
-                WantStepDownKol = wantStepDownKol
+                WantStepDownKol = wantStepDownKol,
+                AidOrder = aidOrder
             };
     }
 

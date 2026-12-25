@@ -2216,7 +2216,7 @@ public partial class MainSandboxController : Node3D
 			leftSb.AppendLine("");
 		}
 		leftSb.AppendLine($"【宏观与死因归因】安全区存活: {report.SafeZoneSurvivors}人 | 峰值死锁路: {report.PeakRoadDeadlockPercent:F1}% | 弃车: {report.AbandonedVehicles}辆");
-		leftSb.AppendLine($"【权谋与发明】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 断粮叛逃:{report.TotalStarvationDefections} | 自制工具:{report.TotalToolsCrafted}件(生效{report.TotalToolSaves}次)");
+		leftSb.AppendLine($"【权谋与互助】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 叛逃:{report.TotalStarvationDefections} | ❤️互助救人:{report.TotalMutualAidSaves}次 | 🛠️工具:{report.TotalToolsCrafted}件(效{report.TotalToolSaves}次)");
 		if (report.NotableInventions.Count > 0)
 		{
 			leftSb.AppendLine("— 代表性自发武器/工具发明 —");
@@ -2685,6 +2685,11 @@ public partial class MainSandboxController : Node3D
 
 			// 使用 BBCode 清晰分层分色展示完整档案（高对比易扫读，零密麻视觉疲劳）
 			var bb = new StringBuilder(512);
+			if (n.HasAnyDistress)
+				bb.AppendLine($"[color=#FCA5A5]🚨 危急困境：{EscapeBbcode(n.GetCompactDistressTag())}[/color]");
+			if (n.TimesHelpedOthers > 0 || n.TimesRescued > 0)
+				bb.AppendLine($"[color=#6EE7B7]❤️ 互助记录：施救同伴 {n.TimesHelpedOthers} 次 · 获救 {n.TimesRescued} 次[/color]");
+
 			string personaTxt = !string.IsNullOrWhiteSpace(n.PersonaBio)
 				? EscapeBbcode(n.PersonaBio)
 				: "等待 AI 大脑首次流式唤醒...";
