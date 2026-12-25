@@ -422,6 +422,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.test.outputs.release_tag }}
         shell: bash
         run: |
@@ -462,11 +463,11 @@ jobs:
           3. macOS 版跨轮老兵与资料馆存档自动保存于 `~/Library/Application Support/Godot/app_userdata/3D AI Disaster Sandbox/`。
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --clobber
-            gh release edit "$TAG" --notes-file release_notes.md
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file release_notes.md
           else
-            gh release create "$TAG" release-files/* \
+            gh release create "$TAG" release-files/* -R "$REPO" \
               --title "3D AI Disaster Sandbox $TAG (Windows + macOS 单机版)" \
               --notes-file release_notes.md
           fi
