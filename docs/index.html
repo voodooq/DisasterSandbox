@@ -1,0 +1,2440 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3D AI Disaster Sandbox — 零干预全员独立 AI 人格灾难演化沙盒</title>
+  <meta name="description" content="基于纯 C# 0.213ms 物理模拟内核、单人真 SSE 流式本地/云端多模态大模型与 Godot 4 (.NET) 3D 表现层构建的零干预全员独立 AI 人格社会灾难演化沙盒。">
+  <meta name="theme-color" content="#070B14">
+  <meta property="og:title" content="3D AI Disaster Sandbox — 全员独立 AI 人格灾难演化沙盒">
+  <meta property="og:description" content="50 位独立 AI 灵魂在无限随机灾难中自主求生：自建防空洞、四向逃离、交互共决 KOL、伤病互助、灾前解谜与跨世老兵传承。">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B1324'/%3E%3Cpath d='M16 5L26 10.5V21.5L16 27L6 21.5V10.5L16 5Z' fill='none' stroke='%2338BDF8' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23F59E0B'/%3E%3C/svg%3E">
+  <style>
+    /* ==========================================================================
+       1. 语义 Design Tokens（严格遵循 WCAG AA >= 4.5:1 双主题独立校验）
+       ========================================================================== */
+    :root {
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
+
+      /* 暗色战术观测台主题（默认） */
+      --bg-canvas: #070B14;
+      --bg-surface: #0E1626;
+      --bg-elevated: #141F35;
+      --bg-code: #09101D;
+      --bg-glass: rgba(10, 16, 30, 0.82);
+
+      --text-primary: #F1F5F9;     /* > 15:1 on #070B14 */
+      --text-secondary: #C0CFE2;   /* > 10:1 on #0E1626 */
+      --text-muted: #8FA3BF;       /* > 5.7:1 on #0E1626 */
+
+      --border-subtle: rgba(148, 163, 184, 0.18);
+      --border-strong: rgba(148, 163, 184, 0.34);
+      --border-accent: rgba(56, 189, 248, 0.45);
+
+      --accent-cyan: #38BDF8;
+      --accent-cyan-bg: rgba(56, 189, 248, 0.14);
+      --accent-cyan-fg: #7DD3FC;
+
+      --accent-amber: #F59E0B;
+      --accent-amber-bg: rgba(245, 158, 11, 0.15);
+      --accent-amber-fg: #FCD34D;
+
+      --accent-emerald: #10B981;
+      --accent-emerald-bg: rgba(16, 185, 129, 0.15);
+      --accent-emerald-fg: #6EE7B7;
+
+      --accent-rose: #F43F5E;
+      --accent-rose-bg: rgba(244, 63, 94, 0.15);
+      --accent-rose-fg: #FDA4AF;
+
+      --accent-violet: #A78BFA;
+      --accent-violet-bg: rgba(167, 139, 250, 0.15);
+
+      --btn-primary-bg: #0EA5E9;
+      --btn-primary-hover: #38BDF8;
+      --btn-primary-fg: #04111E;
+
+      --shadow-card: 0 12px 32px rgba(2, 6, 16, 0.45);
+      --shadow-elevated: 0 20px 50px rgba(2, 6, 16, 0.65);
+      --grid-line: rgba(56, 189, 248, 0.06);
+
+      --radius-sm: 8px;
+      --radius-md: 14px;
+      --radius-lg: 20px;
+
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 24px;
+      --space-6: 32px;
+      --space-7: 48px;
+      --space-8: 72px;
+
+      --dur-fast: 150ms;
+      --dur-normal: 240ms;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+      --nav-height: 68px;
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #F8FAFC;
+      --bg-surface: #FFFFFF;
+      --bg-elevated: #EFF4FA;
+      --bg-code: #0F172A;
+      --bg-glass: rgba(248, 250, 252, 0.88);
+
+      --text-primary: #0F172A;     /* > 15:1 on #FFFFFF */
+      --text-secondary: #334155;   /* > 9.5:1 on #FFFFFF */
+      --text-muted: #475569;       /* > 6.8:1 on #FFFFFF */
+
+      --border-subtle: rgba(15, 23, 42, 0.12);
+      --border-strong: rgba(15, 23, 42, 0.24);
+      --border-accent: rgba(2, 132, 199, 0.40);
+
+      --accent-cyan: #0284C7;
+      --accent-cyan-bg: rgba(2, 132, 199, 0.10);
+      --accent-cyan-fg: #0369A1;
+
+      --accent-amber: #B45309;
+      --accent-amber-bg: rgba(217, 119, 6, 0.12);
+      --accent-amber-fg: #92400E;
+
+      --accent-emerald: #047857;
+      --accent-emerald-bg: rgba(5, 150, 105, 0.12);
+      --accent-emerald-fg: #065F46;
+
+      --accent-rose: #BE123C;
+      --accent-rose-bg: rgba(225, 29, 72, 0.10);
+      --accent-rose-fg: #9F1239;
+
+      --accent-violet: #6D28D9;
+      --accent-violet-bg: rgba(109, 40, 217, 0.10);
+
+      --btn-primary-bg: #0284C7;
+      --btn-primary-hover: #0369A1;
+      --btn-primary-fg: #FFFFFF;
+
+      --shadow-card: 0 8px 24px rgba(15, 23, 42, 0.06);
+      --shadow-elevated: 0 18px 42px rgba(15, 23, 42, 0.12);
+      --grid-line: rgba(2, 132, 199, 0.06);
+    }
+
+    /* ==========================================================================
+       2. 基础复位、无障碍焦点环与排版规范
+       ========================================================================== */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: calc(var(--nav-height) + 16px);
+      font-size: 16px;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      line-height: 1.65;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 48px 48px;
+      background-position: top center;
+    }
+
+    /* 全局可见焦点环（WCAG 2.2 AA） */
+    :focus-visible {
+      outline: 2px solid var(--accent-cyan);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .skip-link {
+      position: fixed;
+      top: -100px;
+      left: 16px;
+      z-index: 1200;
+      padding: 12px 18px;
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
+      font-weight: 600;
+      text-decoration: none;
+      border-radius: var(--radius-sm);
+      transition: top var(--dur-fast) var(--ease-out);
+    }
+
+    .skip-link:focus {
+      top: 12px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    h1, h2, h3, h4 {
+      margin: 0;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+
+    p {
+      margin: 0;
+      max-width: 65ch;
+      color: var(--text-secondary);
+    }
+
+    a {
+      color: inherit;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    .tabular {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    @media (min-width: 768px) {
+      .container { padding: 0 32px; }
+    }
+
+    /* 统一 SVG 图标规范 */
+    .icon {
+      width: 20px;
+      height: 20px;
+      flex-shrink: 0;
+      display: inline-block;
+      vertical-align: middle;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon-sm { width: 16px; height: 16px; }
+    .icon-lg { width: 24px; height: 24px; }
+
+    /* ==========================================================================
+       3. 顶部毛玻璃导航栏与移动端无障碍抽屉
+       ========================================================================== */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      height: var(--nav-height);
+      background: var(--bg-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .nav-inner {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 1rem;
+      min-height: 44px;
+      color: var(--text-primary);
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--accent-cyan-bg);
+      border: 1px solid var(--border-accent);
+      display: grid;
+      place-items: center;
+      color: var(--accent-cyan);
+    }
+
+    .brand-sub {
+      display: none;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    @media (min-width: 1024px) {
+      .brand-sub { display: inline; }
+    }
+
+    .nav-links {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    @media (min-width: 900px) {
+      .nav-links { display: flex; }
+    }
+
+    .nav-links a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      font-size: 0.92rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+      text-decoration: none;
+      transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text-primary);
+      background-color: var(--bg-elevated);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .icon-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      display: grid;
+      place-items: center;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-elevated);
+      border-color: var(--border-accent);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 44px;
+      padding: 0 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.94rem;
+      text-decoration: none;
+      border: 1px solid transparent;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    }
+
+    .btn-primary {
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
+    }
+
+    .btn-primary:hover {
+      background: var(--btn-primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-elevated);
+      border-color: var(--accent-cyan);
+    }
+
+    .btn-nav-gh {
+      display: none;
+    }
+
+    @media (min-width: 560px) {
+      .btn-nav-gh { display: inline-flex; }
+    }
+
+    .mobile-menu-btn {
+      display: grid;
+    }
+
+    @media (min-width: 900px) {
+      .mobile-menu-btn { display: none; }
+    }
+
+    .mobile-drawer {
+      display: none;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 12px 20px 20px;
+    }
+
+    .mobile-drawer.open {
+      display: block;
+    }
+
+    .mobile-drawer a {
+      display: flex;
+      align-items: center;
+      min-height: 46px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      text-decoration: none;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .mobile-drawer a:hover {
+      background: var(--bg-elevated);
+    }
+
+    /* ==========================================================================
+       4. Hero 首屏 + 交互式迷你推演遥测台
+       ========================================================================== */
+    .hero {
+      position: relative;
+      padding: 48px 0 64px;
+      overflow: clip;
+    }
+
+    @media (min-width: 1024px) {
+      .hero { padding: 72px 0 88px; }
+    }
+
+    .hero-glow {
+      position: absolute;
+      inset: -140px 0 auto;
+      height: 520px;
+      pointer-events: none;
+      background:
+        radial-gradient(620px 280px at 22% 18%, rgba(56, 189, 248, 0.14), transparent 72%),
+        radial-gradient(540px 260px at 80% 24%, rgba(245, 158, 11, 0.11), transparent 72%);
+      z-index: -1;
+    }
+
+    [data-theme="light"] .hero-glow {
+      opacity: 0.45;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 36px;
+      align-items: center;
+    }
+
+    @media (min-width: 1024px) {
+      .hero-grid {
+        grid-template-columns: 1.04fr 0.96fr;
+        gap: 48px;
+      }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--accent-cyan-bg);
+      border: 1px solid var(--border-accent);
+      color: var(--accent-cyan-fg);
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 18px;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent-emerald);
+      box-shadow: 0 0 0 4px var(--accent-emerald-bg);
+    }
+
+    .hero h1 {
+      font-size: clamp(2rem, 4.2vw, 3.35rem);
+      font-weight: 800;
+      margin-bottom: 18px;
+      color: var(--text-primary);
+    }
+
+    .hero h1 .highlight {
+      color: var(--accent-cyan);
+    }
+
+    .hero-lead {
+      font-size: 1.06rem;
+      margin-bottom: 26px;
+      color: var(--text-secondary);
+    }
+
+    .hero-ctas {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 30px;
+    }
+
+    .metrics-strip {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    @media (min-width: 600px) {
+      .metrics-strip { grid-template-columns: repeat(4, 1fr); }
+    }
+
+    .metric-pill {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .metric-pill .val {
+      display: block;
+      font-size: 1.18rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 2px;
+    }
+
+    .metric-pill .lbl {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    /* 右侧实时遥测演示台 */
+    .telemetry-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-elevated);
+      overflow: hidden;
+    }
+
+    .telemetry-head {
+      padding: 14px 18px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .telemetry-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.88rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .telemetry-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mini-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 0.8rem;
+      font-weight: 600;
+      transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+
+    .mini-btn:hover {
+      border-color: var(--accent-cyan);
+      background: var(--bg-elevated);
+    }
+
+    .scenario-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 14px 18px 0;
+    }
+
+    .scenario-tab {
+      min-height: 38px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 0.82rem;
+      font-weight: 600;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+
+    .scenario-tab:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .scenario-tab[aria-selected="true"] {
+      background: var(--accent-cyan-bg);
+      border-color: var(--accent-cyan);
+      color: var(--accent-cyan-fg);
+    }
+
+    .telemetry-body {
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .sector-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+    }
+
+    @media (max-width: 480px) {
+      .sector-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+
+    .sector-box {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      text-align: center;
+    }
+
+    .sector-dir {
+      display: block;
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .sector-val {
+      display: block;
+      font-size: 0.86rem;
+      font-weight: 700;
+    }
+
+    .risk-high { color: var(--accent-rose-fg); }
+    .risk-mid  { color: var(--accent-amber-fg); }
+    .risk-safe { color: var(--accent-emerald-fg); }
+
+    .stream-box {
+      padding: 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      min-height: 156px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .agent-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.84rem;
+    }
+
+    .agent-name {
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .agent-badge {
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: var(--accent-amber-bg);
+      color: var(--accent-amber-fg);
+    }
+
+    .stream-thought {
+      font-size: 0.86rem;
+      color: var(--text-muted);
+      border-left: 2px solid var(--accent-cyan);
+      padding-left: 10px;
+    }
+
+    .stream-speech {
+      font-size: 0.94rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .stream-action {
+      margin-top: auto;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 6px;
+    }
+
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+
+    .tag-chip.ok {
+      border-color: var(--accent-emerald);
+      color: var(--accent-emerald-fg);
+      background: var(--accent-emerald-bg);
+    }
+
+    .tag-chip.warn {
+      border-color: var(--accent-amber);
+      color: var(--accent-amber-fg);
+      background: var(--accent-amber-bg);
+    }
+
+    /* ==========================================================================
+       5. 通用 Section 与 Bento 特色网格
+       ========================================================================== */
+    .section {
+      padding: 64px 0;
+    }
+
+    @media (min-width: 1024px) {
+      .section { padding: 84px 0; }
+    }
+
+    .section-head {
+      margin-bottom: 36px;
+      max-width: 680px;
+    }
+
+    .section-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent-cyan-fg);
+      margin-bottom: 10px;
+    }
+
+    .section-head h2 {
+      font-size: clamp(1.6rem, 3vw, 2.35rem);
+      font-weight: 800;
+      margin-bottom: 12px;
+    }
+
+    .bento-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 18px;
+    }
+
+    @media (min-width: 768px) {
+      .bento-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (min-width: 1024px) {
+      .bento-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+
+    .feature-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color var(--dur-normal) var(--ease-out), background-color var(--dur-normal) var(--ease-out);
+    }
+
+    .feature-card:hover {
+      border-color: var(--border-accent);
+    }
+
+    .feature-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      border: 1px solid transparent;
+    }
+
+    .fi-cyan    { background: var(--accent-cyan-bg); color: var(--accent-cyan-fg); border-color: var(--border-accent); }
+    .fi-amber   { background: var(--accent-amber-bg); color: var(--accent-amber-fg); border-color: rgba(245, 158, 11, 0.35); }
+    .fi-emerald { background: var(--accent-emerald-bg); color: var(--accent-emerald-fg); border-color: rgba(16, 185, 129, 0.35); }
+    .fi-rose    { background: var(--accent-rose-bg); color: var(--accent-rose-fg); border-color: rgba(244, 63, 94, 0.35); }
+    .fi-violet  { background: var(--accent-violet-bg); color: var(--accent-violet); border-color: rgba(167, 139, 250, 0.35); }
+
+    .feature-card h3 {
+      font-size: 1.12rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .feature-card p {
+      font-size: 0.94rem;
+      color: var(--text-secondary);
+    }
+
+    .feature-points {
+      list-style: none;
+      margin: 4px 0 0;
+      padding: 12px 0 0;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .feature-points li {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .feature-points li::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      margin-top: 8px;
+      border-radius: 50%;
+      background: var(--accent-cyan);
+      flex-shrink: 0;
+    }
+
+    /* ==========================================================================
+       6. 实机运行画廊 + 无障碍灯箱（16:9 固定比防 CLS）
+       ========================================================================== */
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 20px;
+    }
+
+    @media (min-width: 768px) {
+      .gallery-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .shot-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      transition: border-color var(--dur-normal) ease;
+    }
+
+    .shot-card:hover {
+      border-color: var(--border-accent);
+    }
+
+    .shot-trigger {
+      position: relative;
+      display: block;
+      width: 100%;
+      padding: 0;
+      border: 0;
+      background: var(--bg-elevated);
+      aspect-ratio: 16 / 9;
+      overflow: hidden;
+      text-align: left;
+    }
+
+    .shot-trigger img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: transform 320ms var(--ease-out);
+    }
+
+    .shot-trigger:hover img {
+      transform: scale(1.02);
+    }
+
+    .shot-zoom-badge {
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: rgba(7, 11, 20, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.20);
+      color: #F8FAFC;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+
+    .shot-caption {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .shot-caption h3 {
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .shot-caption p {
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+
+    /* 灯箱 Modal */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(4, 7, 15, 0.88);
+      backdrop-filter: blur(8px);
+    }
+
+    .lightbox.open {
+      display: flex;
+    }
+
+    .lightbox-panel {
+      width: 100%;
+      max-width: 1120px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow-elevated);
+    }
+
+    .lightbox-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .lightbox-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .lightbox-img-wrap {
+      background: #04070F;
+      aspect-ratio: 16 / 9;
+      max-height: 70vh;
+      width: 100%;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+
+    .lightbox-img-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    .lightbox-foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .lightbox-desc {
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+      max-width: 68ch;
+    }
+
+    .lightbox-nav {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* ==========================================================================
+       7. 技术架构图 + 性能压测数据面板
+       ========================================================================== */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 24px;
+    }
+
+    @media (min-width: 1024px) {
+      .arch-grid { grid-template-columns: 1.15fr 0.85fr; }
+    }
+
+    .panel-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .arch-layers {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 16px;
+    }
+
+    .arch-layer {
+      padding: 16px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-left: 4px solid var(--accent-cyan);
+    }
+
+    .arch-layer.layer-llm { border-left-color: var(--accent-amber); }
+    .arch-layer.layer-3d  { border-left-color: var(--accent-emerald); }
+
+    .arch-layer-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .arch-layer-name {
+      font-family: var(--font-mono);
+      font-size: 0.94rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .arch-layer-tag {
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+    }
+
+    .arch-layer p {
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+
+    .bench-list {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      margin-top: 18px;
+    }
+
+    .bench-row-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.88rem;
+      margin-bottom: 6px;
+    }
+
+    .bench-row-head span:first-child {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .bench-row-head .tabular {
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent-cyan);
+    }
+
+    .bar-fill.emerald { background: var(--accent-emerald); }
+    .bar-fill.amber   { background: var(--accent-amber); }
+
+    .bench-note {
+      margin-top: 18px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-emerald-bg);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      font-size: 0.85rem;
+      color: var(--accent-emerald-fg);
+    }
+
+    /* ==========================================================================
+       8. 快速上手与 Cloudflare Pages 部署选项卡
+       ========================================================================== */
+    .guide-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+
+    .guide-tab {
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 0.9rem;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    }
+
+    .guide-tab:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .guide-tab[aria-selected="true"] {
+      background: var(--accent-cyan-bg);
+      border-color: var(--accent-cyan);
+      color: var(--accent-cyan-fg);
+    }
+
+    .guide-panel {
+      display: none;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .guide-panel.active {
+      display: block;
+    }
+
+    .guide-panel h3 {
+      font-size: 1.15rem;
+      margin-bottom: 8px;
+    }
+
+    .guide-panel > p {
+      font-size: 0.94rem;
+      margin-bottom: 18px;
+    }
+
+    .code-wrap {
+      position: relative;
+      border-radius: var(--radius-sm);
+      background: var(--bg-code);
+      border: 1px solid var(--border-strong);
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      font-size: 0.78rem;
+      color: #94A3B8;
+      font-family: var(--font-mono);
+    }
+
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(15, 23, 42, 0.8);
+      color: #E2E8F0;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+
+    .copy-btn:hover {
+      border-color: #38BDF8;
+      color: #FFFFFF;
+    }
+
+    pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      line-height: 1.6;
+      color: #E2E8F0;
+    }
+
+    .step-list {
+      margin: 0;
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      color: var(--text-secondary);
+      font-size: 0.93rem;
+    }
+
+    .step-list strong {
+      color: var(--text-primary);
+    }
+
+    .inline-code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      overflow-wrap: anywhere;
+    }
+
+    /* ==========================================================================
+       9. 页脚与状态 Toast
+       ========================================================================== */
+    .site-footer {
+      margin-top: 32px;
+      padding: 36px 0 48px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .footer-links a {
+      text-decoration: none;
+      color: var(--text-secondary);
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .footer-links a:hover {
+      color: var(--accent-cyan-fg);
+      text-decoration: underline;
+    }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 1100;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--accent-emerald);
+      color: var(--text-primary);
+      font-size: 0.88rem;
+      font-weight: 600;
+      box-shadow: var(--shadow-elevated);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity var(--dur-normal) ease, transform var(--dur-normal) var(--ease-out);
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* 严格尊重减少动态效果偏好 */
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">跳至主要内容</a>
+
+  <!-- 顶部导航栏 -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="3D AI Disaster Sandbox 返回顶部">
+        <span class="brand-mark" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24">
+            <path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"/>
+            <circle cx="12" cy="12" r="2.6"/>
+          </svg>
+        </span>
+        <span>3D AI Disaster Sandbox</span>
+        <span class="brand-sub">OPEN SOURCE</span>
+      </a>
+
+      <nav aria-label="主导航">
+        <ul class="nav-links">
+          <li><a href="#features">核心特性</a></li>
+          <li><a href="#gallery">实机画廊</a></li>
+          <li><a href="#architecture">架构与性能</a></li>
+          <li><a href="#quickstart">快速上手</a></li>
+          <li><a href="#deploy">Cloudflare 部署</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="themeToggle" type="button" class="icon-btn" aria-label="切换明暗主题" title="切换暗色/亮色模式">
+          <svg id="themeIconDark" class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <svg id="themeIconLight" class="icon" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+
+        <a class="btn btn-primary btn-nav-gh" href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/>
+          </svg>
+          <span>GitHub 源码</span>
+        </a>
+
+        <button id="mobileMenuBtn" type="button" class="icon-btn mobile-menu-btn" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="mobileDrawer" class="mobile-drawer" role="region" aria-label="移动端导航">
+      <a href="#features">核心特性</a>
+      <a href="#gallery">实机画廊</a>
+      <a href="#architecture">架构与性能</a>
+      <a href="#quickstart">快速上手</a>
+      <a href="#deploy">Cloudflare 部署</a>
+      <a href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">访问 GitHub 仓库</a>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero 首屏 -->
+    <section id="top" class="hero">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>零玩家干预 · 纯 AI 独立人格社会演化实验</span>
+          </div>
+          <h1>
+            当重大灾难降临，<br>
+            <span class="highlight">50 位独立 AI 灵魂</span>如何活到最后？
+          </h1>
+          <p class="hero-lead">
+            <strong>3D AI Disaster Sandbox</strong> 是一款融合 <strong>纯 C# 毫秒级物理模拟内核</strong>、<strong>单人真 SSE 流式本地/云端多模态大模型</strong> 与 <strong>Godot 4 (.NET) 3D 城市场景</strong> 的开源社会灾难沙盒。没有预设脚本，没有玩家干预——自建防空洞、四向突围、抱团推举 KOL、抢粮或施救、甚至灾前联手化解危机，全部由 AI 自主推理演化。
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="#quickstart">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>立即克隆运行</span>
+            </a>
+            <a class="btn btn-secondary" href="#gallery">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>
+              <span>浏览实机画面</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              <span>前往 GitHub</span>
+            </a>
+          </div>
+
+          <div class="metrics-strip" aria-label="核心技术实测指标">
+            <div class="metric-pill">
+              <span class="val tabular">0.213 ms</span>
+              <span class="lbl">千人物理单步耗时</span>
+            </div>
+            <div class="metric-pill">
+              <span class="val tabular">81 / 81</span>
+              <span class="lbl">xUnit 自动化测试通过</span>
+            </div>
+            <div class="metric-pill">
+              <span class="val tabular">1v1 SSE</span>
+              <span class="lbl">单人流式独立决策</span>
+            </div>
+            <div class="metric-pill">
+              <span class="val tabular">0 干预</span>
+              <span class="lbl">玩家仅作纯粹观察者</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧交互式实时推演遥测台 -->
+        <aside class="telemetry-card" aria-label="独立 AI 社会演化模拟遥测演示">
+          <div class="telemetry-head">
+            <div class="telemetry-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span>AI 独立演化实时遥测示例</span>
+            </div>
+            <div class="telemetry-controls">
+              <button id="simPlayToggle" type="button" class="mini-btn" aria-pressed="false">
+                <svg id="simPauseIcon" class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                <svg id="simPlayIcon" class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true" style="display:none"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span id="simToggleLabel">暂停轮播</span>
+              </button>
+              <button id="simNextBtn" type="button" class="mini-btn">
+                <span>下一条决策</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="scenario-tabs" role="tablist" aria-label="切换随机灾难演练场景">
+            <button type="button" class="scenario-tab" role="tab" aria-selected="true" data-scenario="acid">沸碱毒渊</button>
+            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="war">战争与城区轰炸</button>
+            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="fire">城市特大火灾</button>
+            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="frost">极寒碱霜裂渊</button>
+          </div>
+
+          <div class="telemetry-body">
+            <div id="sectorGrid" class="sector-grid" aria-label="全城五方位实时灾情"></div>
+
+            <div class="stream-box" aria-live="polite">
+              <div class="agent-meta">
+                <span id="demoAgentName" class="agent-name"></span>
+                <span id="demoAgentDemo" class="agent-badge"></span>
+              </div>
+              <div id="demoThought" class="stream-thought"></div>
+              <div id="demoSpeech" class="stream-speech"></div>
+              <div id="demoTags" class="stream-action"></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 六大核心特性 Bento Grid -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <span>CORE SIMULATION SYSTEMS</span>
+          </span>
+          <h2>不是脚本演出，而是真实的复杂社会涌现</h2>
+          <p>每个系统都围绕物理资源约束与独立大模型推理设计，确保每一次存活、合作、背叛与发明都具备因果逻辑。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="feature-card">
+            <div class="feature-icon fi-cyan" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+            </div>
+            <h3>单人真 SSE 流式灵魂 & 按需局部看图</h3>
+            <p>告别批量调用与同帧刷屏。每次独立唤醒 1 位 NPC，逐字流式吐出内心独白、喊话与自由路径规划，并在遇神秘物证或险情时精准截取 224×224 局部特写供多模态模型研判。</p>
+            <ul class="feature-points">
+              <li>本地 35B 单卡（如 Qwen4-35B-A3B）8K 上下文零溢出</li>
+              <li>支持自由寻人、自由坐标、抄近道或安全绕行</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon fi-emerald" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M3 10.5L12 4l9 6.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5z"/><path d="M9 21v-7h6v7"/></svg>
+            </div>
+            <h3>灵活求生：自建防空洞 × 四向逃离灾区</h3>
+            <p>不再硬编码绑定地图某个固定角落。AI 根据五方位实时灾情自由抉择：消耗粮草与工具就地建造 3D 可见的防空洞/隔离舱并囤粮坚守，或携足量口粮/有油车从南、东、西、北任意无灾出口逃离城市。</p>
+            <ul class="feature-points">
+              <li>掩体拥有容量、公共储粮与真实承灾耐久磨损</li>
+              <li>缺粮断供同样饿死，无人维修防空洞会被强灾打穿</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon fi-rose" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 2c2.5 3.5 5 6.2 5 10a5 5 0 1 1-10 0c0-2.1 1-4.2 2.2-5.8.2 1.7 1.3 2.8 2.8 2.8 0-2.4-.6-4.7 0-7z"/></svg>
+            </div>
+            <h3>无限 AI 原创灾难 × 电影级 3D 气候演出</h3>
+            <p>突破固定 5 种灾难模板：开局可由大模型动态生成全新异变灾难，叠加多核爆发、推进锋面、游走风暴眼、四面缩圈等 7 种动态覆盖范围与局中黑天鹅反转。</p>
+            <ul class="feature-points">
+              <li>体积翻滚云海 Shader、1100 枚 3D 降水流与真实天空雾气</li>
+              <li>高空斜坠陨石弹道、分支闪电、旋转龙卷风与距离衰减震屏</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon fi-amber" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 21s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 11c0 5.5-7 10-7 10z"/></svg>
+            </div>
+            <h3>人口学认知抗性 × 生存第一与伤病互助</h3>
+            <p>每位市民拥有性别、12–76 岁年龄与 4 种体型，真实分化移速、承伤抗性、免疫易感率、口粮代谢与信息采信习惯，并严格映射到 3D 男女分池模型与身高体宽。</p>
+            <ul class="feature-points">
+              <li>意外流血持续掉血、废墟压困、急性恐慌僵直与断粮困境</li>
+              <li>先保己命再余力救人：支持止血、分粮、拉脱废墟或暴力抢夺</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon fi-violet" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.2 10.6L6.8 15.8M13.8 10.6l3.4 5.2M7.5 18h9"/></svg>
+            </div>
+            <h3>交互共决 KOL × 灾前隐藏危机解谜</h3>
+            <p>废除空手自封光杆领袖：公开倡议获同伴响应或获多方推举才成 KOL，支持自由卸任单干与结盟/暗算。同时每局随机生成 3 步保密灾前危机蓝图，齐心合作有机会彻底避免灾难。</p>
+            <ul class="feature-points">
+              <li>三大终局：灾前奇迹化解 / 人类文明幸存 / 灾难一方获胜</li>
+              <li>开放式 AI 自由发明武器与防灾工具，5 维物理效果真实生效</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon fi-cyan" aria-hidden="true">
+              <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            </div>
+            <h3>O(1) 两级索引资料馆 × 跨轮老兵传承</h3>
+            <p>市中心矗立实体「城市抗灾资料馆」。无论跑过多少轮，仅向 AI 发送轻量目录索引，NPC 自主选卷研读、提炼个人心得后立即卸卷，并在街头面对面传授给同伴；幸存老兵保留记忆回归下一轮。</p>
+            <ul class="feature-points">
+              <li>零上下文膨胀的 Agentic RAG 学习闭环</li>
+              <li>跨轮演化分析大屏统计最优自救方式与轮次存活曲线</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 实机画面画廊 -->
+    <section id="gallery" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M8 10h8M8 14h5"/></svg>
+            <span>LIVE SANDBOX SCREENSHOTS</span>
+          </span>
+          <h2>实机运行界面与演化复盘一览</h2>
+          <p>点击任意截图可打开全屏无障碍灯箱细看细节，支持键盘左右方向键切换与 <span class="inline-code">ESC</span> 退出。</p>
+        </div>
+
+        <div class="gallery-grid">
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-shot-index="0" aria-label="放大查看截图：3D 城市俯瞰与市中心抗灾资料馆">
+              <img
+                src="./screenshots/01_city_library_overview.jpg"
+                data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/01_city_library_overview.jpg"
+                alt="3D 城市环岛俯瞰界面，中央矗立城市抗灾资料馆，左侧为零干预实验设定台，底部为实时互动广场"
+                loading="lazy"
+                width="1600"
+                height="900">
+              <span class="shot-zoom-badge" aria-hidden="true">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                <span>放大查看</span>
+              </span>
+            </button>
+            <figcaption class="shot-caption">
+              <h3>零干预 3D 观察台与市中心抗灾资料馆</h3>
+              <p>有机弯曲城市路网、多地形过渡与市中心资料馆地标；开局唤醒数位灵魂后即自主分化出风格迥异的应对主张。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-shot-index="1" aria-label="放大查看截图：AI 自主进馆学习与跨世老兵结盟">
+              <img
+                src="./screenshots/02_ai_archive_learning_and_diplomacy.jpg"
+                data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/02_ai_archive_learning_and_diplomacy.jpg"
+                alt="第 3 轮演化实机画面，右侧透视面板展示 NPC 进馆研读历史案例、与跨世老兵结盟与思考链路"
+                loading="lazy"
+                width="1600"
+                height="900">
+              <span class="shot-zoom-badge" aria-hidden="true">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                <span>放大查看</span>
+              </span>
+            </button>
+            <figcaption class="shot-caption">
+              <h3>自主进馆选读、跨世结盟与深度透视面板</h3>
+              <p>本轮新人走进资料馆分析历史数据并与多世老兵达成情报同盟；底部广场实时同步全城对话、冲突与精确死讯。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-shot-index="2" aria-label="放大查看截图：终局复盘大屏与势力胜负榜">
+              <img
+                src="./screenshots/03_endgame_summary_factions.jpg"
+                data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/03_endgame_summary_factions.jpg"
+                alt="终局复盘总结大屏，展示自发武器工具发明、遇难死因归因、性格象限存活率与最终 KOL 势力胜负榜"
+                loading="lazy"
+                width="1600"
+                height="900">
+              <span class="shot-zoom-badge" aria-hidden="true">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                <span>放大查看</span>
+              </span>
+            </button>
+            <figcaption class="shot-caption">
+              <h3>终局复盘：自制工具战绩、死因与势力胜负</h3>
+              <p>完整统计自建掩体、逃离灾区人数、单干与抱团及四代年龄群体存活率，并一次性揭晓本局保密的灾前危机化解蓝图。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-shot-index="3" aria-label="放大查看截图：幸存者名录与跨轮次记忆代际传承">
+              <img
+                src="./screenshots/04_endgame_survivors_lineage.jpg"
+                data-fallback="https://raw.githubusercontent.com/voodooq/DisasterSandbox/main/docs/screenshots/04_endgame_survivors_lineage.jpg"
+                alt="终局幸存者名录与下一轮老兵记忆传承操作栏，每条幸存者均可点击飞镜头定位"
+                loading="lazy"
+                width="1600"
+                height="900">
+              <span class="shot-zoom-badge" aria-hidden="true">
+                <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                <span>放大查看</span>
+              </span>
+            </button>
+            <figcaption class="shot-caption">
+              <h3>幸存者名录与跨轮次老兵记忆传承</h3>
+              <p>所有幸存者保留性别、年龄、体型、个人心得与生死教训进入下一轮，由全新随机市民补满人口继续演化实验。</p>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 架构与性能压测 -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>MODULAR ARCHITECTURE & BENCHMARKS</span>
+          </span>
+          <h2>三层完全解耦架构，兼顾硬核性能与高智商推理</h2>
+          <p>核心模拟与 AI 调度完全不依赖游戏引擎，既可独立在服务器/命令行做大规模蒙特卡洛压测，也可零拷贝接入 Godot 4 GPU 批量渲染。</p>
+        </div>
+
+        <div class="arch-grid">
+          <div class="panel-card">
+            <h3>三层模块化数据流</h3>
+            <div class="arch-layers">
+              <div class="arch-layer">
+                <div class="arch-layer-head">
+                  <span class="arch-layer-name">Core.Simulation (.NET 8)</span>
+                  <span class="arch-layer-tag">零引擎依赖 · 确定性物理</span>
+                </div>
+                <p>负责有机弯曲路网与 BPR 拥堵、128×128 避火流场、空间哈希网格、人口学抗性与认知、自建防空洞与四向逃离、6 大及无限程序化灾难、两级索引资料馆与老兵代际传承。</p>
+              </div>
+
+              <div class="arch-layer layer-llm">
+                <div class="arch-layer-head">
+                  <span class="arch-layer-name">Core.LLMBridge (.NET 8)</span>
+                  <span class="arch-layer-tag">单人 SSE 流式 · 门控熔断</span>
+                </div>
+                <p>提供 P0/P1/P2 优先级队列 <span class="inline-code">TriggerGate</span>、本地 Ollama / llama-server 与云端 OpenAI 兼容双轨切换、按需局部看图门控、超时静默降级，以及动态灾难与危机蓝图生成器。</p>
+              </div>
+
+              <div class="arch-layer layer-3d">
+                <div class="arch-layer-head">
+                  <span class="arch-layer-name">Engine.Presentation (Godot 4 .NET)</span>
+                  <span class="arch-layer-tag">GPU MultiMesh · 零重叠 HUD</span>
+                </div>
+                <p>自动提取并脚底归一化 Kenney CC0 低模资产（无包自动程序化兜底），实现男女分池人群渲染、3D 自建防空洞穹顶、体积云海/陨石/龙卷风特效与 Deep Slate Tactical Glass 观测台。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3>实测性能与稳定性基准</h3>
+            <div class="bench-list">
+              <div>
+                <div class="bench-row-head">
+                  <span>1,000 NPC + 200 载具单步平均耗时</span>
+                  <span class="tabular">0.213 ms / 步</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="单步耗时仅占 2ms 阈值约 11%" aria-valuenow="11" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar-fill emerald" style="width: 11%"></div>
+                </div>
+              </div>
+
+              <div>
+                <div class="bench-row-head">
+                  <span>连续 3,600 步 P99 尾部延迟</span>
+                  <span class="tabular">0.473 ms (阈值 &lt; 2.0 ms)</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="P99 耗时占阈值 24%" aria-valuenow="24" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar-fill emerald" style="width: 24%"></div>
+                </div>
+              </div>
+
+              <div>
+                <div class="bench-row-head">
+                  <span>60 FPS 单帧时间预算占比（16.6 ms）</span>
+                  <span class="tabular">1.3%</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="占 60 FPS 单帧预算 1.3%" aria-valuenow="4" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar-fill" style="width: 4%"></div>
+                </div>
+              </div>
+
+              <div>
+                <div class="bench-row-head">
+                  <span>单人流式 8K 上下文实测峰值占用</span>
+                  <span class="tabular">~3.2K / 8K (O(1) 恒定)</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="8K 上下文占用约 40%" aria-valuenow="40" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar-fill amber" style="width: 40%"></div>
+                </div>
+              </div>
+
+              <div>
+                <div class="bench-row-head">
+                  <span>100 局蒙特卡洛稳定性 + 自动化测试</span>
+                  <span class="tabular">100/100 零异常 · 81/81 PASS</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="100% 稳定通过" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar-fill emerald" style="width: 100%"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bench-note">
+              全部单测与压测在无 Godot 环境的纯 .NET 8 控制台即可复现；在 8GB 显存本机加载量化 35B MoE 模型亦可稳定进行全员独立 AI 流式推演。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 快速上手 & Cloudflare Pages 部署 -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>QUICK START & CLOUDFLARE PAGES</span>
+          </span>
+          <h2>三分钟启动沙盒，或一键上线本单文件官网</h2>
+          <p>仓库仅托管纯源码、Shader 与截图，不含密钥与第三方大型资产包；未装皮肤包自动使用程序化低模兜底启动。</p>
+        </div>
+
+        <div class="guide-tabs" role="tablist" aria-label="上手与部署指南分类">
+          <button type="button" class="guide-tab" role="tab" aria-selected="true" data-guide="headless" aria-controls="panel-headless" id="tab-headless">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>1. 无头压测与单测</span>
+          </button>
+          <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide="godot" aria-controls="panel-godot" id="tab-godot">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/></svg>
+            <span>2. Godot 4 3D 运行</span>
+          </button>
+          <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide="llm" aria-controls="panel-llm" id="tab-llm">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
+            <span>3. 接入本地/云端大模型</span>
+          </button>
+          <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide="cfpages" aria-controls="panel-cfpages" id="tab-cfpages">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+            <span>4. Cloudflare Pages 部署</span>
+          </button>
+        </div>
+
+        <!-- Tab 1 -->
+        <div id="panel-headless" class="guide-panel active" role="tabpanel" aria-labelledby="tab-headless">
+          <h3>零引擎依赖：克隆即跑 81 项单测与千人性能压测</h3>
+          <p>仅需安装 <span class="inline-code">.NET 8.0 SDK</span>，无需下载 Godot 即可在终端直接体验单局灾难推演、性能 Benchmark 与 50 局蒙特卡洛压测。</p>
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>bash / powershell</span>
+              <button type="button" class="copy-btn" data-copy-target="code-headless">复制命令</button>
+            </div>
+            <pre id="code-headless">git clone https://github.com/voodooq/DisasterSandbox.git
+cd DisasterSandbox
+
+# 1. 运行全部 81 项单元测试
+dotnet test DisasterSandbox.sln -c Release
+
+# 2. 1,000 NPC + 200 载具连续 3,600 步性能 Benchmark
+dotnet run --project Sandbox.HeadlessRunner -c Release -- --benchmark --preset medium --disasters fire
+
+# 3. 复合灾难蒙特卡洛压测
+dotnet run --project Sandbox.HeadlessRunner -c Release -- --disasters war,plague --montecarlo 50 --preset small</pre>
+          </div>
+        </div>
+
+        <!-- Tab 2 -->
+        <div id="panel-godot" class="guide-panel" role="tabpanel" aria-labelledby="tab-godot">
+          <h3>启动 Godot 4 (.NET) 3D 沙盒与可选 Kenney CC0 皮肤包</h3>
+          <p>下载 <strong>Godot Engine 4.x (.NET / C# 版本)</strong>，导入 <span class="inline-code">Engine.Presentation/project.godot</span> 后打开主场景按 <span class="inline-code">F5</span> 即可运行。</p>
+          <ol class="step-list">
+            <li><strong>零资产兜底</strong>：不放任何外部模型也能启动，内置 4 通道拟人低模 Shader 与程序化建筑、载具、防空洞。</li>
+            <li><strong>可选 Low-Poly 视觉升级</strong>：前往 Kenney 官网免费下载 CC0 协议的 <span class="inline-code">Mini Characters 1</span>、<span class="inline-code">Car Kit</span>、<span class="inline-code">City Kit (Commercial &amp; Suburban)</span>，将 <span class="inline-code">.glb</span> 与贴图放入 <span class="inline-code">Engine.Presentation/Assets/Models/</span> 对应子目录即自动生效。</li>
+            <li><strong>全鼠标纯观察控制</strong>：左键按住拖拽平移，左键单击跟拍任意 NPC 透视完整思维与人口学档案，右键拖拽旋转，滚轮无级缩放。</li>
+          </ol>
+        </div>
+
+        <!-- Tab 3 -->
+        <div id="panel-llm" class="guide-panel" role="tabpanel" aria-labelledby="tab-llm">
+          <h3>本地 0 成本高智商大模型 &amp; 云端双轨环境变量接入</h3>
+          <p>默认直连任意 OpenAI 兼容本地推理服务（如 Ollama / llama-server / Strata），也可通过终端环境变量安全接入云端 API（严禁将密钥写入代码）。</p>
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>Windows PowerShell — 本地大模型示例</span>
+              <button type="button" class="copy-btn" data-copy-target="code-llm">复制脚本</button>
+            </div>
+            <pre id="code-llm"># 方式 A：接入本机 Ollama / llama-server（推荐 8K 上下文，0 API 费用）
+$env:LLM_LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
+$env:LLM_LOCAL_MODEL    = "qwen4-35b-a3b-ud-q4_k_xl"
+$env:LLM_LOCAL_TIMEOUT_MS = "90000"
+
+# 方式 B：接入云端 Gemini / OpenAI 兼容端点（可选）
+# $env:GEMINI_API_KEY = "YOUR_API_KEY_HERE"
+
+# 未配任何模型时，左侧面板可直接切至「离线演示(Mock)」零成本试玩！</pre>
+          </div>
+        </div>
+
+        <!-- Tab 4 -->
+        <div id="panel-cfpages" class="guide-panel" role="tabpanel" aria-labelledby="tab-cfpages">
+          <h3 id="deploy">零构建发布至 Cloudflare Pages（支持 Git 联动或单文件直传）</h3>
+          <p>你正在浏览的本页即位于仓库 <span class="inline-code">docs/index.html</span> 的 <strong>零依赖单文件官网</strong>（全部样式、交互脚本与 SVG 矢量图标均已内联，实机截图带本地路径 + GitHub Raw CDN 自动容错回退）。</p>
+          <ol class="step-list">
+            <li><strong>推荐 · GitHub 自动部署到 Cloudflare Pages</strong>：登录 Cloudflare Dashboard → <strong>Workers &amp; Pages</strong> → <strong>Create</strong> → <strong>Pages</strong> → <strong>Connect to Git</strong>，选择 <span class="inline-code">voodooq/DisasterSandbox</span> 仓库。</li>
+            <li><strong>构建配置（全自动免编译）</strong>：Framework preset 选 <span class="inline-code">None</span>，Build command 留空，<strong>Build output directory</strong> 填写 <span class="inline-code">docs</span>，点击 <strong>Save and Deploy</strong>，约 10 秒即可获得全球加速 <span class="inline-code">*.pages.dev</span> 网址！</li>
+            <li><strong>单文件 Direct Upload</strong>：也可直接在 Cloudflare Pages 选择 <strong>Direct Upload</strong>，仅拖拽上传 <span class="inline-code">docs/index.html</span> 这一个单文件（截图会自动经 GitHub Raw CDN 加载），同样秒级上线。</li>
+          </ol>
+          <div class="code-wrap" style="margin-top: 16px;">
+            <div class="code-head">
+              <span>Wrangler CLI 命令行一键部署（可选）</span>
+              <button type="button" class="copy-btn" data-copy-target="code-cf">复制命令</button>
+            </div>
+            <pre id="code-cf">npx wrangler pages deploy ./docs --project-name disaster-sandbox</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 页脚 -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>3D AI Disaster Sandbox</strong> · MIT Open Source License · 基于 Godot Engine 4 (.NET) 与 Kenney CC0 资产体系构建
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/voodooq/DisasterSandbox/blob/main/README.md" target="_blank" rel="noopener noreferrer">完整文档</a>
+        <a href="https://github.com/voodooq/DisasterSandbox/issues" target="_blank" rel="noopener noreferrer">反馈与讨论</a>
+        <a href="#top">返回顶部</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- 无障碍大图灯箱 -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle" aria-hidden="true">
+    <div class="lightbox-panel">
+      <div class="lightbox-bar">
+        <span id="lightboxTitle" class="lightbox-title">实机截图预览</span>
+        <button id="lightboxClose" type="button" class="mini-btn" aria-label="关闭大图预览">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <span>关闭 (ESC)</span>
+        </button>
+      </div>
+      <div class="lightbox-img-wrap">
+        <img id="lightboxImg" src="" alt="">
+      </div>
+      <div class="lightbox-foot">
+        <p id="lightboxDesc" class="lightbox-desc"></p>
+        <div class="lightbox-nav">
+          <button id="lightboxPrev" type="button" class="mini-btn" aria-label="上一张截图">上一张</button>
+          <button id="lightboxNext" type="button" class="mini-btn" aria-label="下一张截图">下一张</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 屏幕阅读器友好提示 -->
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* ----------------------------------------------------------------------
+         1. 暗黑 / 亮色双主题切换与本地记忆
+         ---------------------------------------------------------------------- */
+      const root = document.documentElement;
+      const themeToggle = document.getElementById("themeToggle");
+      const iconDark = document.getElementById("themeIconDark");
+      const iconLight = document.getElementById("themeIconLight");
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        const isDark = theme === "dark";
+        iconDark.style.display = isDark ? "block" : "none";
+        iconLight.style.display = isDark ? "none" : "block";
+        themeToggle.setAttribute("aria-label", isDark ? "切换为亮色科研模式" : "切换为暗色战术模式");
+        try { localStorage.setItem("ds_theme", theme); } catch (_) {}
+      }
+
+      let initTheme = "dark";
+      try {
+        const saved = localStorage.getItem("ds_theme");
+        if (saved === "light" || saved === "dark") initTheme = saved;
+      } catch (_) {}
+      applyTheme(initTheme);
+
+      themeToggle.addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        applyTheme(next);
+      });
+
+      /* ----------------------------------------------------------------------
+         2. 移动端抽屉菜单
+         ---------------------------------------------------------------------- */
+      const mobileMenuBtn = document.getElementById("mobileMenuBtn");
+      const mobileDrawer = document.getElementById("mobileDrawer");
+
+      mobileMenuBtn.addEventListener("click", function () {
+        const open = mobileDrawer.classList.toggle("open");
+        mobileMenuBtn.setAttribute("aria-expanded", String(open));
+      });
+
+      mobileDrawer.querySelectorAll("a").forEach(function (link) {
+        link.addEventListener("click", function () {
+          mobileDrawer.classList.remove("open");
+          mobileMenuBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+
+      /* ----------------------------------------------------------------------
+         3. Hero 交互式「独立 AI 演化实时遥测示例」
+         ---------------------------------------------------------------------- */
+      const SCENARIOS = {
+        acid: {
+          sectors: [
+            { dir: "北山", pct: 84, cls: "risk-high", tag: "高危" },
+            { dir: "南城口", pct: 4, cls: "risk-safe", tag: "安全" },
+            { dir: "东郊", pct: 18, cls: "risk-safe", tag: "低危" },
+            { dir: "西郊", pct: 46, cls: "risk-mid", tag: "中危" },
+            { dir: "中心", pct: 68, cls: "risk-high", tag: "高危" }
+          ],
+          turns: [
+            {
+              agent: "戴建国 · 疾控研究员（第 2 世老兵）",
+              demo: "男 · 48岁(中年) · 匀称 · 抗性100%",
+              thought: "内心推理：北面毒渊浓度已达 84%，死磕北山是死路。我手头有防毒滤芯工具和 3.8 天粮，先就地改造密闭隔离舱并号召周边一起存粮。",
+              speech: "「北山已经被毒雾封死了！我在西区建了密闭防毒舱，带粮和医疗包的都进来合守！」",
+              tags: [
+                { text: "shelterAction: 建密闭防毒舱", tone: "ok" },
+                { text: "库存粮 +1.5天", tone: "" },
+                { text: "抗毒减伤 82%", tone: "ok" }
+              ]
+            },
+            {
+              agent: "林雨桐 · 高中生",
+              demo: "女 · 16岁(少年) · 纤瘦 · 抗灾弱/省粮",
+              thought: "内心推理：我体质抗毒弱但口粮省，现在有 2.4 天干粮，趁南城高速出口危险度只有 4%，立刻沿南向安全支路撤出受灾城市！",
+              speech: "「南城口还完全通畅！有干粮的同学别往北挤了，跟我走南门逃离灾区！」",
+              tags: [
+                { text: "movePlan: 南城出口安全绕行", tone: "ok" },
+                { text: "携粮 2.4天 ≥ 1.2天门槛", tone: "" },
+                { text: "多向逃离灾区", tone: "ok" }
+              ]
+            },
+            {
+              agent: "宋超 · 社区护士",
+              demo: "男 · 29岁(青年) · 健壮 · 移速快/抗灾强",
+              thought: "内心推理：我自身满血且余粮充足，探测到 18 米外张桂英长者腿部割伤持续流血，她抗性弱撑不过半小时，必须先冲过去止血！",
+              speech: "「@张桂英 阿姨别慌别乱动，我带着急救包这就过来给你压迫止血！」",
+              tags: [
+                { text: "aidAction: 现场急救止血", tone: "ok" },
+                { text: "第一原则：先保己命再救人", tone: "" },
+                { text: "抄近道 18m 驰援", tone: "warn" }
+              ]
+            }
+          ]
+        },
+        war: {
+          sectors: [
+            { dir: "北山", pct: 58, cls: "risk-high", tag: "流弹" },
+            { dir: "南城口", pct: 22, cls: "risk-mid", tag: "中危" },
+            { dir: "东郊", pct: 12, cls: "risk-safe", tag: "安全" },
+            { dir: "西郊", pct: 64, cls: "risk-high", tag: "轰炸" },
+            { dir: "中心", pct: 86, cls: "risk-high", tag: "重灾" }
+          ],
+          turns: [
+            {
+              agent: "王知夏 · 结构工程师",
+              demo: "男 · 36岁(中年) · 健壮 · 力量125%",
+              thought: "内心推理：露天跑路太容易中弹，北山也有流弹。我有折叠防爆盾与工程经验，直接加固地铁地下防空洞能容纳 10 人扛住炮火。",
+              speech: "「别在马路上扎堆当靶子！跟我下地铁加固防空洞，工具和工粮我先出！」",
+              tags: [
+                { text: "shelterAction: 建加固防空洞", tone: "ok" },
+                { text: "防爆减伤 85% · 容10人", tone: "ok" },
+                { text: "发起KOL倡议(待同伴响应)", tone: "warn" }
+              ]
+            },
+            {
+              agent: "程德明 · 货车司机",
+              demo: "男 · 44岁(中年) · 敦实 · 抗灾强/慢步",
+              thought: "内心推理：车子虽然容易被炸，但东郊公路目前只有 12% 危险且我油箱还剩 72%，一脚油门冲出东郊边界直接逃离战区最干脆。",
+              speech: "「东郊出口还开着！车上还有 3 个空位，要一起冲出战区的抓紧上车！」",
+              tags: [
+                { text: "乘有油载具冲东郊出口", tone: "ok" },
+                { text: "油箱 72% · 逃离战区", tone: "" }
+              ]
+            }
+          ]
+        },
+        fire: {
+          sectors: [
+            { dir: "北山", pct: 72, cls: "risk-high", tag: "飞火" },
+            { dir: "南城口", pct: 38, cls: "risk-mid", tag: "浓烟" },
+            { dir: "东郊", pct: 88, cls: "risk-high", tag: "火海" },
+            { dir: "西郊", pct: 6, cls: "risk-safe", tag: "安全" },
+            { dir: "中心", pct: 31, cls: "risk-mid", tag: "中危" }
+          ],
+          turns: [
+            {
+              agent: "田涛 · 业委会主任",
+              demo: "男 · 52岁(中年) · 匀称 · 抗性中",
+              thought: "内心推理：刚在抗灾资料馆选读了 [C1] 高存活卷宗，历史显示风向突变会引燃北山。我把心得传给周围同伴，全员转西郊突围！",
+              speech: "「资料馆案例说北山会被飞火烧穿！大家听我心得：带灭火罐转西郊撤！」",
+              tags: [
+                { text: "studyInsight 消化卸卷", tone: "ok" },
+                { text: "街头面对面知识传授", tone: "ok" },
+                { text: "避开北山转西郊出口", tone: "warn" }
+              ]
+            },
+            {
+              agent: "陈秀兰 · 退休阿姨",
+              demo: "女 · 67岁(长者) · 纤瘦 · 慢步/省粮",
+              thought: "内心推理：我腿脚慢跑不赢火势，但平时省粮余粮还有 3.5 天。我愿意分 1 天口粮换隔壁年轻消防员带我进防火堡垒或搭顺风车。",
+              speech: "「小伙子我跑不动了，我带了三天干粮，能顺路拉阿姨进防火掩体吗？」",
+              tags: [
+                { text: "aidAction: 危难求助换互助", tone: "warn" },
+                { text: "人口学特征驱动真实协商", tone: "" }
+              ]
+            }
+          ]
+        },
+        frost: {
+          sectors: [
+            { dir: "北山", pct: 91, cls: "risk-high", tag: "极寒" },
+            { dir: "南城口", pct: 48, cls: "risk-mid", tag: "风雪" },
+            { dir: "东郊", pct: 54, cls: "risk-mid", tag: "结冰" },
+            { dir: "西郊", pct: 42, cls: "risk-mid", tag: "风雪" },
+            { dir: "中心", pct: 60, cls: "risk-high", tag: "失温" }
+          ],
+          turns: [
+            {
+              agent: "赵凯 · 电网调度员",
+              demo: "男 · 33岁(青年) · 匀称 · 抗灾中",
+              thought: "内心推理：我私下掌握了变电站泄压异象线索，刚才和外科医生碰头拼出了第 2 步线索！现在合作修复供热主阀，有望在灾前彻底化解危机！",
+              speech: "「@林医生 线索对上了！只要咱俩在主站重启热循环，全城极寒危机就能解除！」",
+              tags: [
+                { text: "crisisAction: 跨专业联手解谜", tone: "ok" },
+                { text: "破解进度 2/3 -> 3/3", tone: "ok" },
+                { text: "冲击灾前免灾奇迹终局", tone: "warn" }
+              ]
+            },
+            {
+              agent: "韩舒雅 · 健身教练",
+              demo: "女 · 27岁(青年) · 健壮 · 移速快/力大",
+              thought: "内心推理：全城大面积降温，单靠奔跑极耗热量。我趁余粮还有 4 天先建抗寒保温营地，并把多余口粮存进公共粮仓稳住大家。",
+              speech: "「外面太冷耗粮太快！快进我搭的抗寒营地，有余粮的往公仓存一点共度寒潮！」",
+              tags: [
+                { text: "shelterAction: 建抗寒隔热营", tone: "ok" },
+                { text: "掩体耗粮 0.78x · 防失温", tone: "ok" }
+              ]
+            }
+          ]
+        }
+      };
+
+      let activeScenarioKey = "acid";
+      let activeTurnIdx = 0;
+      const prefersReducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      let isAutoPlaying = !prefersReducedMotion;
+      let rotateTimer = null;
+
+      const sectorGrid = document.getElementById("sectorGrid");
+      const demoAgentName = document.getElementById("demoAgentName");
+      const demoAgentDemo = document.getElementById("demoAgentDemo");
+      const demoThought = document.getElementById("demoThought");
+      const demoSpeech = document.getElementById("demoSpeech");
+      const demoTags = document.getElementById("demoTags");
+      const scenarioBtns = document.querySelectorAll(".scenario-tab");
+      const simPlayToggle = document.getElementById("simPlayToggle");
+      const simPauseIcon = document.getElementById("simPauseIcon");
+      const simPlayIcon = document.getElementById("simPlayIcon");
+      const simToggleLabel = document.getElementById("simToggleLabel");
+      const simNextBtn = document.getElementById("simNextBtn");
+
+      function renderTelemetry() {
+        const sc = SCENARIOS[activeScenarioKey];
+        const turn = sc.turns[activeTurnIdx % sc.turns.length];
+
+        sectorGrid.innerHTML = "";
+        sc.sectors.forEach(function (s) {
+          const box = document.createElement("div");
+          box.className = "sector-box";
+          box.innerHTML =
+            '<span class="sector-dir">' + s.dir + "</span>" +
+            '<span class="sector-val tabular ' + s.cls + '">' + s.tag + " " + s.pct + "%</span>";
+          sectorGrid.appendChild(box);
+        });
+
+        demoAgentName.textContent = turn.agent;
+        demoAgentDemo.textContent = turn.demo;
+        demoThought.textContent = turn.thought;
+        demoSpeech.textContent = turn.speech;
+
+        demoTags.innerHTML = "";
+        turn.tags.forEach(function (t) {
+          const chip = document.createElement("span");
+          chip.className = "tag-chip" + (t.tone ? " " + t.tone : "");
+          chip.textContent = t.text;
+          demoTags.appendChild(chip);
+        });
+      }
+
+      function syncPlayButton() {
+        simPlayToggle.setAttribute("aria-pressed", String(!isAutoPlaying));
+        simPauseIcon.style.display = isAutoPlaying ? "block" : "none";
+        simPlayIcon.style.display = isAutoPlaying ? "none" : "block";
+        simToggleLabel.textContent = isAutoPlaying ? "暂停轮播" : "恢复轮播";
+      }
+
+      function restartAutoRotate() {
+        if (rotateTimer) clearInterval(rotateTimer);
+        if (!isAutoPlaying) return;
+        rotateTimer = setInterval(function () {
+          activeTurnIdx = (activeTurnIdx + 1) % SCENARIOS[activeScenarioKey].turns.length;
+          renderTelemetry();
+        }, 6200);
+      }
+
+      scenarioBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeScenarioKey = btn.getAttribute("data-scenario");
+          activeTurnIdx = 0;
+          scenarioBtns.forEach(function (b) {
+            b.setAttribute("aria-selected", String(b === btn));
+          });
+          renderTelemetry();
+          restartAutoRotate();
+        });
+      });
+
+      simPlayToggle.addEventListener("click", function () {
+        isAutoPlaying = !isAutoPlaying;
+        syncPlayButton();
+        restartAutoRotate();
+      });
+
+      simNextBtn.addEventListener("click", function () {
+        activeTurnIdx = (activeTurnIdx + 1) % SCENARIOS[activeScenarioKey].turns.length;
+        renderTelemetry();
+        restartAutoRotate();
+      });
+
+      renderTelemetry();
+      syncPlayButton();
+      restartAutoRotate();
+
+      /* ----------------------------------------------------------------------
+         4. 实机截图双源回退（本地 ./screenshots/ -> GitHub Raw CDN）与无障碍灯箱
+         ---------------------------------------------------------------------- */
+      const SHOTS = [
+        {
+          title: "零干预 3D 观察台与市中心抗灾资料馆",
+          desc: "城市中央环岛矗立暖白蓝金穹顶抗灾资料馆；左侧为零干预实验设定与多模态看图控制，开局觉醒 3 位 AI 便自然分化出三大原创应对主张。"
+        },
+        {
+          title: "AI 自主进馆选读、跨世结盟与右侧滚动透视",
+          desc: "第 3 轮演化实录：新人自主走进资料馆研读历代高存活案例，并与多世老兵达成跨派系情报结盟；底部广场同步全城对话、争斗与精确死讯。"
+        },
+        {
+          title: "终局复盘大屏：自制工具、死因与势力胜负榜",
+          desc: "自动汇总自建防空洞、逃离灾区人数、单干与抱团及四代年龄段存活率对比，同时统计自发发明抗灾工具战绩并揭晓本局保密危机解法。"
+        },
+        {
+          title: "幸存者名录与跨轮次老兵记忆代际传承",
+          desc: "所有幸存者自动封存姓名、性别年龄体型、个人心得与生死教训进入下一轮，点击任意条目可直接飞镜头定位现场。"
+        }
+      ];
+
+      const shotImgs = Array.from(document.querySelectorAll(".shot-trigger img"));
+      shotImgs.forEach(function (img) {
+        img.addEventListener("error", function () {
+          const fb = img.getAttribute("data-fallback");
+          if (fb && img.src !== fb) {
+            img.src = fb;
+          }
+        });
+      });
+
+      const lightbox = document.getElementById("lightbox");
+      const lightboxImg = document.getElementById("lightboxImg");
+      const lightboxTitle = document.getElementById("lightboxTitle");
+      const lightboxDesc = document.getElementById("lightboxDesc");
+      const lightboxClose = document.getElementById("lightboxClose");
+      const lightboxPrev = document.getElementById("lightboxPrev");
+      const lightboxNext = document.getElementById("lightboxNext");
+      let currentShot = 0;
+      let lastTriggerEl = null;
+
+      function updateLightbox(index) {
+        currentShot = (index + SHOTS.length) % SHOTS.length;
+        const srcImg = shotImgs[currentShot];
+        lightboxImg.src = srcImg.currentSrc || srcImg.src;
+        lightboxImg.alt = srcImg.alt;
+        lightboxTitle.textContent = (currentShot + 1) + " / " + SHOTS.length + " · " + SHOTS[currentShot].title;
+        lightboxDesc.textContent = SHOTS[currentShot].desc;
+      }
+
+      function openLightbox(index, triggerEl) {
+        lastTriggerEl = triggerEl;
+        updateLightbox(index);
+        lightbox.classList.add("open");
+        lightbox.setAttribute("aria-hidden", "false");
+        document.body.style.overflow = "hidden";
+        lightboxClose.focus();
+      }
+
+      function closeLightbox() {
+        lightbox.classList.remove("open");
+        lightbox.setAttribute("aria-hidden", "true");
+        document.body.style.overflow = "";
+        if (lastTriggerEl) lastTriggerEl.focus();
+      }
+
+      document.querySelectorAll(".shot-trigger").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          openLightbox(Number(btn.getAttribute("data-shot-index")), btn);
+        });
+      });
+
+      lightboxClose.addEventListener("click", closeLightbox);
+      lightboxPrev.addEventListener("click", function () { updateLightbox(currentShot - 1); });
+      lightboxNext.addEventListener("click", function () { updateLightbox(currentShot + 1); });
+
+      lightbox.addEventListener("click", function (e) {
+        if (e.target === lightbox) closeLightbox();
+      });
+
+      document.addEventListener("keydown", function (e) {
+        if (!lightbox.classList.contains("open")) return;
+        if (e.key === "Escape") closeLightbox();
+        else if (e.key === "ArrowLeft") updateLightbox(currentShot - 1);
+        else if (e.key === "ArrowRight") updateLightbox(currentShot + 1);
+      });
+
+      /* ----------------------------------------------------------------------
+         5. 快速上手 / Cloudflare 部署选项卡与一键复制（无障碍 Toast）
+         ---------------------------------------------------------------------- */
+      const guideTabs = document.querySelectorAll(".guide-tab");
+      const guidePanels = document.querySelectorAll(".guide-panel");
+
+      function activateGuide(key) {
+        guideTabs.forEach(function (t) {
+          const active = t.getAttribute("data-guide") === key;
+          t.setAttribute("aria-selected", String(active));
+        });
+        guidePanels.forEach(function (p) {
+          p.classList.toggle("active", p.id === "panel-" + key);
+        });
+      }
+
+      function bindTablistKeyboard(buttons) {
+        const list = Array.from(buttons);
+        list.forEach(function (btn, idx) {
+          btn.addEventListener("keydown", function (e) {
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+            e.preventDefault();
+            const nextIdx = e.key === "ArrowRight" ? (idx + 1) % list.length : (idx - 1 + list.length) % list.length;
+            list[nextIdx].focus();
+            list[nextIdx].click();
+          });
+        });
+      }
+
+      bindTablistKeyboard(scenarioBtns);
+      bindTablistKeyboard(guideTabs);
+
+      guideTabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          activateGuide(tab.getAttribute("data-guide"));
+        });
+      });
+
+      // 点击导航「Cloudflare 部署」直接切到部署标签页并定位
+      document.querySelectorAll('a[href="#deploy"]').forEach(function (a) {
+        a.addEventListener("click", function (e) {
+          e.preventDefault();
+          activateGuide("cfpages");
+          document.getElementById("quickstart").scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth" });
+        });
+      });
+
+      const toast = document.getElementById("toast");
+      let toastTimer = null;
+
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.add("show");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove("show");
+        }, 2800);
+      }
+
+      document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const targetId = btn.getAttribute("data-copy-target");
+          const codeEl = document.getElementById(targetId);
+          if (!codeEl) return;
+          const text = codeEl.textContent || "";
+
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              showToast("命令已复制到剪贴板");
+            }).catch(function () {
+              fallbackCopy(text);
+            });
+          } else {
+            fallbackCopy(text);
+          }
+        });
+      });
+
+      function fallbackCopy(text) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          showToast("命令已复制到剪贴板");
+        } catch (_) {
+          showToast("复制失败，请手动选中复制");
+        }
+        document.body.removeChild(ta);
+      }
+    })();
+  </script>
+</body>
+</html>
