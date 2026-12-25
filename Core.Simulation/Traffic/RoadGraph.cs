@@ -101,12 +101,14 @@ public sealed class RoadGraph
         float len = MathF.Sqrt((na.X - nb.X) * (na.X - nb.X) + (na.Z - nb.Z) * (na.Z - nb.Z));
         if (len < 1f) return;
 
+        // 统一对齐 Kenney City Kit (Roads) 20m 模块化方格路块（路面 15.6m + 双侧人行道各 2.2m = 20.0m），
+        // 保持各等级道路在车道数、限速与 BPR 通行容量上的真实分层差异
         (int lanesPerDir, float roadWidth, float sidewalkWidth, float freeSpeed, float baseCap) = type switch
         {
-            RoadType.Arterial  => (2, 16.0f, 3.0f, 18.0f, 26f),
-            RoadType.Collector => (1, 10.0f, 2.5f, 12.5f, 14f),
-            RoadType.Rural     => (1,  8.0f, 1.8f,  9.5f, 10f),
-            _                  => (1,  5.5f, 1.2f,  7.5f,  6f)
+            RoadType.Arterial  => (2, 15.6f, 2.2f, 18.0f, 26f),
+            RoadType.Collector => (1, 15.6f, 2.2f, 12.5f, 14f),
+            RoadType.Rural     => (1, 15.6f, 2.2f,  9.5f, 10f),
+            _                  => (1, 12.0f, 1.5f,  7.5f,  6f)
         };
 
         // 容量按路段长度与车道数缩放，符合真实道路车辆容纳密度（设置合理下限确保短弯道段不误判死锁）

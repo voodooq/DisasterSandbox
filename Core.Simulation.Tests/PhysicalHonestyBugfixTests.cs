@@ -53,16 +53,16 @@ public sealed class PhysicalHonestyBugfixTests
         Assert.True(MathF.Sqrt(dx * dx + dz * dz) > 0.1f);
     }
 
-    [Theory]
-    [InlineData("south_gate")]
-    [InlineData("east_suburb")]
-    [InlineData("west_suburb")]
-    public void RegionalExitLandmarks_ShouldReachBeyondEscapeBorderThreshold(string landmark)
+    [Fact]
+    public void HelipadLandmark_ShouldGuideNpcToBoardDedicatedEvacAircraft()
     {
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 4202, maxKols: 3);
         var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
 
         var npc = engine.Agents[0];
+        // 若开局在车内先移出车外，干净测试步行走向停机坪地标
+        if (npc.VehicleId is int vid && vid >= 0 && vid < engine.Vehicles.Count)
+            engine.Vehicles[vid].PassengerIds.Remove(npc.Id);
         npc.VehicleId = null;
         npc.SuppliesDays = 4.0f;
         npc.Health = 1.0f;
@@ -70,24 +70,22 @@ public sealed class PhysicalHonestyBugfixTests
         npc.IsTrapped = false;
         npc.IsShockFrozen = false;
 
-        // 将市民放置在距离对应方向出口约 35m 的城郊外沿，下达 GotoLandmark 出口路线
-        float half = cfg.MapSizeMeters * 0.5f;
-        if (landmark == "south_gate") { npc.X = 0f; npc.Z = half * 0.78f; }
-        else if (landmark == "east_suburb") { npc.X = half * 0.78f; npc.Z = engine.Layout.UrbanCenterZ; }
-        else { npc.X = -half * 0.78f; npc.Z = engine.Layout.UrbanCenterZ; }
+        // 将市民放置在距离城郊停机坪约 45m 处，下达 GotoLandmark("helipad")
+        npc.X = engine.Helipad.X - 45f;
+        npc.Z = engine.Helipad.Z;
 
-        engine.ApplyAiActionDecision(npc, ActionType.Evacuate, landmark, new AutonomousMovePlan
+        engine.ApplyAiActionDecision(npc, ActionType.Evacuate, "helipad", new AutonomousMovePlan
         {
             Mode = MoveMode.GotoLandmark,
-            Landmark = landmark,
+            Landmark = "helipad",
             Style = RouteStyle.RoadOrderly,
-            Reason = "测试跨线逃离"
+            Reason = "前往城郊停机坪登机"
         });
 
-        for (int s = 0; s < 350 && !npc.HasEscapedRegion; s++)
+        for (int s = 0; s < 300 && !npc.IsBoardedEvacAircraft; s++)
             engine.Step(0.1f);
 
-        Assert.True(npc.HasEscapedRegion, $"选择地标 {landmark} 沿路逃离应真正跨过边境判定线逃出城市，当前位置=({npc.X:F1},{npc.Z:F1})");
+        Assert.True(npc.IsBoardedEvacAircraft, $"选择地标 helipad 应准确抵达城郊停机坪并成功登机，当前位置=({npc.X:F1},{npc.Z:F1}) vs 停机坪=({engine.Helipad.X:F1},{engine.Helipad.Z:F1})");
     }
 
     [Fact]
@@ -110,8 +108,13 @@ public sealed class PhysicalHonestyBugfixTests
         float consumed = 5.0f - fed.SuppliesDays;
         Assert.InRange(consumed, 0.75f * expectedMul, 1.35f * expectedMul);
 
-        // 2) 断粮 4.5 模拟小时不会凭空暴毙，仅缓慢衰竭且持续存在生理扣血
+        // 2) 断粮 4.5 模拟小时不会凭空暴毙，仅缓慢衰竭且持续存在生理扣血（隔离至远离超市/医院的中央公园空地，避免路过意外补粮或回血干扰）
         var hungry = engine.Agents[1];
+        hungry.VehicleId = null;
+        hungry.X = engine.Layout.CentralParkCenter.X;
+        hungry.Z = engine.Layout.CentralParkCenter.Z;
+        hungry.CurrentAction = ActionType.LiveNormally;
+        hungry.MovePlan = new Core.Simulation.Crises.AutonomousMovePlan { Mode = Core.Simulation.Crises.MoveMode.Hold };
         hungry.SuppliesDays = 0f;
         hungry.Health = 1.0f;
         hungry.IsBleeding = false;

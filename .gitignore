@@ -42,8 +42,8 @@ secrets.json
 *.pem
 
 # ================================
-# 第三方 3D 模型 / 皮肤包（Kenney CC0 等需用户自行下载）
-# 仅保留目录说明与占位文件，避免仓库臃肿与版权/再分发问题
+# 第三方 3D 模型 / 皮肤包（默认忽略未使用的冗余素材，仅精确白名单纳入项目实际使用的 66 个 Kenney CC0 1.0 核心模型与贴图，仅 ~7.1 MB）
+# 这样 GitHub Actions 打包 Windows & macOS 单机版时开箱即享完整高质感 3D 城市画面！
 # ================================
 Engine.Presentation/Assets/Models/**/*.glb
 Engine.Presentation/Assets/Models/**/*.gltf
@@ -59,7 +59,84 @@ Engine.Presentation/Assets/Models/**/*.png
 Engine.Presentation/Assets/Models/**/*.jpg
 Engine.Presentation/Assets/Models/**/*.jpeg
 Engine.Presentation/Assets/Models/**/*.webp
-Engine.Presentation/Assets/Models/**/Textures/
 !Engine.Presentation/Assets/Models/README.md
 !Engine.Presentation/Assets/Models/**/.gitkeep
+
+# 白名单：5 张 Kenney CC0 公共色板贴图
+!Engine.Presentation/Assets/Models/Cars/Textures/colormap.png
+!Engine.Presentation/Assets/Models/Characters/Textures/colormap.png
+!Engine.Presentation/Assets/Models/CityCommercial/Textures/colormap.png
+!Engine.Presentation/Assets/Models/CitySuburban/Textures/colormap.png
+!Engine.Presentation/Assets/Models/Roads/Textures/colormap.png
+
+# 白名单：4 款载具 (Cars)
+!Engine.Presentation/Assets/Models/Cars/sedan.glb
+!Engine.Presentation/Assets/Models/Cars/van.glb
+!Engine.Presentation/Assets/Models/Cars/firetruck.glb
+!Engine.Presentation/Assets/Models/Cars/suv.glb
+
+# 白名单：15 款拟人角色与丧尸 (Characters)
+!Engine.Presentation/Assets/Models/Characters/character-female-a.glb
+!Engine.Presentation/Assets/Models/Characters/character-female-b.glb
+!Engine.Presentation/Assets/Models/Characters/character-female-c.glb
+!Engine.Presentation/Assets/Models/Characters/character-female-d.glb
+!Engine.Presentation/Assets/Models/Characters/character-female-e.glb
+!Engine.Presentation/Assets/Models/Characters/character-female-f.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-a.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-b.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-c.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-d.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-e.glb
+!Engine.Presentation/Assets/Models/Characters/character-male-f.glb
+!Engine.Presentation/Assets/Models/Characters/character-soldier.glb
+!Engine.Presentation/Assets/Models/Characters/character-worker.glb
+!Engine.Presentation/Assets/Models/Characters/character-zombie.glb
+
+# 白名单：13 款商业与摩天楼建筑 (CityCommercial)
+!Engine.Presentation/Assets/Models/CityCommercial/building-a.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-b.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-c.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-d.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-e.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-f.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-g.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-h.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-skyscraper-a.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-skyscraper-b.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-skyscraper-c.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-skyscraper-d.glb
+!Engine.Presentation/Assets/Models/CityCommercial/building-skyscraper-e.glb
+
+# 白名单：8 款郊区民房 + 2 款树木 (CitySuburban)
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-a.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-b.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-c.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-d.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-e.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-f.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-g.glb
+!Engine.Presentation/Assets/Models/CitySuburban/building-type-h.glb
+!Engine.Presentation/Assets/Models/CitySuburban/tree-large.glb
+!Engine.Presentation/Assets/Models/CitySuburban/tree-small.glb
+
+# 白名单：19 款正交模块化道路瓦片与街道小品 (Roads)
+!Engine.Presentation/Assets/Models/Roads/road-straight.glb
+!Engine.Presentation/Assets/Models/Roads/road-crossing.glb
+!Engine.Presentation/Assets/Models/Roads/road-bend.glb
+!Engine.Presentation/Assets/Models/Roads/road-intersection.glb
+!Engine.Presentation/Assets/Models/Roads/road-crossroad.glb
+!Engine.Presentation/Assets/Models/Roads/road-crossroad-line.glb
+!Engine.Presentation/Assets/Models/Roads/road-end.glb
+!Engine.Presentation/Assets/Models/Roads/road-end-round.glb
+!Engine.Presentation/Assets/Models/Roads/road-square.glb
+!Engine.Presentation/Assets/Models/Roads/road-slant-flat.glb
+!Engine.Presentation/Assets/Models/Roads/traffic-light-hanging.glb
+!Engine.Presentation/Assets/Models/Roads/light-curved.glb
+!Engine.Presentation/Assets/Models/Roads/light-curved-double.glb
+!Engine.Presentation/Assets/Models/Roads/light-square.glb
+!Engine.Presentation/Assets/Models/Roads/electricity-pole-single.glb
+!Engine.Presentation/Assets/Models/Roads/sign-highway.glb
+!Engine.Presentation/Assets/Models/Roads/sign-highway-detailed.glb
+!Engine.Presentation/Assets/Models/Roads/road-sign-warning.glb
+!Engine.Presentation/Assets/Models/Roads/construction-cone.glb
 

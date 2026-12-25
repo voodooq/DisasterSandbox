@@ -4,7 +4,7 @@ using Core.Simulation.Traffic;
 namespace Core.Simulation.World;
 
 /// <summary>
-/// 地理功能分区，由南向北及由内向外自然过渡：中心公园 -> 城市核心 CBD -> 郊区乡村 -> 旷野丘陵 -> 北部山脉与避难高地
+/// 地理功能分区，由南向北及由内向外自然过渡：中心矩形公园 -> 正交城市核心 CBD -> 郊区乡村 -> 旷野丘陵 -> 北部山脉与避难高地
 /// </summary>
 public enum ZoneType : byte
 {
@@ -27,7 +27,7 @@ public enum BuildingKind : byte
 }
 
 /// <summary>
-/// 单栋建筑的统一空间占位记录（驱动核心寻路避障、NPC 住宅/目标点与 3D 表现层严格对齐）
+/// 单栋建筑的统一空间占位记录（按矩形街区网格生成，朝向严格锁定 0°/90°/180°/270° 且距路缘退让 >= 4m）
 /// </summary>
 public readonly record struct BuildingFootprint(
     int Id,
@@ -45,7 +45,7 @@ public readonly record struct BuildingFootprint(
 );
 
 /// <summary>
-/// 树木点位（中心公园、行道树、乡村林带、旷野与北山松林）
+/// 树木点位（中央矩形公园、街区绿化带、郊区林带、旷野与北山松林）
 /// </summary>
 public readonly record struct TreePlacement(
     float X,
@@ -57,14 +57,34 @@ public readonly record struct TreePlacement(
 );
 
 /// <summary>
-/// 有机真实城市空间规划单一数据源（Single Source of Truth）：
-/// - 核心 CBD：中央环岛公园广场 + 四向放射主干道 + 规整商业街区
-/// - 环城外环：16 段平滑椭圆弯曲外环大道
-/// - 郊区乡村：向东/西/南延伸的蜿蜒乡间公路与沿弯道朝向分布的独栋民居
-/// - 北部旷野与山脉：弯曲出城高速咽喉动脉 + 弧形联络道 + S 形蜿蜒盘山公路直通北山避难高地
+/// 正交方格街区制单格道路瓦片（4-bit 邻接位掩码驱动 Kenney City Kit Roads 模块化自动拼路，零重叠零 Z-Fighting）
+/// </summary>
+public readonly record struct OrthogonalRoadTile(
+    int GridX,
+    int GridZ,
+    float CenterX,
+    float CenterZ,
+    byte BitMask,      // N=1 (-Z), E=2 (+X), S=4 (+Z), W=8 (-X)
+    RoadType Type,
+    bool IsCrosswalk,
+    bool IsUrbanCore
+);
+
+/// <summary>
+/// 正交方格街区制城市空间规划单一数据源（Single Source of Truth）：
+/// - 统一网格步长 RoadTileSize = 20m，彻底取消 45° 斜路与八边形折环，全部路口严格落在正交网格中心；
+/// - 包含中央矩形公园广场（城市抗灾资料馆）、东西/南北十字主干道、矩形外环大道、间距 3~4 格（60~80m）的疏朗街区、
+///   笔直向北通往北山安全区的正交通道，以及一条垂直连向东南郊区固定停机坪的专用支路；
+/// - 建筑按矩形街区网格布局，朝向严格锁定 0°/90°/180°/270° 面朝最近街道，外墙距路缘退让 >= 4.0m。
 /// </summary>
 public sealed class CityLayout
 {
+    public const float RoadTileSize = 20.0f;
+    public const byte DirNorth = 1; // -Z
+    public const byte DirEast  = 2; // +X
+    public const byte DirSouth = 4; // +Z
+    public const byte DirWest  = 8; // -X
+
     public float MapSize { get; }
     public float HalfSize { get; }
     public float SafeZoneZ { get; }
@@ -74,7 +94,19 @@ public sealed class CityLayout
     public float BeltwayRadiusZ { get; }
     public float RoundaboutRadius { get; }
 
+    public int CenterGridZ { get; }
+    public int ParkHalfExtentGrid { get; } = 1; // 中央公园占 gx∈[-1..+1], gz∈[centerGz-1..centerGz+1]（60m×60m）
+    public int OuterRingHalfXGrid { get; }
+    public int OuterRingHalfZGrid { get; }
+    public int NorthRingGridZ { get; }
+    public int SouthRingGridZ { get; }
+    public int WildMidGridZ { get; private set; }
+    public int SafeCampGridZ { get; private set; }
+    public float WildMidPlateauY { get; private set; }
+    public float SafeCampPlateauY { get; private set; }
+
     public RoadGraph Roads { get; }
+    public List<OrthogonalRoadTile> RoadTiles { get; } = new();
     public List<BuildingFootprint> Buildings { get; } = new();
     public List<TreePlacement> Trees { get; } = new();
 
@@ -82,11 +114,17 @@ public sealed class CityLayout
     public (float X, float Z) LibraryPoint { get; private set; }
     public (float X, float Z) SupermarketPoint { get; private set; }
     public (float X, float Z) HospitalPoint { get; private set; }
+    /// <summary>
+    /// 城郊平坦空地的固定应急停机坪坐标与拍平地面基准高度（唯一可乘机脱离受灾城市的固定枢纽）
+    /// </summary>
+    public (float X, float Z) HelipadPoint { get; private set; }
+    public float HelipadBaseY { get; private set; }
     public List<(float X, float Z)> SafeZoneCamps { get; } = new();
     public List<(float X, float Z)> ResidentialSidewalkSpawns { get; } = new();
 
     private readonly float _seedPhaseX;
     private readonly float _seedPhaseZ;
+    private readonly Dictionary<(int Gx, int Gz), int> _roadTileLookup = new();
     private const int BuildingGridRes = 32;
     private readonly List<int>[] _buildingBuckets = new List<int>[BuildingGridRes * BuildingGridRes];
 
@@ -94,13 +132,27 @@ public sealed class CityLayout
     {
         MapSize = config.MapSizeMeters;
         HalfSize = MapSize * 0.5f;
-        UrbanCenterZ = HalfSize * 0.16f;
-        RoundaboutRadius = Math.Clamp(MapSize * 0.055f, 38f, 62f);
-        BeltwayRadiusX = HalfSize * 0.54f;
-        BeltwayRadiusZ = HalfSize * 0.42f;
-        WildernessStartZ = UrbanCenterZ - BeltwayRadiusZ - 16f;
-        SafeZoneZ = -HalfSize * 0.64f;
+
+        // 依据地图尺寸计算严格对齐 20m 网格的矩形街区边界（街区间距恒定保持 3~4 格 = 60~80m）
+        CenterGridZ = (int)MathF.Round((HalfSize * 0.14f) / RoadTileSize);
+        UrbanCenterZ = CenterGridZ * RoadTileSize;
         CentralParkCenter = (0f, UrbanCenterZ);
+        RoundaboutRadius = 2.0f * RoadTileSize; // 40m（内环广场大道中心线）
+
+        (OuterRingHalfXGrid, OuterRingHalfZGrid) = config.Preset switch
+        {
+            WorldPreset.LargeMetropolis => (14, 11),
+            WorldPreset.MediumCity      => (10, 8),
+            _                           => (6, 5)
+        };
+
+        NorthRingGridZ = CenterGridZ - OuterRingHalfZGrid;
+        SouthRingGridZ = CenterGridZ + OuterRingHalfZGrid;
+        BeltwayRadiusX = OuterRingHalfXGrid * RoadTileSize;
+        BeltwayRadiusZ = OuterRingHalfZGrid * RoadTileSize;
+
+        WildernessStartZ = (NorthRingGridZ - 1) * RoadTileSize - RoadTileSize * 0.5f;
+        SafeZoneZ = -HalfSize * 0.64f;
 
         var rng = new Random(config.Seed ^ 0x3C6EF372);
         _seedPhaseX = (float)rng.NextDouble() * 100f;
@@ -109,9 +161,17 @@ public sealed class CityLayout
         for (int i = 0; i < _buildingBuckets.Length; i++)
             _buildingBuckets[i] = new List<int>(4);
 
+        // 停机坪对齐至东南郊区正交格网（留足与地图边界及建筑的开阔间距，并由一条正交专用支路垂直直连）
+        int helipadGx = Math.Min((int)MathF.Floor((HalfSize - 50f) / RoadTileSize), OuterRingHalfXGrid + 4);
+        int helipadGz = Math.Min((int)MathF.Floor((HalfSize - 50f) / RoadTileSize), SouthRingGridZ + 2);
+        float hx = helipadGx * RoadTileSize;
+        float hz = helipadGz * RoadTileSize;
+        HelipadPoint = (hx, hz);
+        HelipadBaseY = SampleRawTerrainHeight(hx, hz);
+
         Roads = new RoadGraph();
-        BuildOrganicRoadNetwork(config);
-        BuildUrbanAndRuralBuildings(config, rng);
+        BuildOrthogonalRoadNetwork(config, helipadGx, helipadGz);
+        BuildRectangularBlockBuildings(config, rng);
         IndexBuildingsIntoBuckets();
         BuildTrees(config, rng);
         Roads.RebuildEvacuationRouting();
@@ -119,20 +179,35 @@ public sealed class CityLayout
 
     public static CityLayout Build(WorldScaleConfig config) => new(config);
 
+    public static float GridToWorld(int g) => g * RoadTileSize;
+    public static int WorldToGrid(float coord) => (int)MathF.Round(coord / RoadTileSize);
+
+    public bool TryGetRoadTile(int gx, int gz, out OrthogonalRoadTile tile)
+    {
+        if (_roadTileLookup.TryGetValue((gx, gz), out int idx))
+        {
+            tile = RoadTiles[idx];
+            return true;
+        }
+        tile = default;
+        return false;
+    }
+
     public ZoneType ClassifyZone(float x, float z)
     {
         if (z <= SafeZoneZ) return ZoneType.MountainSafeZone;
         if (z <= WildernessStartZ) return ZoneType.Wilderness;
 
-        float dxC = x - CentralParkCenter.X;
-        float dzC = z - CentralParkCenter.Z;
-        if (dxC * dxC + dzC * dzC <= (RoundaboutRadius - 4f) * (RoundaboutRadius - 4f))
+        // 中央矩形公园广场（内环大道内缘 [-30m, +30m] × [centerZ-30m, centerZ+30m]）
+        float parkHalfM = (ParkHalfExtentGrid + 0.5f) * RoadTileSize;
+        if (MathF.Abs(x - CentralParkCenter.X) <= parkHalfM && MathF.Abs(z - CentralParkCenter.Z) <= parkHalfM)
             return ZoneType.CentralPark;
 
-        // 椭圆外环大道以内为城市核心区
-        float nx = x / BeltwayRadiusX;
-        float nz = (z - UrbanCenterZ) / BeltwayRadiusZ;
-        if (nx * nx + nz * nz <= 1.04f)
+        // 矩形外环大道以内为城市核心 CBD
+        float coreHalfX = (OuterRingHalfXGrid + 0.5f) * RoadTileSize;
+        float coreNorthZ = (NorthRingGridZ - 0.5f) * RoadTileSize;
+        float coreSouthZ = (SouthRingGridZ + 0.5f) * RoadTileSize;
+        if (MathF.Abs(x) <= coreHalfX && z >= coreNorthZ && z <= coreSouthZ)
             return ZoneType.UrbanCore;
 
         return ZoneType.SuburbanRural;
@@ -140,21 +215,24 @@ public sealed class CityLayout
 
     private float SampleRawTerrainHeight(float x, float z)
     {
-        // 城市外环大道及以内保持平整地面 y = 0
-        float nx = x / (BeltwayRadiusX + 18f);
-        float nz = (z - UrbanCenterZ) / (BeltwayRadiusZ + 18f);
-        float radialSq = nx * nx + nz * nz;
-        if (radialSq <= 1.0f && z > WildernessStartZ)
+        // 城市外环与郊区正交街区整体保持平整地面 y = 0（保证所有城市及东西南郊区正交路块 100% 水平严丝合缝）
+        float flatHalfX = (OuterRingHalfXGrid + 3.6f) * RoadTileSize;
+        float flatSouthZ = (SouthRingGridZ + 3.6f) * RoadTileSize;
+        if (MathF.Abs(x) <= flatHalfX && z > WildernessStartZ && z <= flatSouthZ)
             return 0f;
 
         float xn = x / HalfSize;
 
-        // 郊区与乡村带：轻微平缓起伏 (0 ~ 2.4m)
+        // 郊区与乡村带：极平缓起伏 (0 ~ 2.0m)，从平地矩形边缘柔和过渡
         if (z > WildernessStartZ)
         {
-            float blend = Math.Clamp((MathF.Sqrt(radialSq) - 1.0f) * 2.2f, 0f, 1f);
-            float gentleHill = (MathF.Sin(x * 0.014f + _seedPhaseX) * MathF.Cos(z * 0.014f + _seedPhaseZ) + 1f) * 1.15f;
-            return gentleHill * blend;
+            float outX = MathF.Max(0f, MathF.Abs(x) - flatHalfX);
+            float outZ = MathF.Max(0f, z - flatSouthZ);
+            float distOut = MathF.Sqrt(outX * outX + outZ * outZ);
+            float blend = Math.Clamp(distOut / 48f, 0f, 1f);
+            float smooth = blend * blend * (3f - 2f * blend);
+            float gentleHill = (MathF.Sin(x * 0.014f + _seedPhaseX) * MathF.Cos(z * 0.014f + _seedPhaseZ) + 1f) * 0.95f;
+            return gentleHill * smooth;
         }
 
         // 旷野丘陵过渡带：从 0m 柔和爬升到北山入口 9m
@@ -163,34 +241,143 @@ public sealed class CityLayout
             float t = Math.Clamp((WildernessStartZ - z) / MathF.Max(1f, WildernessStartZ - SafeZoneZ), 0f, 1f);
             float smooth = t * t * (3f - 2f * t);
             float baseSlope = smooth * 9.0f;
-            float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.44f) / 0.56f, 0f, 1f);
-            float ridge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 7.5f * smooth * corridorMask;
+            float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.48f) / 0.52f, 0f, 1f);
+            float ridge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 6.5f * smooth * corridorMask;
             return baseSlope + ridge;
         }
 
-        // 北部山脉与避难高地 (z <= SafeZoneZ)：在 z == SafeZoneZ 边界处与旷野带左右极限严格相等（零垂直断崖！）
+        // 北部山脉与避难高地 (z <= SafeZoneZ)：在 z == SafeZoneZ 处左右极限严格相等（零垂直断崖！）
         float mT = Math.Clamp((SafeZoneZ - z) / MathF.Max(1f, HalfSize + SafeZoneZ), 0f, 1f);
         float mBlend = mT * mT * (3f - 2f * mT);
-        float borderMask = Math.Clamp((MathF.Abs(xn) - 0.44f) / 0.56f, 0f, 1f);
-        float borderRidge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 7.5f * borderMask * (1f - mBlend);
+        float borderMask = Math.Clamp((MathF.Abs(xn) - 0.48f) / 0.52f, 0f, 1f);
+        float borderRidge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 6.5f * borderMask * (1f - mBlend);
 
-        float valleyDist = MathF.Max(0f, MathF.Abs(xn) - 0.44f) * 1.75f + MathF.Max(0f, mT - 0.50f) * 1.65f;
+        float valleyDist = MathF.Max(0f, MathF.Abs(xn) - 0.48f) * 1.75f + MathF.Max(0f, mT - 0.52f) * 1.65f;
         float mountainFactor = Math.Clamp(valleyDist, 0f, 1.35f);
 
         float peakNoise =
-            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 30f +
-            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 13f;
+            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 28f +
+            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 12f;
 
         return 9.0f + borderRidge + mT * 5.0f + mBlend * mountainFactor * mountainFactor * (14f + peakNoise);
     }
 
     /// <summary>
-    /// 统一 3D 高度采样（内置郊区/山地民房地块局部拍平，使用 32×32 空间桶 O(1) 查询，防止斜坡悬空）
+    /// 计算北山及全城正交道路网的精确连续设计高程（单位：米）：
+    /// - 城区外环及东西南郊区全线水平 y = 0；
+    /// - 旷野中段横向联络道整条水平为 WildMidPlateauY，北山营地整条水平为 SafeCampPlateauY；
+    /// - 三条笔直北上通道在各平台之间严格线性匀速爬坡，保证相邻路块接口高程误差为 0.000m、零台阶零断缝！
+    /// </summary>
+    public float SampleDesignRoadBaseY(float x, float z)
+    {
+        float half = RoadTileSize * 0.5f;
+        float northFlatEdgeZ = GridToWorld(NorthRingGridZ) - half;
+        if (z >= northFlatEdgeZ)
+            return 0f;
+
+        float campSouthEdgeZ = GridToWorld(SafeCampGridZ) + half;
+        if (z <= campSouthEdgeZ)
+            return SafeCampPlateauY;
+
+        bool hasWildMid = WildMidGridZ < NorthRingGridZ - 1 && WildMidGridZ > SafeCampGridZ + 1;
+        if (hasWildMid)
+        {
+            float midSouthEdgeZ = GridToWorld(WildMidGridZ) + half;
+            float midNorthEdgeZ = GridToWorld(WildMidGridZ) - half;
+
+            if (z >= midSouthEdgeZ)
+            {
+                float t = Math.Clamp((northFlatEdgeZ - z) / MathF.Max(0.1f, northFlatEdgeZ - midSouthEdgeZ), 0f, 1f);
+                return WildMidPlateauY * t;
+            }
+            if (z >= midNorthEdgeZ)
+                return WildMidPlateauY;
+
+            float t2 = Math.Clamp((midNorthEdgeZ - z) / MathF.Max(0.1f, midNorthEdgeZ - campSouthEdgeZ), 0f, 1f);
+            return WildMidPlateauY + (SafeCampPlateauY - WildMidPlateauY) * t2;
+        }
+
+        float tAll = Math.Clamp((northFlatEdgeZ - z) / MathF.Max(0.1f, northFlatEdgeZ - campSouthEdgeZ), 0f, 1f);
+        return SafeCampPlateauY * tAll;
+    }
+
+    /// <summary>
+    /// 统一 3D 高度采样（内置北山上坡公路土木路基整平、停机坪平坦台地与郊区/山地建筑局部拍平）
     /// </summary>
     public float SampleTerrainHeight(float x, float z)
     {
         float raw = SampleRawTerrainHeight(x, z);
 
+        // 1. 停机坪平坦台地拍平（半径 16m 内完全水平，16m~24m 平滑过渡）
+        float hdx = x - HelipadPoint.X;
+        float hdz = z - HelipadPoint.Z;
+        float hDist = MathF.Sqrt(hdx * hdx + hdz * hdz);
+        if (hDist <= 16.0f)
+            return HelipadBaseY;
+        if (hDist < 24.0f)
+        {
+            float t = (hDist - 16.0f) / 8.0f;
+            float smooth = t * t * (3f - 2f * t);
+            raw = HelipadBaseY + (raw - HelipadBaseY) * smooth;
+        }
+
+        // 2. 北部旷野与北山正交通道土木路基整平（挖方/填方）：
+        //    确保 3 条北上爬坡道及 2 条横向平台道下方的地形面严格贴合在设计路面高程之下，彻底杜绝山体凸坡穿破路面形成绿缝！
+        float northFlatEdgeZ = GridToWorld(NorthRingGridZ) - RoadTileSize * 0.5f;
+        if (z < northFlatEdgeZ + 12f && SafeCampGridZ < NorthRingGridZ)
+        {
+            float minCorridorDist = float.MaxValue;
+            float minZ = GridToWorld(SafeCampGridZ) - RoadTileSize * 0.5f;
+            float maxZ = northFlatEdgeZ;
+            float westX = GridToWorld(-OuterRingHalfXGrid);
+            float eastX = GridToWorld(OuterRingHalfXGrid);
+
+            if (z >= minZ - 14f && z <= maxZ + 14f)
+            {
+                float clampZ = Math.Clamp(z, minZ, maxZ);
+                float dz = z - clampZ;
+                // 三条北上纵向通道（西翼 / 中轴 / 东翼）
+                float dW = MathF.Sqrt((x - westX) * (x - westX) + dz * dz);
+                float dC = MathF.Sqrt(x * x + dz * dz);
+                float dE = MathF.Sqrt((x - eastX) * (x - eastX) + dz * dz);
+                minCorridorDist = MathF.Min(dW, MathF.Min(dC, dE));
+            }
+
+            if (x >= westX - 14f && x <= eastX + 14f)
+            {
+                float clampX = Math.Clamp(x, westX, eastX);
+                float dx = x - clampX;
+                // 北山营地横向平台道
+                float dCamp = MathF.Sqrt(dx * dx + (z - GridToWorld(SafeCampGridZ)) * (z - GridToWorld(SafeCampGridZ)));
+                minCorridorDist = MathF.Min(minCorridorDist, dCamp);
+                // 旷野中段横向联络道
+                if (WildMidGridZ < NorthRingGridZ - 1 && WildMidGridZ > SafeCampGridZ + 1)
+                {
+                    float dMid = MathF.Sqrt(dx * dx + (z - GridToWorld(WildMidGridZ)) * (z - GridToWorld(WildMidGridZ)));
+                    minCorridorDist = MathF.Min(minCorridorDist, dMid);
+                }
+            }
+
+            const float flatCorridorHalf = 12.0f; // 略宽于 10m 路块半宽，彻底包住路基边缘
+            const float blendWidth = 14.0f;
+            if (minCorridorDist < flatCorridorHalf + blendWidth)
+            {
+                // 下压 0.28m 形成标准挖方路槽（由路面下方 1.8m 混凝土路基托底），杜绝凹坡起坡处地形三角弦浮出绿草穿模！
+                float roadTargetY = SampleDesignRoadBaseY(x, z) - 0.28f;
+                if (minCorridorDist <= flatCorridorHalf)
+                {
+                    raw = roadTargetY;
+                }
+                else
+                {
+                    float t = (minCorridorDist - flatCorridorHalf) / blendWidth;
+                    float smooth = t * t * (3f - 2f * t);
+                    raw = roadTargetY + (raw - roadTargetY) * smooth;
+                }
+            }
+        }
+
+        // 3. 郊区/山地民房地块局部拍平
         if (raw > 0.05f && Buildings.Count > 0)
         {
             var bucket = GetBuildingBucket(x, z);
@@ -216,221 +403,302 @@ public sealed class CityLayout
         return raw;
     }
 
-    private void BuildOrganicRoadNetwork(WorldScaleConfig config)
+    private void BuildOrthogonalRoadNetwork(WorldScaleConfig config, int helipadGx, int helipadGz)
     {
-        // ============================================================
-        // 1. 中央 8 边形环岛公园大道（Arterial，绕中央绿地平滑旋转）
-        // ============================================================
-        const int roundaboutSegs = 8;
-        int[] rbNodes = new int[roundaboutSegs];
-        for (int i = 0; i < roundaboutSegs; i++)
-        {
-            // i=0 正北(-Z), i=2 正东(+X), i=4 正南(+Z), i=6 正西(-X)
-            float angle = -MathF.PI * 0.5f + i * (MathF.PI * 2f / roundaboutSegs);
-            float rx = MathF.Cos(angle) * RoundaboutRadius;
-            float rz = UrbanCenterZ + MathF.Sin(angle) * RoundaboutRadius;
-            rbNodes[i] = Roads.AddNode($"中心环岛_{i}", rx, rz, isSafeZoneExit: false, isUrbanCore: true);
-        }
-        for (int i = 0; i < roundaboutSegs; i++)
-            Roads.AddBidirectionalRoad(rbNodes[i], rbNodes[(i + 1) % roundaboutSegs], RoadType.Arterial);
+        // 记录所有被涂绘为道路的网格及其最高道路等级（Arterial < Collector < Rural < DirtTrack，数值越小等级越高）
+        var cellTypes = new Dictionary<(int Gx, int Gz), RoadType>(256);
 
-        // ============================================================
-        // 2. 城市外环弯曲大道（16 段平滑椭圆环城高速，自然环绕 CBD）
-        // ============================================================
-        const int beltSegs = 16;
-        int[] beltNodes = new int[beltSegs];
-        for (int i = 0; i < beltSegs; i++)
+        void PaintCell(int gx, int gz, RoadType type)
         {
-            // i=0 正北, i=4 正东, i=8 正南, i=12 正西
-            float angle = -MathF.PI * 0.5f + i * (MathF.PI * 2f / beltSegs);
-            float bx = MathF.Cos(angle) * BeltwayRadiusX;
-            float bz = UrbanCenterZ + MathF.Sin(angle) * BeltwayRadiusZ;
-            beltNodes[i] = Roads.AddNode($"外环大道_{i}", bx, bz, isSafeZoneExit: false, isUrbanCore: true);
-        }
-        for (int i = 0; i < beltSegs; i++)
-            Roads.AddBidirectionalRoad(beltNodes[i], beltNodes[(i + 1) % beltSegs], RoadType.Arterial);
-
-        // ============================================================
-        // 3. 城区中环街区环线（8 段平滑连接，在环岛与外环之间构成规整商业街块）
-        // ============================================================
-        float midRx = (RoundaboutRadius + BeltwayRadiusX) * 0.52f;
-        float midRz = (RoundaboutRadius + BeltwayRadiusZ) * 0.52f;
-        int[] midNodes = new int[8];
-        for (int i = 0; i < 8; i++)
-        {
-            float angle = -MathF.PI * 0.5f + i * (MathF.PI * 2f / 8);
-            float mx = MathF.Cos(angle) * midRx;
-            float mz = UrbanCenterZ + MathF.Sin(angle) * midRz;
-            midNodes[i] = Roads.AddNode($"内城街区_{i}", mx, mz, isSafeZoneExit: false, isUrbanCore: true);
-        }
-        for (int i = 0; i < 8; i++)
-        {
-            Roads.AddBidirectionalRoad(midNodes[i], midNodes[(i + 1) % 8], RoadType.Collector);
-            // 放射主轴（东南西北 4 条为 Arterial 主干道，4 条对角线为 Collector 次干道）
-            RoadType spokeType = (i % 2 == 0) ? RoadType.Arterial : RoadType.Collector;
-            Roads.AddBidirectionalRoad(rbNodes[i], midNodes[i], spokeType);
-            Roads.AddBidirectionalRoad(midNodes[i], beltNodes[i * 2], spokeType);
-        }
-
-        // 在内城东西南北四个象限补充支路，丰富城市路网层次
-        if (config.Preset != WorldPreset.SmallTown)
-        {
-            for (int i = 0; i < 8; i++)
+            if (cellTypes.TryGetValue((gx, gz), out var existing))
             {
-                int nextBeltOdd = (i * 2 + 1) % beltSegs;
-                Roads.AddBidirectionalRoad(midNodes[i], beltNodes[nextBeltOdd], RoadType.Collector);
+                if ((byte)type < (byte)existing)
+                    cellTypes[(gx, gz)] = type;
+            }
+            else
+            {
+                cellTypes[(gx, gz)] = type;
             }
         }
 
-        // 记录市中心商业超市（东侧中环旁）、市中心医院（西侧中环旁）与城市抗灾资料馆（中心环岛广场正中）
-        SupermarketPoint = (midRx * 0.85f, UrbanCenterZ - 14f);
-        HospitalPoint = (-midRx * 0.85f, UrbanCenterZ - 14f);
+        void PaintLineX(int gz, int gxFrom, int gxTo, RoadType type)
+        {
+            int a = Math.Min(gxFrom, gxTo);
+            int b = Math.Max(gxFrom, gxTo);
+            for (int gx = a; gx <= b; gx++) PaintCell(gx, gz, type);
+        }
+
+        void PaintLineZ(int gx, int gzFrom, int gzTo, RoadType type)
+        {
+            int a = Math.Min(gzFrom, gzTo);
+            int b = Math.Max(gzFrom, gzTo);
+            for (int gz = a; gz <= b; gz++) PaintCell(gx, gz, type);
+        }
+
+        int parkRing = ParkHalfExtentGrid + 1; // 2（紧贴 3×3 中央公园外围的矩形环道）
+        int parkN = CenterGridZ - parkRing;
+        int parkS = CenterGridZ + parkRing;
+        int parkW = -parkRing;
+        int parkE = parkRing;
+
+        int outerW = -OuterRingHalfXGrid;
+        int outerE = OuterRingHalfXGrid;
+        int outerN = NorthRingGridZ;
+        int outerS = SouthRingGridZ;
+
+        // ============================================================
+        // 1. 中央矩形公园广场内环大道（Arterial，围绕 60m×60m 绿地与资料馆）
+        // ============================================================
+        PaintLineX(parkN, parkW, parkE, RoadType.Arterial);
+        PaintLineX(parkS, parkW, parkE, RoadType.Arterial);
+        PaintLineZ(parkW, parkN, parkS, RoadType.Arterial);
+        PaintLineZ(parkE, parkN, parkS, RoadType.Arterial);
+
+        // ============================================================
+        // 2. 矩形外环大道（Arterial 主干道）
+        // ============================================================
+        PaintLineX(outerN, outerW, outerE, RoadType.Arterial);
+        PaintLineX(outerS, outerW, outerE, RoadType.Arterial);
+        PaintLineZ(outerW, outerN, outerS, RoadType.Arterial);
+        PaintLineZ(outerE, outerN, outerS, RoadType.Arterial);
+
+        // ============================================================
+        // 3. 十字主干道（东西 & 南北贯通，优雅避开中央公园内部）
+        // ============================================================
+        int maxGrid = (int)MathF.Floor((HalfSize - 32f) / RoadTileSize);
+        int westExt = Math.Max(-maxGrid, outerW - 3);
+        int eastExt = Math.Min(maxGrid, outerE + 3);
+        int southExt = Math.Min(maxGrid, outerS + 3);
+
+        // 东西主干道（西郊 -> 公园西缘；公园东缘 -> 东郊）
+        PaintLineX(CenterGridZ, westExt, parkW, RoadType.Arterial);
+        PaintLineX(CenterGridZ, parkE, eastExt, RoadType.Arterial);
+
+        // 南北主干道（北外环 -> 公园北缘；公园南缘 -> 南城入口）
+        PaintLineZ(0, outerN, parkN, RoadType.Arterial);
+        PaintLineZ(0, parkS, southExt, RoadType.Arterial);
+
+        // ============================================================
+        // 4. 稀疏正交内部支路（大中城市按 4 格 = 80m 步长细分街区，确保街区间距保持 3~4 格 60~80m）
+        // ============================================================
+        for (int gx = parkE + 4; gx <= outerE - 3; gx += 4)
+        {
+            PaintLineZ(gx, outerN, outerS, RoadType.Collector);
+            PaintLineZ(-gx, outerN, outerS, RoadType.Collector);
+        }
+        for (int gz = parkS + 4; gz <= outerS - 3; gz += 4)
+            PaintLineX(gz, outerW, outerE, RoadType.Collector);
+        for (int gz = parkN - 4; gz >= outerN + 3; gz -= 4)
+            PaintLineX(gz, outerW, outerE, RoadType.Collector);
+
+        // 郊区东西南简洁正交支路（与主干道构成宽敞郊区田园街区，无斜路无死角）
+        int suburbW = Math.Max(-maxGrid, outerW - 3);
+        int suburbE = Math.Min(maxGrid, outerE + 3);
+        int suburbS = Math.Min(maxGrid, outerS + 3);
+        // 西郊南北联络支路（连接西郊十字干道与南外环延伸线）
+        PaintLineZ(suburbW, CenterGridZ, outerS, RoadType.Rural);
+        PaintLineX(outerS, suburbW, outerW, RoadType.Rural);
+        // 南郊东西小支路（连接西外环南延 -> 南城入口 -> 东外环南延）
+        PaintLineZ(outerW, outerS, suburbS, RoadType.Rural);
+        PaintLineX(suburbS, outerW, 0, RoadType.Rural);
+
+        // ============================================================
+        // 5. 笔直向北通往北山安全区的正交通道（左/中/右 3 条平行主通道 + 横向旷野/营地联络道）
+        // ============================================================
+        int safeCampGz = Math.Max(-maxGrid, WorldToGrid(SafeZoneZ - (HalfSize + SafeZoneZ) * 0.36f));
+        int wildMidGz = (outerN + safeCampGz) / 2;
+        SafeCampGridZ = safeCampGz;
+        WildMidGridZ = wildMidGz;
+
+        // 依据自然山地高度确定旷野中段与北山营地两个水平公路平台的设计基准高程
+        SafeCampPlateauY = MathF.Max(8.5f, MathF.Round(SampleRawTerrainHeight(0f, GridToWorld(safeCampGz)) * 2f) * 0.5f);
+        WildMidPlateauY = MathF.Round((SafeCampPlateauY * 0.45f) * 2f) * 0.5f;
+
+        // 中轴正北高速（Arterial 笔直上山直抵中央避难营地）
+        PaintLineZ(0, safeCampGz, outerN, RoadType.Arterial);
+        // 东西两翼笔直北上通道（外环两端直接向北贯通北山营地，零斜角折返）
+        int westNorthX = outerW;
+        int eastNorthX = outerE;
+        PaintLineZ(westNorthX, safeCampGz, outerN, RoadType.Collector);
+        PaintLineZ(eastNorthX, safeCampGz, outerN, RoadType.Collector);
+
+        // 旷野中段正交横向联络道（堵车或断桥时可在三条北上通道间 90° 平滑绕行）
+        if (wildMidGz < outerN - 1 && wildMidGz > safeCampGz + 1)
+            PaintLineX(wildMidGz, westNorthX, eastNorthX, RoadType.Rural);
+
+        // 北山避难高地横向营地联络道（连接三大安全区营地）
+        PaintLineX(safeCampGz, westNorthX, eastNorthX, RoadType.Collector);
+
+        SafeZoneCamps.Add((GridToWorld(westNorthX), GridToWorld(safeCampGz)));
+        SafeZoneCamps.Add((0f, GridToWorld(safeCampGz)));
+        SafeZoneCamps.Add((GridToWorld(eastNorthX), GridToWorld(safeCampGz)));
+
+        // ============================================================
+        // 6. 东南停机坪专用正交支路（从东外环南端笔直垂直通向停机坪入口，留出 16m 台面净空绝不穿模！）
+        // ============================================================
+        int heliEntryEndGx = Math.Max(outerE + 1, helipadGx - 2); // 距停机坪中心 2 格 = 40m（路缘距 16m 台面 14m）
+        PaintLineZ(outerE, outerS, helipadGz, RoadType.Collector);
+        PaintLineX(helipadGz, outerE, heliEntryEndGx, RoadType.Collector);
+        // 同时将东郊十字主干道在东外环与南延段相连，保持郊区路网流畅
+        PaintLineZ(suburbE, CenterGridZ, outerS, RoadType.Rural);
+        PaintLineX(outerS, outerE, suburbE, RoadType.Rural);
+
+        // ============================================================
+        // 7. 固定核心地标坐标（严格落在正交矩形街区内，正门面向主干道斑马线！）
+        // ============================================================
         LibraryPoint = (CentralParkCenter.X, CentralParkCenter.Z);
+        int landmarkGx = Math.Min(outerE - 2, parkE + 2); // 位于内环与外环之间的宽敞首排街区（小镇 ±4 → ±80m）
+        int landmarkGz = CenterGridZ - 1;                 // 紧邻东西主轴北侧首排街区（面向南侧东西主干道）
+        HospitalPoint    = (GridToWorld(-landmarkGx), GridToWorld(landmarkGz));
+        SupermarketPoint = (GridToWorld(landmarkGx),  GridToWorld(landmarkGz));
 
         // ============================================================
-        // 4. 郊区与乡村蜿蜒公路（从外环向东、西、南柔和弯曲延展，并有弯曲郊区外联络线）
+        // 8. 生成全部唯一正交路块 OrthogonalRoadTile（计算精确 4-bit 邻接掩码 + 克制斑马线标记）
         // ============================================================
-        int[] ruralOuterNodes = new int[10];
-        int ruralOutIdx = 0;
-        // 对应外环东、南、西侧 10 个出口节点（索引 3..13，避开正北旷野）
-        for (int bIdx = 3; bIdx <= 13; bIdx++)
+        var masks = new Dictionary<(int Gx, int Gz), byte>(cellTypes.Count);
+        foreach (var kv in cellTypes)
         {
-            if (bIdx == 8) continue; // 正南用主干道单独延伸
-            var start = Roads.Nodes[beltNodes[bIdx]];
-            float angle = -MathF.PI * 0.5f + bIdx * (MathF.PI * 2f / beltSegs);
-            float cos = MathF.Cos(angle);
-            float sin = MathF.Sin(angle);
-
-            // 生成 2 段带轻微弯折的蜿蜒乡间公路
-            float bend = ((bIdx % 2 == 0) ? 1f : -1f) * 0.14f;
-            float r1 = HalfSize * 0.72f;
-            float r2 = HalfSize * 0.88f;
-
-            float x1 = Math.Clamp(MathF.Cos(angle + bend) * r1, -HalfSize * 0.90f, HalfSize * 0.90f);
-            float z1 = Math.Clamp(UrbanCenterZ + MathF.Sin(angle + bend) * (r1 * 0.82f), WildernessStartZ + 12f, HalfSize * 0.86f);
-            int n1 = Roads.AddNode($"乡村弯道A_{bIdx}", x1, z1);
-
-            float x2 = Math.Clamp(MathF.Cos(angle - bend * 0.6f) * r2, -HalfSize * 0.92f, HalfSize * 0.92f);
-            float z2 = Math.Clamp(UrbanCenterZ + MathF.Sin(angle - bend * 0.6f) * (r2 * 0.82f), WildernessStartZ + 18f, HalfSize * 0.90f);
-            int n2 = Roads.AddNode($"乡村聚落_{bIdx}", x2, z2);
-
-            Roads.AddBidirectionalRoad(beltNodes[bIdx], n1, RoadType.Rural);
-            Roads.AddBidirectionalRoad(n1, n2, RoadType.Rural);
-
-            if (ruralOutIdx < ruralOuterNodes.Length)
-                ruralOuterNodes[ruralOutIdx++] = n2;
+            var (gx, gz) = kv.Key;
+            byte m = 0;
+            if (cellTypes.ContainsKey((gx, gz - 1))) m |= DirNorth;
+            if (cellTypes.ContainsKey((gx + 1, gz))) m |= DirEast;
+            if (cellTypes.ContainsKey((gx, gz + 1))) m |= DirSouth;
+            if (cellTypes.ContainsKey((gx - 1, gz))) m |= DirWest;
+            masks[(gx, gz)] = m;
         }
 
-        // 用弧形乡村外环线串联相邻乡村聚落，避免死胡同
-        for (int i = 0; i + 1 < ruralOutIdx; i++)
+        // 克制斑马线集合：仅允许在主干道十字路口相邻 1 格，或医院/超市/中央资料馆广场正门前 1 格直道出现！
+        var crosswalkCells = new HashSet<(int Gx, int Gz)>();
+        bool IsStraightCell(int gx, int gz) => masks.TryGetValue((gx, gz), out byte mm) && (mm == (DirNorth | DirSouth) || mm == (DirEast | DirWest));
+
+        // A. 医院、超市与中央广场四门正前方的核心过街斑马线
+        (int Gx, int Gz)[] landmarkFrontCandidates =
         {
-            var a = Roads.Nodes[ruralOuterNodes[i]];
-            var b = Roads.Nodes[ruralOuterNodes[i + 1]];
-            float dist = MathF.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z));
-            if (dist < HalfSize * 0.55f)
-                Roads.AddBidirectionalRoad(ruralOuterNodes[i], ruralOuterNodes[i + 1], RoadType.Rural);
+            (-landmarkGx, CenterGridZ),     // 西区医院正门前
+            ( landmarkGx, CenterGridZ),     // 东区超市正门前
+            (0, parkS + 1),                 // 中央资料馆广场南门主轴
+            (0, parkN - 1),                 // 中央资料馆广场北门主轴
+            (parkW - 1, CenterGridZ),       // 中央广场西门主轴
+            (parkE + 1, CenterGridZ)        // 中央广场东门主轴
+        };
+        for (int i = 0; i < landmarkFrontCandidates.Length; i++)
+        {
+            var c = landmarkFrontCandidates[i];
+            if (IsStraightCell(c.Gx, c.Gz))
+                crosswalkCells.Add(c);
         }
 
-        // 正南出城延伸大道
-        int southGate = Roads.AddNode("南城入口", 0f, MathF.Min(HalfSize * 0.88f, UrbanCenterZ + BeltwayRadiusZ + HalfSize * 0.28f));
-        Roads.AddBidirectionalRoad(beltNodes[8], southGate, RoadType.Arterial);
-        Roads.AddBidirectionalRoad(southGate, ruralOuterNodes[4], RoadType.Rural);
-        Roads.AddBidirectionalRoad(southGate, ruralOuterNodes[5], RoadType.Rural);
+        // B. 主干道四向十字路口（mask == 15 且 Arterial）相邻直道格克制补充斑马线（严防相邻两格连画斑马线！）
+        foreach (var kv in masks)
+        {
+            if (kv.Value != (DirNorth | DirEast | DirSouth | DirWest)) continue;
+            if (cellTypes[kv.Key] != RoadType.Arterial) continue;
+            var (gx, gz) = kv.Key;
+            (int nx, int nz)[] dirs = { (gx, gz - 1), (gx + 1, gz), (gx, gz + 1), (gx - 1, gz) };
+            for (int d = 0; d < dirs.Length; d++)
+            {
+                var nb = dirs[d];
+                if (!IsStraightCell(nb.nx, nb.nz)) continue;
+                // 若周围 1 格已有斑马线则跳过，保证视觉克制清爽
+                if (crosswalkCells.Contains((nb.nx - 1, nb.nz)) || crosswalkCells.Contains((nb.nx + 1, nb.nz))
+                    || crosswalkCells.Contains((nb.nx, nb.nz - 1)) || crosswalkCells.Contains((nb.nx, nb.nz + 1)))
+                    continue;
+                crosswalkCells.Add(nb);
+            }
+        }
+
+        foreach (var kv in cellTypes.OrderBy(k => k.Key.Gz).ThenBy(k => k.Key.Gx))
+        {
+            var (gx, gz) = kv.Key;
+            float cx = GridToWorld(gx);
+            float cz = GridToWorld(gz);
+            bool isUrban = Math.Abs(gx) <= OuterRingHalfXGrid && gz >= NorthRingGridZ && gz <= SouthRingGridZ;
+            int idx = RoadTiles.Count;
+            _roadTileLookup[(gx, gz)] = idx;
+            RoadTiles.Add(new OrthogonalRoadTile(
+                gx, gz, cx, cz,
+                masks[(gx, gz)],
+                kv.Value,
+                IsCrosswalk: crosswalkCells.Contains((gx, gz)),
+                IsUrbanCore: isUrban));
+        }
 
         // ============================================================
-        // 5. 北部旷野弯曲出城高速 + 弧形横穿联络道 + 经典 S 形盘山公路
+        // 9. 由正交网格精确压缩生成 RoadGraph（所有节点严格位于网格中心，全边 0°/90° 正交！）
         // ============================================================
-        // 三个北部出城口：西北外环(14)、正北外环(0)、东北外环(2)
-        int[] northEntries = config.Preset == WorldPreset.SmallTown
-            ? new[] { beltNodes[14], beltNodes[2] }
-            : new[] { beltNodes[14], beltNodes[0], beltNodes[2] };
-
-        float wildMidZ = (WildernessStartZ + SafeZoneZ) * 0.52f;
-        float footHillZ = SafeZoneZ + 12f;
-        float safeCampZ = SafeZoneZ - (HalfSize + SafeZoneZ) * 0.40f;
-
-        int[] wildMidNodes = new int[northEntries.Length];
-        int[] footHillNodes = new int[northEntries.Length];
-        int[] campNodes = new int[northEntries.Length];
-
-        for (int i = 0; i < northEntries.Length; i++)
+        var gridToNodeId = new Dictionary<(int Gx, int Gz), int>(128);
+        bool IsKeyGraphNode(int gx, int gz)
         {
-            var entry = Roads.Nodes[northEntries[i]];
-            float curveDir = (i % 2 == 0) ? 1f : -1f;
-            float sway = HalfSize * 0.085f * curveDir;
-
-            // 旷野弯曲高速：3 段自然 S 型弧线穿越丘陵旷野
-            float w1x = Math.Clamp(entry.X * 0.92f + sway * 0.7f, -HalfSize * 0.78f, HalfSize * 0.78f);
-            float w1z = WildernessStartZ - (WildernessStartZ - wildMidZ) * 0.48f;
-            int wn1 = Roads.AddNode($"旷野高速弯A_{i}", w1x, w1z);
-
-            float w2x = Math.Clamp(entry.X * 0.84f - sway * 0.45f, -HalfSize * 0.76f, HalfSize * 0.76f);
-            int wn2 = Roads.AddNode($"旷野高速中段_{i}", w2x, wildMidZ);
-            wildMidNodes[i] = wn2;
-
-            float fhx = Math.Clamp(entry.X * 0.78f + sway * 0.55f, -HalfSize * 0.72f, HalfSize * 0.72f);
-            int fhNode = Roads.AddNode($"北山关口_{i}", fhx, footHillZ);
-            footHillNodes[i] = fhNode;
-
-            Roads.AddBidirectionalRoad(northEntries[i], wn1, RoadType.Arterial);
-            Roads.AddBidirectionalRoad(wn1, wn2, RoadType.Arterial);
-            Roads.AddBidirectionalRoad(wn2, fhNode, RoadType.Arterial);
-
-            // S 形蜿蜒盘山公路爬升至北山避难高地营地（Arterial/Collector 铺装盘山道，普通车也能缓行上山）
-            float s1x = Math.Clamp(fhx - curveDir * HalfSize * 0.08f, -HalfSize * 0.80f, HalfSize * 0.80f);
-            float s1z = (footHillZ + safeCampZ) * 0.56f;
-            int sn1 = Roads.AddNode($"盘山弯道A_{i}", s1x, s1z);
-
-            float s2x = Math.Clamp(fhx + curveDir * HalfSize * 0.06f, -HalfSize * 0.80f, HalfSize * 0.80f);
-            float s2z = (footHillZ + safeCampZ) * 0.28f + safeCampZ * 0.72f;
-            int sn2 = Roads.AddNode($"盘山弯道B_{i}", s2x, s2z);
-
-            float campX = Math.Clamp(fhx * 0.90f, -HalfSize * 0.62f, HalfSize * 0.62f);
-            int campNode = Roads.AddNode($"北山避难营地_{i}", campX, safeCampZ, isSafeZoneExit: true);
-            campNodes[i] = campNode;
-            SafeZoneCamps.Add((campX, safeCampZ));
-
-            Roads.AddBidirectionalRoad(fhNode, sn1, RoadType.Collector);
-            Roads.AddBidirectionalRoad(sn1, sn2, RoadType.Collector);
-            Roads.AddBidirectionalRoad(sn2, campNode, RoadType.Collector);
+            byte m = masks[(gx, gz)];
+            // 所有非直道格（十字/T字/弯道/尽头）必须是图节点
+            if (m != (DirNorth | DirSouth) && m != (DirEast | DirWest))
+                return true;
+            // 安全区营地坐标或长直道每隔 4 格插一个图节点，保证 BPR 热力图与局部路径精细度
+            if (gz == safeCampGz && (gx == westNorthX || gx == 0 || gx == eastNorthX))
+                return true;
+            if (m == (DirNorth | DirSouth) && Math.Abs(gz) % 4 == 0)
+                return true;
+            if (m == (DirEast | DirWest) && Math.Abs(gx) % 4 == 0)
+                return true;
+            return false;
         }
 
-        // 旷野中段弯曲乡村横穿联络道（允许堵车或断桥时在出城高速间绕行）
-        for (int i = 0; i + 1 < wildMidNodes.Length; i++)
+        foreach (var tile in RoadTiles)
         {
-            var a = Roads.Nodes[wildMidNodes[i]];
-            var b = Roads.Nodes[wildMidNodes[i + 1]];
-            int bendNode = Roads.AddNode($"旷野联络弯_{i}", (a.X + b.X) * 0.5f, (a.Z + b.Z) * 0.5f + 16f);
-            Roads.AddBidirectionalRoad(wildMidNodes[i], bendNode, RoadType.Rural);
-            Roads.AddBidirectionalRoad(bendNode, wildMidNodes[i + 1], RoadType.Rural);
+            if (!IsKeyGraphNode(tile.GridX, tile.GridZ)) continue;
+            bool isSafeExit = tile.GridZ == safeCampGz && (tile.GridX == westNorthX || tile.GridX == 0 || tile.GridX == eastNorthX);
+            string label = isSafeExit
+                ? $"北山避难营地_{tile.GridX}"
+                : (tile.GridX == heliEntryEndGx && tile.GridZ == helipadGz
+                    ? "停机坪入口"
+                    : (tile.IsUrbanCore ? $"城区路口_{tile.GridX}_{tile.GridZ}" : $"郊区节点_{tile.GridX}_{tile.GridZ}"));
+            int nid = Roads.AddNode(label, tile.CenterX, tile.CenterZ, isSafeZoneExit: isSafeExit, isUrbanCore: tile.IsUrbanCore);
+            gridToNodeId[(tile.GridX, tile.GridZ)] = nid;
         }
 
-        // 北山避难高地之间的盘山土路（DirtTrack，仅越野车与步行可达）
-        for (int i = 0; i + 1 < campNodes.Length; i++)
+        // 从每个关键图节点沿东(+X)与南(+Z)两个正方向扫描到下一个关键图节点，建立精确正交双向路边（杜绝重复边与斜边！）
+        foreach (var kv in gridToNodeId.OrderBy(k => k.Key.Gz).ThenBy(k => k.Key.Gx))
         {
-            var a = Roads.Nodes[campNodes[i]];
-            var b = Roads.Nodes[campNodes[i + 1]];
-            int midRidge = Roads.AddNode($"北山脊土路_{i}", (a.X + b.X) * 0.5f, safeCampZ - 14f, isSafeZoneExit: true);
-            Roads.AddBidirectionalRoad(campNodes[i], midRidge, RoadType.DirtTrack);
-            Roads.AddBidirectionalRoad(midRidge, campNodes[i + 1], RoadType.DirtTrack);
+            var (gx, gz) = kv.Key;
+            int nodeA = kv.Value;
+            byte m = masks[(gx, gz)];
+
+            // 向东 (+X) 追踪
+            if ((m & DirEast) != 0)
+            {
+                RoadType segType = cellTypes[(gx, gz)];
+                int cx = gx + 1;
+                while (cellTypes.TryGetValue((cx, gz), out var ct))
+                {
+                    if ((byte)ct > (byte)segType) segType = ct;
+                    if (gridToNodeId.TryGetValue((cx, gz), out int nodeB))
+                    {
+                        Roads.AddBidirectionalRoad(nodeA, nodeB, segType);
+                        break;
+                    }
+                    cx++;
+                }
+            }
+
+            // 向南 (+Z) 追踪
+            if ((m & DirSouth) != 0)
+            {
+                RoadType segType = cellTypes[(gx, gz)];
+                int cz = gz + 1;
+                while (cellTypes.TryGetValue((gx, cz), out var ct))
+                {
+                    if ((byte)ct > (byte)segType) segType = ct;
+                    if (gridToNodeId.TryGetValue((gx, cz), out int nodeB))
+                    {
+                        Roads.AddBidirectionalRoad(nodeA, nodeB, segType);
+                        break;
+                    }
+                    cz++;
+                }
+            }
         }
 
-        // 东西郊区各连一条蜿蜒越野土路直绕北山外围
-        int westTrailMid = Roads.AddNode("西麓越野弯道", -HalfSize * 0.78f, wildMidZ);
-        int westCamp = Roads.AddNode("西山越野营地", -HalfSize * 0.64f, safeCampZ, isSafeZoneExit: true);
-        Roads.AddBidirectionalRoad(beltNodes[13], westTrailMid, RoadType.DirtTrack);
-        Roads.AddBidirectionalRoad(westTrailMid, westCamp, RoadType.DirtTrack);
-        Roads.AddBidirectionalRoad(westCamp, campNodes[0], RoadType.DirtTrack);
-        SafeZoneCamps.Add((-HalfSize * 0.64f, safeCampZ));
-
-        int eastTrailMid = Roads.AddNode("东麓越野弯道", HalfSize * 0.78f, wildMidZ);
-        int eastCamp = Roads.AddNode("东山越野营地", HalfSize * 0.64f, safeCampZ, isSafeZoneExit: true);
-        Roads.AddBidirectionalRoad(beltNodes[3], eastTrailMid, RoadType.DirtTrack);
-        Roads.AddBidirectionalRoad(eastTrailMid, eastCamp, RoadType.DirtTrack);
-        Roads.AddBidirectionalRoad(eastCamp, campNodes[campNodes.Length - 1], RoadType.DirtTrack);
-        SafeZoneCamps.Add((HalfSize * 0.64f, safeCampZ));
-
-        // 收集城区与郊区道路人行道安全出生点（直接采样自真实道路人行道，确保 NPC 出生就在人行道上）
+        // 收集城区与郊区人行道安全出生点
         for (int i = 0; i < Roads.Edges.Count; i++)
         {
             var e = Roads.Edges[i];
@@ -446,52 +714,91 @@ public sealed class CityLayout
         }
     }
 
-    private void BuildUrbanAndRuralBuildings(WorldScaleConfig config, Random rng)
+    /// <summary>
+    /// 按矩形街区网格生成建筑与地标：
+    /// - 所有建筑朝向严格锁定为 0° / 90° / 180° / 270° 正面朝向最近街道；
+    /// - 建筑外墙距离任何道路外缘严格退让 >= 4.0m，且每个街区保留充裕采光与绿化空地，零穿模零拥挤！
+    /// </summary>
+    private void BuildRectangularBlockBuildings(WorldScaleConfig config, Random rng)
     {
         int buildingId = 0;
+        int maxGrid = (int)MathF.Floor((HalfSize - 36f) / RoadTileSize);
+        int northBuildLimitGz = NorthRingGridZ;
+        int southBuildLimitGz = Math.Min(maxGrid, SouthRingGridZ + 3);
+        int eastBuildLimitGx = Math.Min(maxGrid, OuterRingHalfXGrid + 3);
+        int westBuildLimitGx = -eastBuildLimitGx;
 
-        // 1. 沿所有铺装街道两侧自然排布建筑：CBD 内布摩天楼/商业楼，郊区乡村沿弯道两侧布独栋民房！
-        // 建筑天然顺着街道切线朝向道路，既整齐又有弯曲都市与乡间风情，且 100% 严防占道重叠！
-        for (int eIdx = 0; eIdx < Roads.Edges.Count; eIdx++)
+        int hospGx = WorldToGrid(HospitalPoint.X);
+        int hospGz = WorldToGrid(HospitalPoint.Z);
+        int supGx  = WorldToGrid(SupermarketPoint.X);
+        int supGz  = WorldToGrid(SupermarketPoint.Z);
+
+        // 1. 优先安放医院与超市两座地标商业楼（正门严格朝南 0° 面向东西主干道斑马线，退让 >= 4.2m！）
+        void PlaceLandmarkBuilding(int gx, int gz, bool isHospital, bool isSupermarket)
         {
-            var e = Roads.Edges[eIdx];
-            if (e.Type == RoadType.DirtTrack) continue;
+            float bx = GridToWorld(gx);
+            float bz = GridToWorld(gz);
+            if (_roadTileLookup.ContainsKey((gx, gz))) return;
+            float baseY = SampleRawTerrainHeight(bx, bz);
+            const float scale = 11.2f;
+            const float halfExt = 5.4f; // 距路格边界 10.0m -> 净退让 4.6m >= 4.0m！
+            Buildings.Add(new BuildingFootprint(
+                Id: buildingId++,
+                Kind: BuildingKind.Commercial,
+                VariantIndex: isHospital ? 0 : 1,
+                CenterX: bx,
+                CenterZ: bz,
+                BaseY: baseY,
+                HalfWidth: halfExt,
+                HalfDepth: halfExt,
+                Scale: scale,
+                RotationY: 0f, // 正面朝南(+Z)正对东西主轴
+                IsSupermarket: isSupermarket,
+                IsHospital: isHospital));
+        }
 
-            var na = Roads.Nodes[e.FromNodeId];
-            var nb = Roads.Nodes[e.ToNodeId];
-            // 仅在城市核心与郊区乡村带建房（旷野与北山保持自然开阔）
-            if (na.Z < WildernessStartZ - 4f && nb.Z < WildernessStartZ - 4f) continue;
+        PlaceLandmarkBuilding(hospGx, hospGz, isHospital: true, isSupermarket: false);
+        PlaceLandmarkBuilding(supGx, supGz, isHospital: false, isSupermarket: true);
 
-            float dx = nb.X - na.X;
-            float dz = nb.Z - na.Z;
-            float len = MathF.Sqrt(dx * dx + dz * dz);
-            if (len < 30f) continue;
-
-            float ux = dx / len;
-            float uz = dz / len;
-            // 右侧法向量 right = (-uz, ux)
-            float rx = -uz;
-            float rz = ux;
-            // 建筑面朝街道中心（朝向 -right）
-            float facingRoadYaw = MathF.Atan2(-rx, -rz);
-
-            bool isUrbanEdge = na.IsUrbanCore && nb.IsUrbanCore;
-            float spacing = isUrbanEdge ? 25f : 27f;
-            int slots = Math.Max(1, (int)((len - 22f) / spacing));
-
-            for (int s = 0; s < slots; s++)
+        // 2. 遍历正交网格街区：在所有合法非道路临街格中规律排布建筑，保留适当街区口袋公园与呼吸感
+        for (int gz = northBuildLimitGz; gz <= southBuildLimitGz; gz++)
+        {
+            for (int gx = westBuildLimitGx; gx <= eastBuildLimitGx; gx++)
             {
-                float t = (s + 0.5f) / slots;
-                // 离路口保持安全退距，避免转角挡视野与占道
-                float distFromEnd = MathF.Min(t * len, (1f - t) * len);
-                if (distFromEnd < 16f) continue;
+                if (_roadTileLookup.ContainsKey((gx, gz))) continue;
+                if ((gx == hospGx && gz == hospGz) || (gx == supGx && gz == supGz)) continue;
 
-                // 郊区乡村留出 28% 自然庭院草地空隙
-                if (!isUrbanEdge && rng.NextDouble() < 0.28) continue;
+                // 绝不盖进中央 3×3 矩形公园广场（留给抗灾资料馆与大片公园绿地）
+                if (Math.Abs(gx) <= ParkHalfExtentGrid && Math.Abs(gz - CenterGridZ) <= ParkHalfExtentGrid)
+                    continue;
 
-                float roadX = na.X + dx * t;
-                float roadZ = na.Z + dz * t;
-                if (roadZ < WildernessStartZ + 8f) continue;
+                float bx = GridToWorld(gx);
+                float bz = GridToWorld(gz);
+                if (bz < WildernessStartZ + 12f) continue;
+
+                // 严格避开城郊固定停机坪周围 28m 净空区
+                float hpDx = bx - HelipadPoint.X;
+                float hpDz = bz - HelipadPoint.Z;
+                if (hpDx * hpDx + hpDz * hpDz < 28f * 28f) continue;
+
+                // 查找最近的正交邻街方向，锁定建筑朝向为 0°/90°/180°/270°（无临街道路的街区最腹地留作绿地！）
+                bool roadS = _roadTileLookup.ContainsKey((gx, gz + 1));
+                bool roadN = _roadTileLookup.ContainsKey((gx, gz - 1));
+                bool roadE = _roadTileLookup.ContainsKey((gx + 1, gz));
+                bool roadW = _roadTileLookup.ContainsKey((gx - 1, gz));
+
+                float rotY;
+                if (roadS) rotY = 0f;                   // 正面朝南 (+Z)
+                else if (roadN) rotY = MathF.PI;        // 正面朝北 (-Z)
+                else if (roadE) rotY = MathF.PI * 0.5f; // 正面朝东 (+X)
+                else if (roadW) rotY = -MathF.PI * 0.5f;// 正面朝西 (-X)
+                else continue;                          // 非临街的街区中心格保留为开阔草坪/口袋公园，杜绝过度拥挤！
+
+                bool isUrban = Math.Abs(gx) <= OuterRingHalfXGrid && gz >= NorthRingGridZ && gz <= SouthRingGridZ;
+
+                // 适度留白：城区留出 ~28% 街角/口袋绿地，郊区留出 ~45% 田园庭院空隙，画面呼吸感极佳
+                double skipChance = isUrban ? 0.28 : 0.45;
+                if (rng.NextDouble() < skipChance) continue;
 
                 BuildingKind kind;
                 float scale;
@@ -499,53 +806,39 @@ public sealed class CityLayout
                 float halfD;
                 int variant;
 
-                float distToPark = MathF.Sqrt((roadX - CentralParkCenter.X) * (roadX - CentralParkCenter.X) + (roadZ - CentralParkCenter.Z) * (roadZ - CentralParkCenter.Z));
-
-                if (isUrbanEdge)
+                if (isUrban)
                 {
-                    bool skyscraper = distToPark < BeltwayRadiusX * 0.65f && rng.NextDouble() < 0.52;
+                    bool nearCenter = Math.Abs(gx) <= ParkHalfExtentGrid + 3 && Math.Abs(gz - CenterGridZ) <= ParkHalfExtentGrid + 3;
+                    bool skyscraper = nearCenter && rng.NextDouble() < 0.45;
                     kind = skyscraper ? BuildingKind.Skyscraper : BuildingKind.Commercial;
                     if (skyscraper)
                     {
-                        scale = 12.0f + (float)rng.NextDouble() * 3.8f; // 占地 ~16-21m，高 35-46m
-                        halfW = 0.72f * scale;
-                        halfD = 0.72f * scale;
+                        scale = 8.4f + (float)rng.NextDouble() * 1.4f; // 占地 ~11.2m × 11.2m，高 25~32m
+                        halfW = 5.6f;
+                        halfD = 5.6f;
                         variant = rng.Next(0, 5);
                     }
                     else
                     {
-                        scale = 14.0f + (float)rng.NextDouble() * 3.8f; // 占地 ~13-17m，高 18-23m
-                        halfW = 0.52f * scale;
-                        halfD = 0.52f * scale;
+                        scale = 10.2f + (float)rng.NextDouble() * 1.6f; // 占地 ~10.8m × 10.8m，高 13~17m
+                        halfW = 5.4f;
+                        halfD = 5.4f;
                         variant = rng.Next(0, 8);
                     }
                 }
                 else
                 {
                     kind = BuildingKind.SuburbanHouse;
-                    scale = 9.5f + (float)rng.NextDouble() * 2.2f; // 占地 ~12-15m，高 8-10m
-                    halfW = 0.68f * scale;
-                    halfD = 0.62f * scale;
+                    scale = 7.6f + (float)rng.NextDouble() * 1.4f; // 占地 ~10.2m × 9.6m，舒适郊区独栋民居
+                    halfW = 5.1f;
+                    halfD = 4.9f;
                     variant = rng.Next(0, 8);
                 }
 
-                float radiusFootprint = MathF.Sqrt(halfW * halfW + halfD * halfD);
-                float setback = e.RoadWidthMeters * 0.5f + e.SidewalkWidthMeters + MathF.Max(halfW, halfD) + 3.5f;
-                float bx = roadX + rx * setback;
-                float bz = roadZ + rz * setback;
-
-                if (MathF.Abs(bx) > HalfSize * 0.92f || bz > HalfSize * 0.90f || bz < WildernessStartZ + 10f)
+                // 严格校验：与全部邻近道路边缘退让 >= 4.0m（路格半径 10m + 建筑半宽 <= 5.6m => 净距 >= 4.4m），且无任何建筑重叠
+                if (IsNearAnyRoad(bx, bz, extraPadding: MathF.Max(halfW, halfD) + 4.0f))
                     continue;
-
-                // 绝不盖进中心环岛公园内部
-                float dPark = MathF.Sqrt((bx - CentralParkCenter.X) * (bx - CentralParkCenter.X) + (bz - CentralParkCenter.Z) * (bz - CentralParkCenter.Z));
-                if (dPark < RoundaboutRadius + MathF.Max(halfW, halfD) + 6f)
-                    continue;
-
-                // 严查零占道（覆盖旋转后外接半径）与零建筑重叠
-                if (IsNearAnyRoad(bx, bz, extraPadding: MathF.Max(halfW, halfD) + 2.5f))
-                    continue;
-                if (IsInsideAnyBuilding(bx, bz, padding: radiusFootprint * 0.85f + 2.0f))
+                if (IsInsideAnyBuilding(bx, bz, padding: MathF.Max(halfW, halfD) + 2.5f))
                     continue;
 
                 float baseY = SampleRawTerrainHeight(bx, bz);
@@ -559,19 +852,21 @@ public sealed class CityLayout
                     HalfWidth: halfW,
                     HalfDepth: halfD,
                     Scale: scale,
-                    RotationY: facingRoadYaw,
+                    RotationY: rotY,
                     IsSupermarket: false,
                     IsHospital: false));
             }
         }
 
-        // 2. 在北山避难高地营地旁布置少量避难木屋/应急站（严查不占盘山道）
+        // 3. 在北山避难高地营地旁布置少量避难应急站（朝南 0° 正交放置，严查不占路）
         for (int i = 0; i < SafeZoneCamps.Count; i++)
         {
             var camp = SafeZoneCamps[i];
-            float sx = camp.X + 20f;
-            float sz = camp.Z - 14f;
-            if (MathF.Abs(sx) < HalfSize * 0.88f && sz > -HalfSize * 0.90f && !IsNearAnyRoad(sx, sz, extraPadding: 9f) && !IsInsideAnyBuilding(sx, sz, padding: 9f))
+            float sx = camp.X + RoadTileSize;
+            float sz = camp.Z - RoadTileSize;
+            if (MathF.Abs(sx) < HalfSize * 0.88f && sz > -HalfSize * 0.90f
+                && !IsNearAnyRoad(sx, sz, extraPadding: 9.5f)
+                && !IsInsideAnyBuilding(sx, sz, padding: 9f))
             {
                 float baseY = SampleRawTerrainHeight(sx, sz);
                 Buildings.Add(new BuildingFootprint(
@@ -581,9 +876,9 @@ public sealed class CityLayout
                     CenterX: sx,
                     CenterZ: sz,
                     BaseY: baseY,
-                    HalfWidth: 6.0f,
-                    HalfDepth: 5.5f,
-                    Scale: 9.0f,
+                    HalfWidth: 5.2f,
+                    HalfDepth: 5.0f,
+                    Scale: 8.2f,
                     RotationY: 0f,
                     IsSupermarket: false,
                     IsHospital: false));
@@ -593,39 +888,54 @@ public sealed class CityLayout
 
     private void BuildTrees(WorldScaleConfig config, Random rng)
     {
-        // 1. 中央环岛公园内林木环绕（中心留出 14.5m 半径给城市抗灾资料馆广场与建筑）
-        for (int i = 0; i < 24; i++)
+        // 1. 中央矩形公园广场内林木环绕（中央留出 14.5m 半径给城市抗灾资料馆广场，边界以内 27m 整齐绿化）
+        float parkBound = (ParkHalfExtentGrid + 0.5f) * RoadTileSize - 3.5f; // 26.5m
+        for (int i = 0; i < 28; i++)
         {
-            float ang = (float)(rng.NextDouble() * Math.PI * 2);
-            float maxRad = MathF.Max(16f, RoundaboutRadius - 12f);
-            float rad = 14.5f + (float)rng.NextDouble() * MathF.Max(2f, maxRad - 14.5f);
-            float tx = CentralParkCenter.X + MathF.Cos(ang) * rad;
-            float tz = CentralParkCenter.Z + MathF.Sin(ang) * rad;
-            Trees.Add(new TreePlacement(tx, SampleTerrainHeight(tx, tz), tz, 11f + (float)rng.NextDouble() * 5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.65));
+            float tx = CentralParkCenter.X + (float)(rng.NextDouble() * 2 - 1) * parkBound;
+            float tz = CentralParkCenter.Z + (float)(rng.NextDouble() * 2 - 1) * parkBound;
+            float dLib = MathF.Sqrt((tx - LibraryPoint.X) * (tx - LibraryPoint.X) + (tz - LibraryPoint.Z) * (tz - LibraryPoint.Z));
+            if (dLib < 14.8f) continue;
+            Trees.Add(new TreePlacement(tx, SampleTerrainHeight(tx, tz), tz, 10.5f + (float)rng.NextDouble() * 4.5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.65));
         }
 
-        // 2. 旷野散落林木与北部山脉松林（严格避开全部弯曲道路与建筑）
-        int wildTreeTarget = config.Preset == WorldPreset.LargeMetropolis ? 440 : (config.Preset == WorldPreset.SmallTown ? 180 : 300);
-        for (int i = 0; i < wildTreeTarget * 3 && Trees.Count < wildTreeTarget + 24; i++)
+        // 2. 城区街区口袋绿地树木（在街区空地/建筑间隙点缀树荫，绝不占道不穿墙）
+        int urbanTreeQuota = config.Preset == WorldPreset.LargeMetropolis ? 90 : (config.Preset == WorldPreset.SmallTown ? 32 : 55);
+        for (int i = 0; i < urbanTreeQuota * 4 && Trees.Count < 28 + urbanTreeQuota; i++)
+        {
+            float tx = (float)(rng.NextDouble() * 2 - 1) * BeltwayRadiusX;
+            float tz = GridToWorld(NorthRingGridZ) + (float)rng.NextDouble() * (GridToWorld(SouthRingGridZ) - GridToWorld(NorthRingGridZ));
+            if (ClassifyZone(tx, tz) != ZoneType.UrbanCore) continue;
+            if (IsNearAnyRoad(tx, tz, extraPadding: 3.5f)) continue;
+            if (IsInsideAnyBuilding(tx, tz, padding: 3.5f)) continue;
+            Trees.Add(new TreePlacement(tx, SampleTerrainHeight(tx, tz), tz, 9.5f + (float)rng.NextDouble() * 4.0f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.50));
+        }
+
+        // 3. 旷野散落林木与北部山脉松林
+        int wildTreeTarget = config.Preset == WorldPreset.LargeMetropolis ? 420 : (config.Preset == WorldPreset.SmallTown ? 170 : 280);
+        int targetTotal = Trees.Count + wildTreeTarget;
+        for (int i = 0; i < wildTreeTarget * 3 && Trees.Count < targetTotal; i++)
         {
             float tx = (float)(rng.NextDouble() * 2 - 1) * HalfSize * 0.94f;
-            float tz = -HalfSize * 0.95f + (float)rng.NextDouble() * (HalfSize * 0.95f + WildernessStartZ + 18f);
+            float tz = -HalfSize * 0.95f + (float)rng.NextDouble() * (HalfSize * 0.95f + WildernessStartZ + 12f);
 
             if (IsNearAnyRoad(tx, tz, extraPadding: 5.5f)) continue;
             if (IsInsideAnyBuilding(tx, tz, padding: 4.5f)) continue;
+            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 26f * 26f) continue;
 
             float ty = SampleTerrainHeight(tx, tz);
             Trees.Add(new TreePlacement(tx, ty, tz, 10.5f + (float)rng.NextDouble() * 6.5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.70));
         }
 
-        // 3. 郊区乡村田野林带
-        for (int i = 0; i < 160; i++)
+        // 4. 郊区乡村田野林带
+        for (int i = 0; i < 150; i++)
         {
             float tx = (float)(rng.NextDouble() * 2 - 1) * HalfSize * 0.92f;
             float tz = WildernessStartZ + (float)rng.NextDouble() * (HalfSize * 0.90f - WildernessStartZ);
             if (ClassifyZone(tx, tz) != ZoneType.SuburbanRural) continue;
-            if (IsNearAnyRoad(tx, tz, extraPadding: 4.0f)) continue;
-            if (IsInsideAnyBuilding(tx, tz, padding: 4.0f)) continue;
+            if (IsNearAnyRoad(tx, tz, extraPadding: 4.5f)) continue;
+            if (IsInsideAnyBuilding(tx, tz, padding: 4.5f)) continue;
+            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 26f * 26f) continue;
 
             float ty = SampleTerrainHeight(tx, tz);
             Trees.Add(new TreePlacement(tx, ty, tz, 9.5f + (float)rng.NextDouble() * 5.0f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.55));
@@ -694,16 +1004,16 @@ public sealed class CityLayout
         return (x, z);
     }
 
+    /// <summary>
+    /// 精确检查某点是否侵入任何正交道路格网（或 RoadGraph 边）的保护范围，用于建筑退让 >= 4m 与树木避障
+    /// </summary>
     public bool IsNearAnyRoad(float x, float z, float extraPadding = 0f)
     {
-        for (int i = 0; i < Roads.Edges.Count; i++)
+        float halfTile = RoadTileSize * 0.5f + extraPadding;
+        for (int i = 0; i < RoadTiles.Count; i++)
         {
-            var e = Roads.Edges[i];
-            if (e.FromNodeId > e.ToNodeId) continue;
-            var na = Roads.Nodes[e.FromNodeId];
-            var nb = Roads.Nodes[e.ToNodeId];
-            float halfBand = e.RoadWidthMeters * 0.5f + e.SidewalkWidthMeters + extraPadding;
-            if (PointToSegmentDistSq(x, z, na.X, na.Z, nb.X, nb.Z) <= halfBand * halfBand)
+            var t = RoadTiles[i];
+            if (MathF.Abs(x - t.CenterX) < halfTile && MathF.Abs(z - t.CenterZ) < halfTile)
                 return true;
         }
         return false;
@@ -720,6 +1030,8 @@ public sealed class CityLayout
         float t = Math.Clamp(((px - ax) * abx + (pz - az) * abz) / abLenSq, 0f, 1f);
         float cx = ax + abx * t;
         float cz = az + abz * t;
-        return (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+        float dx = px - cx;
+        float dz = pz - cz;
+        return dx * dx + dz * dz;
     }
 }

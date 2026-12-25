@@ -487,6 +487,10 @@ public sealed class NPCAgent
     /// </summary>
     public bool HasEscapedRegion { get; set; }
     public string EscapedDirectionLabel { get; set; } = string.Empty;
+    /// <summary>
+    /// 是否已登上城郊停机坪应急直升机等待起飞（登机后从地面步行渲染隐藏，若飞机起飞前遭极端打击报废则负伤迫降下机）
+    /// </summary>
+    public bool IsBoardedEvacAircraft { get; set; }
 
     // 认知信念
     public float DisasterConfidence { get; set; } = 0.08f;

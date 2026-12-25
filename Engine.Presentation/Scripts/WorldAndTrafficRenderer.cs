@@ -40,6 +40,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 	public bool ShowFullRoadHeatmap { get; set; } = false;
 
 	private Node3D _staticWorldRoot = null!;
+	private readonly RoadNetworkBeautifier _roadBeautifier = new();
 	private MultiMeshInstance3D _roadHeatmapMmi = null!;
 	private MultiMeshInstance3D _kolBeaconMmi = null!;
 	private MultiMeshInstance3D _kolAuraMmi = null!;
@@ -48,6 +49,15 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private MultiMeshInstance3D _shelterBeaconMmi = null!;
 	private MultiMeshInstance3D _relicBeaconMmi = null!;
 	private MultiMeshInstance3D _relicRingMmi = null!;
+
+	// 城郊固定停机坪与 3D 应急直升机动态节点（预热旋翼加速 + 起飞垂直拉升飞离天际）
+	private Node3D? _heliRoot;
+	private Node3D? _heliMainRotor;
+	private Node3D? _heliTailRotor;
+	private StandardMaterial3D? _heliBodyMat;
+	private readonly List<StandardMaterial3D> _helipadLightMats = new(4);
+	private float _heliDepartAnimSec;
+	private float _heliRotorAngle;
 	private DisasterVfxManager _vfxManager = null!;
 	private MeshInstance3D _selectionRing = null!;
 
@@ -186,6 +196,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			}
 		}
 
+		_roadBeautifier.EnsureAssetsLoaded();
 		GD.Print($"[WorldAndTrafficRenderer] Kenney 资产归一化加载完成: 摩天楼={SkyscraperMeshes.Count}, 商业={CommercialMeshes.Count}, 郊区={SuburbBuildingMeshes.Count}, 树={(TreeLargeMesh != null ? "已加载" : "兜底")}");
 	}
 
@@ -253,11 +264,12 @@ public partial class WorldAndTrafficRenderer : Node3D
 		BuildLayoutBuildings(layout);
 		BuildTrees(layout);
 		BuildLandmarkMarkers(layout);
+		BuildEvacuationHelipad(engine);
 	}
 
 	private void BuildTerrainMesh(CityLayout layout)
 	{
-		const int gridN = 96;
+		const int gridN = 128;
 		float span = layout.MapSize * 1.18f;
 		float halfSpan = span * 0.5f;
 		float step = span / gridN;
@@ -362,196 +374,21 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildStaticRoadNetwork(CityLayout layout)
 	{
-		var roads = layout.Roads;
-
-		// 使用 SurfaceTool 生成按 6m 细分采样真实 3D 地形高度的连续贴地道路丝带网格（仅 3 个 Mesh = 3 Draw Calls），
-		// 彻底杜绝起伏丘陵/山坡把长路段埋入地下，且环岛/弯曲外环/乡间弯道/S形盘山公路 100% 严丝合缝贴地！
-		var asphaltSt = new SurfaceTool();
-		asphaltSt.Begin(Mesh.PrimitiveType.Triangles);
-
-		var sidewalkSt = new SurfaceTool();
-		sidewalkSt.Begin(Mesh.PrimitiveType.Triangles);
-
-		var lineSt = new SurfaceTool();
-		lineSt.Begin(Mesh.PrimitiveType.Triangles);
-
-		bool hasAsphalt = false, hasSidewalk = false, hasLines = false;
-
-		for (int i = 0; i < roads.Edges.Count; i++)
-		{
-			var e = roads.Edges[i];
-			if (e.FromNodeId >= e.ToNodeId) continue;
-
-			var na = roads.Nodes[e.FromNodeId];
-			var nb = roads.Nodes[e.ToNodeId];
-			float dx = nb.X - na.X;
-			float dz = nb.Z - na.Z;
-			float len2D = MathF.Sqrt(dx * dx + dz * dz);
-			if (len2D < 0.5f) continue;
-
-			float ux = dx / len2D;
-			float uz = dz / len2D;
-			// 统一右手系右侧法向量 right = (-uz, ux) = dir.Cross(Vector3.Up)
-			float rx = -uz;
-			float rz = ux;
-
-			int segs = Math.Max(2, (int)MathF.Ceiling(len2D / 6.0f));
-			float halfRoad = e.RoadWidthMeters * 0.5f;
-			float swWidth = e.SidewalkWidthMeters;
-
-			Color surfCol = e.Type switch
-			{
-				RoadType.Arterial  => new Color(0.14f, 0.16f, 0.19f),
-				RoadType.Collector => new Color(0.17f, 0.19f, 0.22f),
-				RoadType.Rural     => new Color(0.22f, 0.24f, 0.27f),
-				_                  => new Color(0.45f, 0.36f, 0.23f) // 盘山土路
-			};
-			Color swCol = new(0.54f, 0.57f, 0.61f);
-			Color lineCol = new(0.92f, 0.74f, 0.18f);
-
-			for (int k = 0; k < segs; k++)
-			{
-				float t0 = (float)k / segs;
-				float t1 = (float)(k + 1) / segs;
-
-				float cx0 = na.X + dx * t0;
-				float cz0 = na.Z + dz * t0;
-				float cx1 = na.X + dx * t1;
-				float cz1 = na.Z + dz * t1;
-
-				float y0 = SampleCrossSectionMaxHeight(layout, cx0, cz0, rx, rz, halfRoad + swWidth) + 0.18f;
-				float y1 = SampleCrossSectionMaxHeight(layout, cx1, cz1, rx, rz, halfRoad + swWidth) + 0.18f;
-
-				// 1. 车行道主丝带
-				AppendRibbonQuad(asphaltSt, cx0, y0, cz0, cx1, y1, cz1, rx, rz, -halfRoad, halfRoad, surfCol);
-				hasAsphalt = true;
-
-				if (e.Type != RoadType.DirtTrack)
-				{
-					// 2. 左右两侧浅灰凸起人行道（高出车行道 +0.08m）
-					AppendRibbonQuad(sidewalkSt, cx0, y0 + 0.08f, cz0, cx1, y1 + 0.08f, cz1, rx, rz, halfRoad, halfRoad + swWidth, swCol);
-					AppendRibbonQuad(sidewalkSt, cx0, y0 + 0.08f, cz0, cx1, y1 + 0.08f, cz1, rx, rz, -(halfRoad + swWidth), -halfRoad, swCol);
-					hasSidewalk = true;
-
-					// 3. 双向黄色中分标线
-					float halfLine = e.Type == RoadType.Arterial ? 0.22f : 0.13f;
-					AppendRibbonQuad(lineSt, cx0, y0 + 0.04f, cz0, cx1, y1 + 0.04f, cz1, rx, rz, -halfLine, halfLine, lineCol);
-					hasLines = true;
-				}
-			}
-		}
-
-		// 4. 在每个路口节点处用 12 边形贴地圆盘无缝衔接弯道与交叉口（消除多路交汇处的 V 形豁口）
-		for (int i = 0; i < roads.Nodes.Count; i++)
-		{
-			var node = roads.Nodes[i];
-			float maxHalfW = 0f;
-			float maxSw = 0f;
-			bool paved = false;
-			for (int k = 0; k < node.OutgoingEdgeIds.Count; k++)
-			{
-				var e = roads.Edges[node.OutgoingEdgeIds[k]];
-				if (e.Type != RoadType.DirtTrack) paved = true;
-				if (e.RoadWidthMeters * 0.5f > maxHalfW) maxHalfW = e.RoadWidthMeters * 0.5f;
-				if (e.SidewalkWidthMeters > maxSw) maxSw = e.SidewalkWidthMeters;
-			}
-			if (maxHalfW < 1f) continue;
-
-			float ny = SampleCrossSectionMaxHeight(layout, node.X, node.Z, 1f, 0f, maxHalfW + maxSw) + 0.19f;
-			Color capCol = paved ? new Color(0.15f, 0.17f, 0.20f) : new Color(0.45f, 0.36f, 0.23f);
-			AppendFlatDisc(asphaltSt, node.X, ny, node.Z, maxHalfW * 1.08f, 12, capCol);
-			hasAsphalt = true;
-		}
-
-		if (hasAsphalt)
-		{
-			asphaltSt.GenerateNormals();
-			_staticWorldRoot.AddChild(new MeshInstance3D
-			{
-				Name = "TerrainFittedRoads",
-				Mesh = asphaltSt.Commit(),
-				MaterialOverride = new StandardMaterial3D { VertexColorUseAsAlbedo = true, Roughness = 0.88f }
-			});
-		}
-
-		if (hasSidewalk)
-		{
-			sidewalkSt.GenerateNormals();
-			_staticWorldRoot.AddChild(new MeshInstance3D
-			{
-				Name = "TerrainFittedSidewalks",
-				Mesh = sidewalkSt.Commit(),
-				MaterialOverride = new StandardMaterial3D { VertexColorUseAsAlbedo = true, Roughness = 0.82f }
-			});
-		}
-
-		if (hasLines)
-		{
-			lineSt.GenerateNormals();
-			_staticWorldRoot.AddChild(new MeshInstance3D
-			{
-				Name = "TerrainFittedRoadLines",
-				Mesh = lineSt.Commit(),
-				MaterialOverride = new StandardMaterial3D
-				{
-					VertexColorUseAsAlbedo = true,
-					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
-				}
-			});
-		}
-	}
-
-	private static float SampleCrossSectionMaxHeight(CityLayout layout, float cx, float cz, float rx, float rz, float halfSpan)
-	{
-		float hc = layout.SampleTerrainHeight(cx, cz);
-		float hl = layout.SampleTerrainHeight(cx - rx * halfSpan, cz - rz * halfSpan);
-		float hr = layout.SampleTerrainHeight(cx + rx * halfSpan, cz + rz * halfSpan);
-		return MathF.Max(hc, MathF.Max(hl, hr));
+		_roadBeautifier.Build(_staticWorldRoot, layout);
 	}
 
 	/// <summary>
-	/// 与 BuildStaticRoadNetwork 逐段丝带完全同源的路面/人行道顶面高度采样，确保斜坡上人车绝不穿进路面下
+	/// 与正交 20m 模块化拼路完全同源的路面/人行道顶面高度采样（含北山斜坡线性插值），确保斜坡上人车绝不穿进路面或悬空
 	/// </summary>
 	public static float SampleRoadEdgeSurfaceY(CityLayout layout, int edgeId, float progress, bool onSidewalk, float worldX, float worldZ)
 	{
 		float localTerrainY = layout.SampleTerrainHeight(worldX, worldZ);
-		var roads = layout.Roads;
-		if (edgeId < 0 || edgeId >= roads.Edges.Count)
-			return localTerrainY + 0.04f;
-
-		var e = roads.Edges[edgeId];
-		// 统一对齐到 BuildStaticRoadNetwork 绘制丝带时的无向边方向 (From < To)
-		bool reversed = e.FromNodeId > e.ToNodeId;
-		var na = roads.Nodes[reversed ? e.ToNodeId : e.FromNodeId];
-		var nb = roads.Nodes[reversed ? e.FromNodeId : e.ToNodeId];
-		float t = Math.Clamp(reversed ? (1f - progress) : progress, 0f, 1f);
-
-		float dx = nb.X - na.X;
-		float dz = nb.Z - na.Z;
-		float len2D = MathF.Sqrt(dx * dx + dz * dz);
-		if (len2D < 0.5f) return localTerrainY + 0.22f;
-
-		float rx = -(dz / len2D);
-		float rz = dx / len2D;
-		float halfSpan = e.RoadWidthMeters * 0.5f + e.SidewalkWidthMeters;
-
-		int segs = Math.Max(2, (int)MathF.Ceiling(len2D / 6.0f));
-		float segF = t * segs;
-		int k = Math.Clamp((int)MathF.Floor(segF), 0, segs - 1);
-		float frac = Math.Clamp(segF - k, 0f, 1f);
-
-		float t0 = (float)k / segs;
-		float t1 = (float)(k + 1) / segs;
-		float y0 = SampleCrossSectionMaxHeight(layout, na.X + dx * t0, na.Z + dz * t0, rx, rz, halfSpan) + 0.18f;
-		float y1 = SampleCrossSectionMaxHeight(layout, na.X + dx * t1, na.Z + dz * t1, rx, rz, halfSpan) + 0.18f;
-		float surfaceY = y0 + (y1 - y0) * frac;
-
-		if (onSidewalk && e.Type != RoadType.DirtTrack)
-			surfaceY += 0.09f;
-		else
-			surfaceY += 0.02f;
-
-		return MathF.Max(surfaceY, localTerrainY + 0.04f);
+		if (layout.RoadTiles.Count > 0)
+		{
+			float tileSurfY = RoadNetworkBeautifier.SampleOrthogonalTileSurfaceY(layout, worldX, worldZ, onSidewalk);
+			return MathF.Max(tileSurfY, localTerrainY + 0.04f);
+		}
+		return localTerrainY + (onSidewalk ? RoadNetworkBeautifier.SidewalkSurfaceOffset : RoadNetworkBeautifier.RoadSurfaceOffset);
 	}
 
 	private static readonly float[] _smoothedNpcFootY = new float[4096];
@@ -593,7 +430,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X - r, npc.Z));
 					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z + r));
 					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z - r));
-					targetY = maxAround + (cost == Core.Simulation.Spatial.NavigationGrid.CostSidewalk ? 0.28f : 0.21f);
+					targetY = maxAround + (cost == Core.Simulation.Spatial.NavigationGrid.CostSidewalk ? (RoadNetworkBeautifier.SidewalkSurfaceOffset + 0.01f) : (RoadNetworkBeautifier.RoadSurfaceOffset + 0.03f));
 				}
 			}
 		}
@@ -614,45 +451,6 @@ public partial class WorldAndTrafficRenderer : Node3D
 		}
 
 		return targetY;
-	}
-
-	private static void AppendRibbonQuad(
-		SurfaceTool st,
-		float cx0, float y0, float cz0,
-		float cx1, float y1, float cz1,
-		float rx, float rz,
-		float leftOff, float rightOff,
-		Color color)
-	{
-		Vector3 p0L = new(cx0 + rx * leftOff,  y0, cz0 + rz * leftOff);
-		Vector3 p0R = new(cx0 + rx * rightOff, y0, cz0 + rz * rightOff);
-		Vector3 p1L = new(cx1 + rx * leftOff,  y1, cz1 + rz * leftOff);
-		Vector3 p1R = new(cx1 + rx * rightOff, y1, cz1 + rz * rightOff);
-
-		// Godot 俯视顺时针（CW）正面朝 +Y（与 BuildTerrainMesh 严格同向）
-		st.SetColor(color); st.AddVertex(p0L);
-		st.SetColor(color); st.AddVertex(p1L);
-		st.SetColor(color); st.AddVertex(p1R);
-
-		st.SetColor(color); st.AddVertex(p0L);
-		st.SetColor(color); st.AddVertex(p1R);
-		st.SetColor(color); st.AddVertex(p0R);
-	}
-
-	private static void AppendFlatDisc(SurfaceTool st, float cx, float y, float cz, float radius, int sides, Color color)
-	{
-		Vector3 center = new(cx, y, cz);
-		for (int i = 0; i < sides; i++)
-		{
-			float a0 = i * (MathF.PI * 2f / sides);
-			float a1 = (i + 1) * (MathF.PI * 2f / sides);
-			Vector3 p0 = new(cx + MathF.Cos(a0) * radius, y, cz + MathF.Sin(a0) * radius);
-			Vector3 p1 = new(cx + MathF.Cos(a1) * radius, y, cz + MathF.Sin(a1) * radius);
-
-			st.SetColor(color); st.AddVertex(center);
-			st.SetColor(color); st.AddVertex(p0);
-			st.SetColor(color); st.AddVertex(p1);
-		}
 	}
 
 	private static Transform3D BuildAlignedSegmentFrame(Vector3 pA, Vector3 pB, Vector3 mid)
@@ -916,16 +714,25 @@ public partial class WorldAndTrafficRenderer : Node3D
 		SyncKolMarkers(engine);
 		SyncBuiltShelters(engine);
 		SyncCivilizationRelics(engine);
+		SyncEvacuationHelipad(engine, deltaSec);
 		_vfxManager.Sync(engine, deltaSec);
 
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
 		{
 			var sel = engine.Agents[selectedNpcId];
-			float y = SampleNpcFootY(sel, engine.Layout, engine.NavGrid);
-			float pulse = 1.0f + Mathf.Sin(_clock * 6f) * 0.15f;
-			_selectionRing.Visible = true;
-			_selectionRing.Position = new Vector3(sel.X, y + 0.14f, sel.Z);
-			_selectionRing.Scale = new Vector3(pulse, 1f, pulse);
+			// 已登机或已乘机脱离的乘客隐藏地面选中光环，避免光环滞留停机坪空地闪烁
+			if (sel.IsBoardedEvacAircraft || sel.HasEscapedRegion)
+			{
+				_selectionRing.Visible = false;
+			}
+			else
+			{
+				float y = SampleNpcFootY(sel, engine.Layout, engine.NavGrid);
+				float pulse = 1.0f + Mathf.Sin(_clock * 6f) * 0.15f;
+				_selectionRing.Visible = true;
+				_selectionRing.Position = new Vector3(sel.X, y + 0.14f, sel.Z);
+				_selectionRing.Scale = new Vector3(pulse, 1f, pulse);
+			}
 		}
 		else
 		{
@@ -962,12 +769,12 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 			var na = roads.Nodes[e.FromNodeId];
 			var nb = roads.Nodes[e.ToNodeId];
-			float yA = layout.SampleTerrainHeight(na.X, na.Z);
-			float yB = layout.SampleTerrainHeight(nb.X, nb.Z);
+			float yA = RoadNetworkBeautifier.SampleOrthogonalTileSurfaceY(layout, na.X, na.Z, onSidewalk: false) + 0.12f;
+			float yB = RoadNetworkBeautifier.SampleOrthogonalTileSurfaceY(layout, nb.X, nb.Z, onSidewalk: false) + 0.12f;
 
 			// 按单向边右偏半幅，热力图可精准区分“北行堵死、南行畅通”的方向性拥堵！
-			Vector3 pA = new(na.X, yA + 0.32f, na.Z);
-			Vector3 pB = new(nb.X, yB + 0.32f, nb.Z);
+			Vector3 pA = new(na.X, yA, na.Z);
+			Vector3 pB = new(nb.X, yB, nb.Z);
 			Vector3 mid = (pA + pB) * 0.5f;
 			float len = MathF.Max(1f, (pB - pA).Length());
 
@@ -1202,5 +1009,195 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 		beaconMm.VisibleInstanceCount = idx;
 		ringMm.VisibleInstanceCount = idx;
+	}
+
+	/// <summary>
+	/// 建造城郊平坦停机坪（混凝土圆盘 + 警示黄环 + 白色 H 标线 + 4 角航空灯）与 3D 应急救援直升机
+	/// </summary>
+	private void BuildEvacuationHelipad(SimulationEngine engine)
+	{
+		_heliRoot = null;
+		_heliMainRotor = null;
+		_heliTailRotor = null;
+		_heliBodyMat = null;
+		_helipadLightMats.Clear();
+		_heliDepartAnimSec = 0f;
+		_heliRotorAngle = 0f;
+
+		var pad = engine.Helipad;
+		var padRoot = new Node3D
+		{
+			Name = "EvacuationHelipadRoot",
+			Position = new Vector3(pad.X, pad.BaseY, pad.Z)
+		};
+		_staticWorldRoot.AddChild(padRoot);
+
+		// 1. 混凝土圆盘停机坪（直径 22m）
+		var padDisc = new MeshInstance3D
+		{
+			Mesh = new CylinderMesh { TopRadius = 11.2f, BottomRadius = 12.0f, Height = 0.36f, RadialSegments = 24 },
+			Position = new Vector3(0f, 0.18f, 0f),
+			MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.24f, 0.27f, 0.32f), Roughness = 0.88f }
+		};
+		padRoot.AddChild(padDisc);
+
+		// 2. 黄色外警示环
+		var yellowRing = new MeshInstance3D
+		{
+			Mesh = new TorusMesh { InnerRadius = 8.4f, OuterRadius = 9.1f, Rings = 28, RingSegments = 8 },
+			Position = new Vector3(0f, 0.38f, 0f),
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+			MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.96f, 0.78f, 0.18f), ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded }
+		};
+		padRoot.AddChild(yellowRing);
+
+		// 3. 白色 H 标线（三根扁条组成）
+		var hMat = new StandardMaterial3D { AlbedoColor = new Color(0.96f, 0.98f, 1.0f), ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded };
+		void AddHBar(Vector3 size, Vector3 pos)
+		{
+			padRoot.AddChild(new MeshInstance3D
+			{
+				Mesh = new BoxMesh { Size = size },
+				Position = pos,
+				CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+				MaterialOverride = hMat
+			});
+		}
+		AddHBar(new Vector3(1.1f, 0.08f, 8.0f), new Vector3(-2.6f, 0.38f, 0f));
+		AddHBar(new Vector3(1.1f, 0.08f, 8.0f), new Vector3(2.6f, 0.38f, 0f));
+		AddHBar(new Vector3(5.2f, 0.08f, 1.1f), new Vector3(0f, 0.38f, 0f));
+
+		// 4. 四角航空导航闪烁灯
+		for (int c = 0; c < 4; c++)
+		{
+			float ang = (c * 0.5f + 0.25f) * Mathf.Pi;
+			var lm = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(1.0f, 0.72f, 0.18f),
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			};
+			_helipadLightMats.Add(lm);
+			padRoot.AddChild(new MeshInstance3D
+			{
+				Mesh = new SphereMesh { Radius = 0.45f, Height = 0.9f, RadialSegments = 8, Rings = 6 },
+				Position = new Vector3(Mathf.Cos(ang) * 10.6f, 0.65f, Mathf.Sin(ang) * 10.6f),
+				CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+				MaterialOverride = lm
+			});
+		}
+
+		// 5. 3D 应急救援直升机（红白双色机身 + 玻璃座舱 + 尾梁尾翼 + 双撬起落架 + 主/尾旋翼）
+		_heliRoot = new Node3D { Name = "EvacHelicopter", Position = new Vector3(0f, 0.38f, 0f) };
+		padRoot.AddChild(_heliRoot);
+
+		_heliBodyMat = new StandardMaterial3D { AlbedoColor = new Color(0.92f, 0.22f, 0.18f), Roughness = 0.42f, Metallic = 0.2f };
+		var whiteMat = new StandardMaterial3D { AlbedoColor = new Color(0.95f, 0.96f, 0.98f), Roughness = 0.45f };
+		var glassMat = new StandardMaterial3D { AlbedoColor = new Color(0.14f, 0.32f, 0.48f), Roughness = 0.15f, Metallic = 0.5f };
+		var darkMat = new StandardMaterial3D { AlbedoColor = new Color(0.16f, 0.18f, 0.22f), Roughness = 0.7f };
+
+		// 主机身与顶部白带
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(3.2f, 2.2f, 6.4f) }, Position = new Vector3(0f, 2.1f, 0f), MaterialOverride = _heliBodyMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(3.3f, 0.55f, 5.2f) }, Position = new Vector3(0f, 2.3f, 0.2f), MaterialOverride = whiteMat });
+		// 驾驶舱前挡风玻璃
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(2.9f, 1.35f, 1.8f) }, Position = new Vector3(0f, 2.15f, -2.75f), MaterialOverride = glassMat });
+		// 尾梁与垂直尾翼
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.85f, 0.95f, 6.2f) }, Position = new Vector3(0f, 2.5f, 6.0f), MaterialOverride = _heliBodyMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.35f, 2.5f, 1.4f) }, Position = new Vector3(0f, 3.4f, 8.8f), MaterialOverride = whiteMat });
+		// 双撬式起落架
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.28f, 0.25f, 5.6f) }, Position = new Vector3(-1.45f, 0.25f, -0.2f), MaterialOverride = darkMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.28f, 0.25f, 5.6f) }, Position = new Vector3(1.45f, 0.25f, -0.2f), MaterialOverride = darkMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.22f, 1.0f, 0.22f) }, Position = new Vector3(-1.35f, 0.75f, -1.6f), MaterialOverride = darkMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.22f, 1.0f, 0.22f) }, Position = new Vector3(1.35f, 0.75f, -1.6f), MaterialOverride = darkMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.22f, 1.0f, 0.22f) }, Position = new Vector3(-1.35f, 0.75f, 1.4f), MaterialOverride = darkMat });
+		_heliRoot.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.22f, 1.0f, 0.22f) }, Position = new Vector3(1.35f, 0.75f, 1.4f), MaterialOverride = darkMat });
+
+		// 主旋翼轴 + 十字长桨叶（12m 翼展）
+		_heliMainRotor = new Node3D { Name = "MainRotor", Position = new Vector3(0f, 3.65f, 0.2f) };
+		_heliRoot.AddChild(_heliMainRotor);
+		_heliMainRotor.AddChild(new MeshInstance3D { Mesh = new CylinderMesh { TopRadius = 0.25f, BottomRadius = 0.3f, Height = 0.85f }, Position = new Vector3(0f, -0.2f, 0f), MaterialOverride = darkMat });
+		_heliMainRotor.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(12.2f, 0.12f, 0.45f) }, MaterialOverride = darkMat });
+		_heliMainRotor.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.45f, 0.12f, 12.2f) }, MaterialOverride = darkMat });
+
+		// 尾旋翼
+		_heliTailRotor = new Node3D { Name = "TailRotor", Position = new Vector3(0.45f, 3.55f, 8.9f) };
+		_heliRoot.AddChild(_heliTailRotor);
+		_heliTailRotor.AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(0.10f, 2.4f, 0.24f) }, MaterialOverride = darkMat });
+	}
+
+	private void SyncEvacuationHelipad(SimulationEngine engine, float deltaSec)
+	{
+		if (_heliRoot == null) return;
+		var pad = engine.Helipad;
+
+		// 四角航空导航灯按状态闪烁
+		float blink = 0.55f + 0.45f * Mathf.Sin(_clock * (pad.State == EvacAircraftState.WarmingUp ? 10f : 3.2f));
+		Color lightCol = pad.State switch
+		{
+			EvacAircraftState.ReadyBoarding => new Color(0.22f * blink, 0.96f * blink, 0.55f * blink),
+			EvacAircraftState.WarmingUp     => new Color(0.28f * blink, 0.88f * blink, 1.00f * blink),
+			EvacAircraftState.Destroyed     => new Color(0.95f * blink, 0.20f * blink, 0.18f * blink),
+			EvacAircraftState.Departed      => new Color(0.32f, 0.36f, 0.42f),
+			_                               => new Color(1.00f * blink, 0.72f * blink, 0.18f * blink)
+		};
+		for (int i = 0; i < _helipadLightMats.Count; i++)
+			_helipadLightMats[i].AlbedoColor = lightCol;
+
+		switch (pad.State)
+		{
+			case EvacAircraftState.StandbyRefueling:
+				_heliRoot.Visible = true;
+				_heliRoot.Position = new Vector3(0f, 0.38f, 0f);
+				_heliRoot.Rotation = Vector3.Zero;
+				break;
+
+			case EvacAircraftState.ReadyBoarding:
+				_heliRoot.Visible = true;
+				_heliRoot.Position = new Vector3(0f, 0.38f, 0f);
+				_heliRoot.Rotation = Vector3.Zero;
+				_heliRotorAngle += deltaSec * 6.5f;
+				if (_heliMainRotor != null) _heliMainRotor.Rotation = new Vector3(0f, _heliRotorAngle, 0f);
+				if (_heliTailRotor != null) _heliTailRotor.Rotation = new Vector3(_heliRotorAngle * 2.2f, 0f, 0f);
+				break;
+
+			case EvacAircraftState.WarmingUp:
+				_heliRoot.Visible = true;
+				float jitter = Mathf.Sin(_clock * 38f) * 0.06f;
+				_heliRoot.Position = new Vector3(0f, 0.42f + MathF.Abs(jitter), 0f);
+				_heliRoot.Rotation = new Vector3(0f, 0f, jitter * 0.3f);
+				_heliRotorAngle += deltaSec * 24.0f;
+				if (_heliMainRotor != null) _heliMainRotor.Rotation = new Vector3(0f, _heliRotorAngle, 0f);
+				if (_heliTailRotor != null) _heliTailRotor.Rotation = new Vector3(_heliRotorAngle * 2.5f, 0f, 0f);
+				break;
+
+			case EvacAircraftState.Departed:
+				_heliDepartAnimSec += deltaSec;
+				if (_heliDepartAnimSec >= 9.0f)
+				{
+					// 已飞离天际，停机坪永久清空
+					_heliRoot.Visible = false;
+				}
+				else
+				{
+					_heliRoot.Visible = true;
+					float t = _heliDepartAnimSec;
+					float climbY = 0.45f + t * t * 1.9f;
+					float forwardZ = -(MathF.Max(0f, t - 1.5f) * MathF.Max(0f, t - 1.5f) * 2.8f);
+					float pitchForward = Math.Clamp((t - 1.2f) * 0.08f, 0f, 0.24f);
+					_heliRoot.Position = new Vector3(0f, climbY, forwardZ);
+					_heliRoot.Rotation = new Vector3(-pitchForward, 0f, 0f);
+					_heliRotorAngle += deltaSec * 32.0f;
+					if (_heliMainRotor != null) _heliMainRotor.Rotation = new Vector3(0f, _heliRotorAngle, 0f);
+					if (_heliTailRotor != null) _heliTailRotor.Rotation = new Vector3(_heliRotorAngle * 2.8f, 0f, 0f);
+				}
+				break;
+
+			case EvacAircraftState.Destroyed:
+				_heliRoot.Visible = true;
+				_heliRoot.Position = new Vector3(1.5f, 0.28f, 0.8f);
+				_heliRoot.Rotation = new Vector3(0.18f, 0.55f, 0.36f);
+				if (_heliBodyMat != null)
+					_heliBodyMat.AlbedoColor = new Color(0.16f, 0.14f, 0.14f);
+				break;
+		}
 	}
 }

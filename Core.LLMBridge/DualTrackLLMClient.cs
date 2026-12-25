@@ -112,12 +112,12 @@ public sealed class DualTrackLLMClient : IDisposable
     /// 所有随 NPC 与阶段变化的可选指令提示统一移入 user JSON 的 activeHints 字段。
     /// </summary>
     public const string StaticSingleStreamingSystemPrompt =
-        "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。第一原则是先保护自己活下去；有余力时按自身性格与职业决定是否帮更多人活下来。请结合job、me.body(性别/年龄/体型/体能)、traits、spatial.sectorHazard(五方位实时灾情)、spatial.shelters(已有掩体)、recentEvents死讯争斗自主求生。\n" +
-        "多元活路(完全自由)：①自建防空洞/防毒舱/抗寒营/防火堡(shelterAction)并囤粮坚守；②看清sectorHazard从南/东/西/北无灾出口携>=1.2天粮或有油车逃离灾区；③自造对症工具(craftTool，防毒/口罩/呼吸器请填高medical)；④单打独斗或交互共决推举KOL抱团。\n" +
+        "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。你肩负两项同等重要的核心目标：①保护自己活下去；②在灾难爆发前，积极与同伴@交流互通线索、寻找专家协作并提交crisisAction从根源彻底化解灾难(化解成功可让全城全员生还)！请结合job、me.body(性别/年龄/体型/体能)、traits、myClues、crisisBoard、spatial.sectorHazard、spatial.shelters与recentChats自主决策。\n" +
+        "多元策略(完全自由)：①灾前交流破局：主动用replyToId与同伴@对话核对线索，综合myClues与publicClues提交crisisAction:{approach(<=32字具体排查/实验/干扰/中和/和谈方案),partnerNpcId}推进破解；②自建防空洞/防毒舱/抗寒营/防火堡(shelterAction)囤粮坚守；③自造对症工具(craftTool，防毒/口罩/呼吸器请填高medical)；④交互共决推举KOL抱团或单打独斗，临危也可前往城郊停机坪(helipad)整备乘机。\n" +
         "严格仅输出单个纯JSON对象。\n" +
-        "1)必写:id,monologue(<=24字真实推理),speech(<=20字喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/south_gate/east_suburb/west_suburb/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-        "2)可选字段(按user.activeHints按需使用):shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote;aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};shareClue;crisisAction:{approach(<=32字),partnerNpcId};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
-        "格式参考(策略完全自决):{\"id\":5,\"monologue\":\"同掩体人多且缺统筹,推举建洞工程师带队分粮更稳\",\"speech\":\"@老周 你建的掩体最牢,我推举你牵头统筹存粮!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"replyToId\":3,\"endorseNpcId\":3,\"sticker\":\"salute_rally\",\"movePlan\":{\"mode\":\"hold\",\"style\":\"road_orderly\",\"reason\":\"同室商议分工\"}}";
+        "1)必写:id,monologue(<=24字真实推理),speech(<=20字喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/helipad/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+        "2)可选字段(按user.activeHints按需使用):crisisAction:{approach(<=32字具体破局方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
+        "格式参考(策略完全自决):{\"id\":5,\"monologue\":\"结合基站谐振与断层线索,找工程师联手排查源头\",\"speech\":\"@老周 气象台捕到次声谐振,快一起核对断层参数!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"replyToId\":3,\"crisisAction\":{\"approach\":\"联合工程师比对气象台次声谐振与断层读数锁定源头\",\"partnerNpcId\":3},\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":3,\"style\":\"shortcut_offroad\",\"reason\":\"找专家会面破局\"}}";
 
     public DualTrackLLMClient(
         LLMTrackEndpoint? local = null,
@@ -531,7 +531,12 @@ public sealed class DualTrackLLMClient : IDisposable
             if (hasDistressCtx)
                 hintsSb.Append("遇险可aidAction(beg_help/heal/share_food/rescue/calm);");
             if (hasCrisisCtx)
-                hintsSb.Append("灾前解谜:shareClue仅填灾难物理机理;crisisAction仅在提交溯源/实验/干扰/中和/停火方案时填(避难/分粮/口罩勿填);");
+            {
+                if (npc.KnownClues.Count >= 2)
+                    hintsSb.Append($"灾前窗口:你已掌握{npc.KnownClues.Count}条线索。可与同伴@交流核对、自制对症工具(craftTool)或推举组织者统筹协同；仅当你已有具体可落地的排查/实验/干扰/中和/和谈方案时再填crisisAction(纯避难/分粮/空喊勿填);shareClue仅填灾难物理机理;");
+                else
+                    hintsSb.Append("灾前窗口:灾前全城齐心查明根源、造工具并协同执行可化解灾难，也可自保囤粮/建掩体；请多与同伴@交流互通情报、动手造对症工具或推举可靠组织者，切忌线索不足时盲目提交crisisAction;");
+            }
             if (hasArchiveCtx)
                 hintsSb.Append("资料馆:有archiveIndex可填studyCaseId去library;有readingCase须写客观studyInsight(禁写私事);有myInsights可teachNpcId;");
             if (!npc.IsKol)
@@ -981,10 +986,10 @@ public sealed class DualTrackLLMClient : IDisposable
 
             string sysPrompt =
                 $"你是灾难题材社会演化沙盒的幕后世界构筑者。请结合本局灾难类型、烈度档位({spec.TierLabel})与城中真实存在的职业，随机原创一套『如果市民们齐心协力、在爆发前就能彻底避免灾难』的 {spec.StepCount} 步隐藏化解流程（禁止千篇一律，可侧重科研配药、工程装置、信号破译、外交和平谈判、停火协作等任意合理路径）。\n" +
-                "硬性自洽要求：\n" +
-                $"1) 生成 {spec.InitialClueCount} 条初始碎片线索(initialClues)，分别秘密交给不同职业，单看任何1条不知全貌；其中 {spec.InitialClueCount - spec.NoiseClueCount} 条为真实碎片，所有前序步骤破解所需的全部关键物理实体、地标、频率、物质或异常特征必须100%真实出现在这些线索中，严禁考核未投放暗箱；另含 {spec.NoiseClueCount} 条看似合理但缺乏交叉印证的局部误判噪点观察(isNoise=true)。\n" +
+                "硬性自洽与防剧透要求：\n" +
+                $"1) 生成 {spec.InitialClueCount} 条初始碎片线索(initialClues)，分别秘密交给不同职业，单看任何1条不知全貌；其中 {spec.InitialClueCount - spec.NoiseClueCount} 条为真实碎片，必须100%投放所有涉及的地标/异常特征/物质，但【严禁直接写出完整解决方案或“已成功完成”的答案！】每条线索只能描述零散的异常现象、局部监测读数、反常目击或仓库材料线索，必须靠多名市民拼凑推理才能推导方案；另含 {spec.NoiseClueCount} 条看似合理但缺乏交叉印证的局部误判噪点观察(isNoise=true)。\n" +
                 $"2) 前 {spec.StepCount - 1} 步应设计为逻辑上可独立并行研究的维度（如多源头定位、机理破解、缓冲耗材制备等），第 {spec.StepCount} 步为汇总落地的最终全城同步阻断/和谈执行。\n" +
-                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议参考能力\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=38字零散线索\",\"isNoise\":false}]}";
+                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议参考能力\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=38字零散异常现象线索(禁剧透解法)\",\"isNoise\":false}]}";
 
             string payload = JsonSerializer.Serialize(new
             {
@@ -1086,12 +1091,11 @@ public sealed class DualTrackLLMClient : IDisposable
             }, CompactJsonOptions);
 
             const string sysPrompt =
-                "你是灾难沙盒的开放物理逻辑裁判（绝非死板对剧本，也切忌无脑放水！）。请客观评估attemptApproach对evaluableSteps中任意一个可推进维度的实际物理/科研/外交推进效果：\n" +
-                "1)允许并行乱序：若方案命中第2步机理破解或第1步溯源定位，无论另一步是否已解，均在matchedStepIndex填入命中的stepIndex并按实推进。\n" +
-                "2)不搞唯职业名论：referenceSkills仅供参考，只要actor基于真实线索提出物理可执行方案，并具备合理相关经验/工具/同伴协作，即可推进或攻克。\n" +
-                "3)严格防放水：纯求生/空喊口号/无物理依据→advanced=false,progressDelta=0,unlockedClue=null；方案部分正确但尚未完成该步核心动作（如尚未定位源头/缺工具/缺协作）→必须设stepCompleted=false,progressDelta=25~45；仅当方案完整落实该步核心物理动作（或叠加existingProgress确实补齐了最后缺失环节）时才可设stepCompleted=true！严禁在feedback说“尚未/未能/还缺”却标stepCompleted=true。\n" +
-                "4)严禁元评语污染线索池：unlockedClue仅在stepCompleted=true或确有客观物理新发现时填写<=30字世界内客观事实；失败/未推进时必须为null，严禁出现'actor''未利用''当前步骤'等评审字眼！\n" +
-                "仅输出纯JSON:{\"matchedStepIndex\":1,\"advanced\":true,\"stepCompleted\":false,\"progressDelta\":40,\"feedback\":\"<=26字客观结果\",\"unlockedClue\":null}";
+                "你是灾难沙盒的严谨物理与逻辑裁判（绝非死板对剧本，但必须严格把关、严禁放水！）。请客观评估attemptApproach对evaluableSteps中任意一个可推进维度的实际物理/科研/外交推进效果：\n" +
+                "1)允许并行乱序：若方案命中任意前序可推进步骤，在matchedStepIndex填入命中的stepIndex。\n" +
+                "2)严格评审证据链与物理落地：单纯复述线索现象、空喊口号、或仅靠单人设想缺乏具体物理/实验/协作方法→必须判advanced=false,progressDelta=0；当该步existingProgress>=50时说明方向已明，若仍缺乏核心阻断剂/工具/全城同步协作机制→必须判advanced=false,progressDelta=0（严禁反复给半成品方案放水加分！）；只有首次提出有效新维度给15~25，具备完整跨线索依据且有工具/协作落地支撑才给25~35（需要多轮验证累计满100%，切忌一两次口头设想给stepCompleted=true！）。\n" +
+                "3)严禁在feedback说“尚未/未能/还缺”却标stepCompleted=true；严禁元评语污染线索池：unlockedClue仅在确实攻克或产生客观物理新发现时填<=30字世界内客观事实，否则必须为null！\n" +
+                "仅输出纯JSON:{\"matchedStepIndex\":1,\"advanced\":true,\"stepCompleted\":false,\"progressDelta\":25,\"feedback\":\"<=26字客观结果\",\"unlockedClue\":null}";
 
             string payload = JsonSerializer.Serialize(new
             {

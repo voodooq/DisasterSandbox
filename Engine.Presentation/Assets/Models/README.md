@@ -1,14 +1,15 @@
-# 可选第三方 3D 模型皮肤包目录（Kenney CC0 免费资产）
+# 内置精简 3D 模型皮肤包（Kenney CC0 1.0 Public Domain）
 
-本仓库仅包含纯开发源码，不包含任何第三方 3D `.glb` 模型与贴图文件。
+本目录已**直接内置项目渲染器实际引用的 61 个核心 `.glb` 模型与 5 张 `Textures/colormap.png` 贴图**（总体积仅约 `7.1 MB`），均来自 [Kenney.nl](https://kenney.nl/assets) 的 **CC0 1.0 Universal（公有领域，允许无限制商用、修改与开源再分发）** 免费资产包。
 
-> **零资产开箱即可运行**：即使本目录留空，项目也会自动启用内置的 **4 通道拟人低模 Shader 与程序化建筑/载具兜底渲染**，按 **F5** 即可正常游玩。
+> **开箱即享完整高质感 3D 画面**：无论是克隆源码直接运行，还是从 GitHub Releases 下载 Windows / macOS 单机版，均无需手动下载皮肤包即可直接呈现完整的 Low-Poly 城市景观；同时引擎仍保留程序化低模兜底机制以防自定义替换时缺文件报错。
 
-如果你希望升级为高质感 Low-Poly 拟人、城市建筑与多载具外观，请从 [Kenney 官网](https://kenney.nl/assets) 免费下载以下 4 套 **CC0（可自由商用）** 资产包，将包内 `Models/GLB format/` 下的 `.glb` 与 `Textures/` 文件夹分别复制到对应子目录即可（无需手动配置，启动时 `GlbMeshExtractor` 会自动归一化脚底贴地提取）：
-
-| 子目录 | 推荐下载资产包 | 所需典型 `.glb` 文件（连同 `Textures/` 目录） |
+| 子目录 | 资产来源（Kenney CC0） | 已内置的核心 `.glb` 文件（连同 `Textures/colormap.png`） |
 | :--- | :--- | :--- |
 | `Characters/` | **Kenney Mini Characters 1** | `character-male-a~f.glb`、`character-female-a~f.glb`、`character-worker.glb`、`character-soldier.glb`、`character-zombie.glb` |
 | `Cars/` | **Kenney Car Kit** | `sedan.glb`、`van.glb`、`firetruck.glb`、`suv.glb` |
 | `CityCommercial/` | **Kenney City Kit (Commercial)** | `building-skyscraper-a~e.glb`、`building-a~h.glb` |
 | `CitySuburban/` | **Kenney City Kit (Suburban)** | `building-type-a~h.glb`、`tree-large.glb`、`tree-small.glb` |
+| `Roads/` | **Kenney City Kit (Roads)** | `road-straight.glb`、`road-crossing.glb`、`road-bend.glb`、`road-intersection.glb`、`road-crossroad.glb`、`road-crossroad-line.glb`、`road-end-round.glb`、`road-end.glb`、`road-square.glb`、`road-slant-flat.glb`、`traffic-light-hanging.glb`、`light-curved.glb`、`light-curved-double.glb`、`light-square.glb`、`electricity-pole-single.glb`、`sign-highway-detailed.glb`、`sign-highway.glb`、`road-sign-warning.glb`、`construction-cone.glb` |
+
+> 特别致谢 **[Kenney](https://kenney.nl)** 开源社区提供的高品质 CC0 公共领域 3D 资产！

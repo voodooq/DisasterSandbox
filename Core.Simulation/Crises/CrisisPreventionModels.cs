@@ -27,22 +27,23 @@ public sealed record CrisisDifficultySpec(
     int SingleAttemptProgressCap,
     float FinalDeploymentHours,
     int MinExecutionResponders,
-    int MaxPublicClues)
+    int MaxPublicClues,
+    float StepCooldownHours = 2.2f)
 {
     public static CrisisDifficultySpec ForTier(CrisisComplexityTier tier) => tier switch
     {
         CrisisComplexityTier.Tier1_LocalAnomaly => new CrisisDifficultySpec(
             tier, "Ⅰ级·局部异常", StepCount: 3, InitialClueCount: 8, NoiseClueCount: 1,
-            SingleAttemptProgressCap: 50, FinalDeploymentHours: 1.5f, MinExecutionResponders: 2, MaxPublicClues: 10),
+            SingleAttemptProgressCap: 35, FinalDeploymentHours: 2.0f, MinExecutionResponders: 2, MaxPublicClues: 10, StepCooldownHours: 2.2f),
         CrisisComplexityTier.Tier2_RegionalCrisis => new CrisisDifficultySpec(
             tier, "Ⅱ级·广域重灾", StepCount: 4, InitialClueCount: 12, NoiseClueCount: 2,
-            SingleAttemptProgressCap: 45, FinalDeploymentHours: 2.2f, MinExecutionResponders: 3, MaxPublicClues: 12),
+            SingleAttemptProgressCap: 30, FinalDeploymentHours: 2.6f, MinExecutionResponders: 3, MaxPublicClues: 12, StepCooldownHours: 2.8f),
         CrisisComplexityTier.Tier3_CityExtinction => new CrisisDifficultySpec(
             tier, "Ⅲ级·灭城危局", StepCount: 5, InitialClueCount: 15, NoiseClueCount: 3,
-            SingleAttemptProgressCap: 40, FinalDeploymentHours: 2.8f, MinExecutionResponders: 4, MaxPublicClues: 15),
+            SingleAttemptProgressCap: 25, FinalDeploymentHours: 3.2f, MinExecutionResponders: 4, MaxPublicClues: 15, StepCooldownHours: 3.4f),
         _ => new CrisisDifficultySpec(
             CrisisComplexityTier.Tier4_Apocalypse, "Ⅳ级·灭世天灾", StepCount: 6, InitialClueCount: 18, NoiseClueCount: 4,
-            SingleAttemptProgressCap: 35, FinalDeploymentHours: 3.5f, MinExecutionResponders: 5, MaxPublicClues: 18)
+            SingleAttemptProgressCap: 22, FinalDeploymentHours: 3.8f, MinExecutionResponders: 5, MaxPublicClues: 18, StepCooldownHours: 4.0f)
     };
 }
 
@@ -153,8 +154,9 @@ public sealed class AutonomousMovePlan
 
     public static string FormatLandmarkName(string landmark) => landmark.ToLowerInvariant() switch
     {
-        "north_camp"   => "北山安全区",
-        "library"      => "城市抗灾资料馆",
+        "north_camp"   => "北山避难高地",
+        "helipad"      => "城郊应急停机坪",
+        "library"      => "城市资料馆",
         "hospital"     => "西区医院",
         "supermarket"  => "东区超市",
         "south_gate"   => "南城入口",
@@ -192,6 +194,12 @@ public sealed class CrisisStep
     public bool IsSolved { get; set; }
     public string SolvedBySummary { get; set; } = string.Empty;
     public float SolvedAtSimHour { get; set; }
+    /// <summary>
+    /// 本步骤上一次产生有效物理进展的模拟时刻、贡献者 ID 及所有参与过有效推进的不同同伴集合（用于真实物理验证冷却与跨人接力）
+    /// </summary>
+    public float LastProgressSimHour { get; set; } = -99f;
+    public int LastContributorNpcId { get; set; } = -1;
+    public HashSet<int> ContributorNpcIds { get; } = new();
 }
 
 /// <summary>
@@ -376,7 +384,7 @@ public sealed class CrisisSolutionPlan
             var s = Steps[i];
             if (s.StepIndex != i + 1)
             {
-                Steps[i] = new CrisisStep
+                var reindexed = new CrisisStep
                 {
                     StepIndex = i + 1,
                     GoalTitle = s.GoalTitle,
@@ -390,24 +398,33 @@ public sealed class CrisisSolutionPlan
                     ProgressPercent = s.ProgressPercent,
                     IsSolved = s.IsSolved,
                     SolvedBySummary = s.SolvedBySummary,
-                    SolvedAtSimHour = s.SolvedAtSimHour
+                    SolvedAtSimHour = s.SolvedAtSimHour,
+                    LastProgressSimHour = s.LastProgressSimHour,
+                    LastContributorNpcId = s.LastContributorNpcId
                 };
+                foreach (int cid in s.ContributorNpcIds) reindexed.ContributorNpcIds.Add(cid);
+                Steps[i] = reindexed;
             }
         }
 
-        // 1. 补齐有效线索，确保每一步的核心物理实体/地标/特征均有真实线索支撑（绝不考核未投放暗箱）
+        // 1. 补齐有效线索：仅描述零散异常现象、监测读数与潜在材料位置，严禁把 SecretMethodSummary 答案原文直接剧透进初始线索！
         string[] occKeywords = { "工", "医", "警", "主", "记", "教", "退", "车", "店", "修" };
-        string[] clueAngles = { "现场监测碎片", "专业交叉核查", "值守记录异常", "一线目击比对" };
+        string[] symptomTemplates =
+        {
+            "传感器异常记录：与【{0}】相关的区域检测到反常波动，亟需多方比对源头数据",
+            "一线目击碎片：涉【{0}】方向出现未明异象，单凭现有观察尚无法确认完整机理",
+            "值守档案线索：旧监测台留有与【{0}】有关的异常曲线，需专业同伴交叉核验",
+            "现场遗留征兆：周边设施在【{0}】环节暴露脆弱点，需进一步排查具体物理条件"
+        };
         int targetTrueClues = Math.Max(3, spec.InitialClueCount - spec.NoiseClueCount);
         int stepCursor = 0;
         int guard = 0;
         while (InitialClues.Count(c => !c.IsNoise) < targetTrueClues && Steps.Count > 0 && guard++ < 48)
         {
             var st = Steps[stepCursor % Steps.Count];
-            string angle = clueAngles[(stepCursor / Steps.Count) % clueAngles.Length];
+            string tpl = symptomTemplates[(stepCursor / Steps.Count) % symptomTemplates.Length];
             stepCursor++;
-            string rawHint = st.SecretMethodSummary.Length > 30 ? st.SecretMethodSummary[..30] : st.SecretMethodSummary;
-            string clueText = $"{angle}：{st.GoalTitle}方向异常（{rawHint}）";
+            string clueText = string.Format(tpl, st.GoalTitle);
             if (clueText.Length > 52) clueText = clueText[..52];
             if (!InitialClues.Any(c => string.Equals(c.ClueText, clueText, StringComparison.Ordinal)))
             {

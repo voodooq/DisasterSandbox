@@ -2246,7 +2246,11 @@ public partial class MainSandboxController : Node3D
 				leftSb.AppendLine(report.CrisisSecretRevealLines[i]);
 			leftSb.AppendLine("");
 		}
-		leftSb.AppendLine($"【宏观与死因归因】安全区:{report.SafeZoneSurvivors}人 · 逃离灾区:{report.EscapedRegionSurvivors}人 · 掩体生还:{report.ShelteredSurvivors}人 | 峰值死锁路:{report.PeakRoadDeadlockPercent:F1}% | 弃车:{report.AbandonedVehicles}辆");
+		leftSb.AppendLine($"【宏观与死因归因】北山高地:{report.SafeZoneSurvivors}人 · 🚁乘机脱离:{report.EscapedRegionSurvivors}人 · 掩体生还:{report.ShelteredSurvivors}人 | 峰值死锁路:{report.PeakRoadDeadlockPercent:F1}% | 弃车:{report.AbandonedVehicles}辆");
+		string heliEnd = _engine.Helipad.Contributors.Count > 0
+			? $"{_engine.Helipad.GetShortHudLabel()}（整备功臣：{string.Join("、", _engine.Helipad.Contributors.Take(4))}）"
+			: _engine.Helipad.GetShortHudLabel();
+		leftSb.AppendLine($"【城郊停机坪】{heliEnd}");
 		leftSb.AppendLine($"【权谋与互助】结盟:{report.TotalAlliances} 陷害:{report.TotalSabotages} 叛逃:{report.TotalStarvationDefections} | ❤️互助救人:{report.TotalMutualAidSaves}次 | 🛠️工具:{report.TotalToolsCrafted}件(效{report.TotalToolSaves}次) | 🏗️掩体:{report.BuiltSheltersCount}座");
 		if (report.NotableShelters.Count > 0)
 		{
@@ -2688,8 +2692,8 @@ public partial class MainSandboxController : Node3D
 			_engine.RemainingCountdownHours <= 0f ? new Color(1.0f, 0.48f, 0.44f) : new Color(1.0f, 0.86f, 0.48f));
 		int opShelters = _engine.BuiltShelters.Count(s => s.IsOperational);
 		string shelterMetric = opShelters > 0 ? $" · 掩体 {opShelters}" : string.Empty;
-		string escapeMetric = _engine.EscapedRegionCount > 0 ? $" · 逃离 {_engine.EscapedRegionCount}" : string.Empty;
-		_lblTopMetrics.Text = $"存活 {alive}/{_engine.Agents.Count} · 觉醒 {awakened} · 进馆 {_engine.ArchiveStudiesThisRun}{shelterMetric}{escapeMetric} · 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+		string heliMetric = $" · {_engine.Helipad.GetShortHudLabel()}";
+		_lblTopMetrics.Text = $"存活 {alive}/{_engine.Agents.Count} · 觉醒 {awakened} · 进馆 {_engine.ArchiveStudiesThisRun}{shelterMetric}{heliMetric} · 弃车 {_engine.Roads.TotalAbandonedVehicles}";
 
 		if (_btnOpenLibrary != null)
 			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
@@ -2786,7 +2790,9 @@ public partial class MainSandboxController : Node3D
 			string resColor = n.PhysicalResistance >= 1.10f ? "#6EE7B7" : (n.PhysicalResistance <= 0.88f ? "#FDBA74" : "#CBD5E1");
 			bb.AppendLine($"[color=#A5B4FC]🧬 体质与抗性：[/color][color={resColor}]移速{n.MoveSpeedMultiplier * 100:F0}% · 抗灾{n.PhysicalResistance * 100:F0}% · 力量{n.PhysicalStrength * 100:F0}% · 耗粮{n.FoodConsumptionMultiplier * 100:F0}%[/color]");
 			if (n.HasEscapedRegion)
-				bb.AppendLine($"[color=#34D399]🚀 已成功逃离灾难地：经【{EscapeBbcode(n.EscapedDirectionLabel)}】脱离受灾城市[/color]");
+				bb.AppendLine($"[color=#34D399]🚁 已乘机脱离受灾城市：{EscapeBbcode(n.EscapedDirectionLabel)}[/color]");
+			else if (n.IsBoardedEvacAircraft)
+				bb.AppendLine($"[color=#38BDF8]🚁 已登机就位：城郊停机坪应急直升机（机位 {_engine.Helipad.BoardedNpcIds.Count}/{_engine.Helipad.Capacity} · 油{_engine.Helipad.FuelPercent:F0}%），等待起飞[/color]");
 			else if (n.ShelteredInId is int shId && shId >= 0 && shId < _engine.BuiltShelters.Count && _engine.BuiltShelters[shId].IsOperational)
 			{
 				var sh = _engine.BuiltShelters[shId];

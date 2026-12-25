@@ -88,8 +88,11 @@ public sealed class CrisisResolutionFixesTests
         Assert.Contains(evalSteps, s => s.StepIndex == 2);
         Assert.DoesNotContain(evalSteps, s => s.StepIndex == 3);
 
-        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索接力攻克第 2 步（单次受物理上限封顶，需多轮接力验证！）
-        var actor = new NPCAgent { Id = engine.Agents[0].Id, Name = "朱思远", Occupation = "退伍工兵" };
+        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索接力攻克第 2 步（单次受物理上限 35% 封顶 + 2.2h 硬核验冷却 + 实体工具与跨人协作门槛！）
+        var actor = new NPCAgent { Id = engine.Agents[0].Id, Name = "朱思远", Occupation = "退伍工兵", EquippedTool = new CraftedTool { Name = "频谱干扰器", MobilityUtility = 0.7f } };
+        var partner = new NPCAgent { Id = engine.Agents[1].Id, Name = "林梅", Occupation = "社区电工" };
+        var verifier = new NPCAgent { Id = engine.Agents[2].Id, Name = "陈工", Occupation = "通信维修工" };
+        engine.Agents[0].EquippedTool = actor.EquippedTool;
         actor.KnownClues.Add("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
         actor.KnownClues.Add("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
 
@@ -102,16 +105,26 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(2, detEval.MatchedStepIndex);
         Assert.True(detEval.Advanced);
 
-        // 第 1 次接力：受单次物理上限（Ⅰ级 50%）封顶，不能 1 句话瞬秒 100%
+        // 第 1 次接力：受单次物理上限（Ⅰ级 35%）封顶，不能 1 句话瞬秒 100%
         engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz电子干扰阻断装置", detEval);
-        Assert.Equal(50, plan.Steps[1].ProgressPercent);
+        Assert.Equal(35, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
         Assert.Equal(0, plan.Steps[0].ProgressPercent); // 未错误累加到第 1 步
 
-        // 第 2 次接力验证推至 100% 攻克第 2 步
+        // 推进 2.5h 物理验证落地 -> 第 2 位同伴接力推至 70%
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
         engine.ApplyCrisisAttemptEvaluation(
-            actor,
-            "完成0.3MHz电子干扰阻断装置验证",
+            partner,
+            "联合测试0.3MHz电子干扰发射参数",
+            new CrisisEvaluationResult(true, true, 100, "参数验证有效", null, MatchedStepIndex: 2));
+        Assert.Equal(70, plan.Steps[1].ProgressPercent);
+        Assert.False(plan.Steps[1].IsSolved);
+
+        // 再推进 2.5h -> 第 3 位同伴收口推至 100% 攻克第 2 步
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        engine.ApplyCrisisAttemptEvaluation(
+            verifier,
+            "完成0.3MHz电子干扰阻断装置终验",
             new CrisisEvaluationResult(true, true, 100, "成功攻克干扰装置", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
 
         Assert.True(plan.Steps[1].IsSolved);
@@ -120,16 +133,91 @@ public sealed class CrisisResolutionFixesTests
         // 第 3 步为汇总最终落地执行步骤，物理上需等第 1、2 步均查明后才开放，防止未定位源头就提前封堵
         Assert.DoesNotContain(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
 
-        // 2 轮接力补齐第 1 步后，第 3 步立即开放
+        // 3 轮跨人接力（含 >=2.2h 硬核验间隔）补齐第 1 步后，第 3 步立即开放
         engine.ApplyCrisisAttemptEvaluation(
             actor,
             "勘查城郊废弃信号塔灼蚀铁门定位载波发射器",
             new CrisisEvaluationResult(true, true, 100, "初步定位信号源", null, MatchedStepIndex: 1));
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
         engine.ApplyCrisisAttemptEvaluation(
-            actor,
+            partner,
+            "复测信号塔地下机房载波强度",
+            new CrisisEvaluationResult(true, true, 100, "复测确认异常源", null, MatchedStepIndex: 1));
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        engine.ApplyCrisisAttemptEvaluation(
+            verifier,
             "核实城郊废弃信号塔地下机房载波坐标",
             new CrisisEvaluationResult(true, true, 100, "已精准定位信号源", plan.Steps[0].UnlockClueOnComplete, MatchedStepIndex: 1));
         Assert.Contains(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
+    }
+
+    [Fact]
+    public void CrisisAntiSpeedrun_EnforcesSamePersonBlock_Cooldown_CollaborationCap_AndNoSpoilerClues()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 4109, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+        var plan = BuildThreeStepNanoPlan();
+        engine.InstallCrisisPlan(plan);
+
+        var a1 = engine.Agents[0];
+        var a2 = engine.Agents[1];
+        var a3 = engine.Agents[2];
+
+        // 1. 首次推进第 2 步（RequiresCollaboration=true & RequiresToolOrResearch=true，Ⅰ级单次封顶 35%）
+        engine.ApplyCrisisAttemptEvaluation(a1, "拆解0.3MHz载波模块", new CrisisEvaluationResult(true, true, 100, "首轮推进", null, MatchedStepIndex: 2));
+        Assert.Equal(35, plan.Steps[1].ProgressPercent);
+
+        // 2. 同一人短时间（<3.5h）连续自刷同一步 -> 必须被拦截（delta = 0）且反馈说明原因
+        engine.ApplyCrisisAttemptEvaluation(a1, "我再自己验证一次载波模块", new CrisisEvaluationResult(true, true, 100, "自刷尝试", null, MatchedStepIndex: 2));
+        Assert.Equal(35, plan.Steps[1].ProgressPercent);
+        Assert.Contains("同一人短时间内不可连续刷满进度", plan.AttemptHistory[0].Feedback);
+
+        // 3. 另一人于 < 2.2h 硬核验冷却期内提交 -> 严格 delta = 0（彻底杜绝 7 人 0.8h 内每人+8% 蚂蚁搬家！）
+        engine.Step(1.0f, simHoursPerSec: 0.4f);
+        engine.ApplyCrisisAttemptEvaluation(a2, "趁热协助测量载波频谱", new CrisisEvaluationResult(true, true, 100, "冷却期协助", null, MatchedStepIndex: 2));
+        Assert.Equal(35, plan.Steps[1].ProgressPercent);
+        Assert.Contains("现场核验尚在进行", plan.AttemptHistory[0].Feedback);
+
+        // 4. 跨越 2.5h 后全城仍无实体工具 -> 第 2 步(RequiresToolOrResearch)理论推演最高止步 60%！
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        engine.ApplyCrisisAttemptEvaluation(a2, "口头提出干扰方案但未造实体装置", new CrisisEvaluationResult(true, true, 100, "方向可行", null, MatchedStepIndex: 2));
+        Assert.Equal(60, plan.Steps[1].ProgressPercent);
+        Assert.Contains("最高止步60%", plan.AttemptHistory[0].Feedback);
+
+        // 5. 50% 以上若裁判评语含“缺乏/尚缺”核心条件 -> 严禁再靠半成品硬堆进度（delta = 0）！
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        a2.EquippedTool = new CraftedTool { Name = "频谱屏蔽器", BlastShielding = 0.7f };
+        engine.ApplyCrisisAttemptEvaluation(a3, "半成品排查", new CrisisEvaluationResult(true, false, 25, "方向正确，但缺乏全城同步阻断机制", null, MatchedStepIndex: 2));
+        Assert.Equal(60, plan.Steps[1].ProgressPercent);
+        Assert.Contains("50%以上须补齐所缺环节", plan.AttemptHistory[0].Feedback);
+
+        // 6. 检验协作步骤单人封顶 75% 护栏：把第 2 步重置为仅由 a1 推进至 60% 且已有实体工具并跨越 4.0h 后，a1 独自再推仍只能停在 75%
+        plan.Steps[1].ProgressPercent = 60;
+        plan.Steps[1].ContributorNpcIds.Clear();
+        plan.Steps[1].ContributorNpcIds.Add(a1.Id);
+        plan.Steps[1].LastContributorNpcId = a1.Id;
+        plan.Steps[1].LastProgressSimHour = engine.ElapsedSimHours - 4.0f;
+
+        engine.ApplyCrisisAttemptEvaluation(a1, "独自尝试组装完0.3MHz干扰器", new CrisisEvaluationResult(true, true, 100, "独自推进", null, MatchedStepIndex: 2));
+        Assert.Equal(75, plan.Steps[1].ProgressPercent);
+        Assert.False(plan.Steps[1].IsSolved);
+        Assert.Contains("至少2位同伴协作接力验证", plan.AttemptHistory[0].Feedback);
+
+        // 7. 推进 2.5h 后由第 2 位同伴 a3 协同收口 -> 顺利越过 75% 攻克第 2 步！
+        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        engine.ApplyCrisisAttemptEvaluation(a3, "协同接入电源完成0.3MHz干扰器实测", new CrisisEvaluationResult(true, true, 100, "协同攻克", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
+        Assert.True(plan.Steps[1].IsSolved);
+        Assert.Equal(100, plan.Steps[1].ProgressPercent);
+
+        // 8. 检验 EnsureSpecCompliance 补齐的线索绝不把 SecretMethodSummary 解决方案原文直接剧透出来
+        var t2Spec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier2_RegionalCrisis);
+        Assert.Equal(30, t2Spec.SingleAttemptProgressCap);
+        var freshPlan = BuildThreeStepNanoPlan();
+        freshPlan.EnsureSpecCompliance(t2Spec, engine.Agents, 4109);
+        foreach (var step in freshPlan.Steps)
+        {
+            Assert.DoesNotContain(freshPlan.InitialClues, c => c.ClueText.Contains(step.SecretMethodSummary, StringComparison.Ordinal));
+        }
     }
 
     [Fact]
@@ -145,20 +233,26 @@ public sealed class CrisisResolutionFixesTests
         var plan = BuildThreeStepNanoPlan();
         engine.InstallCrisisPlan(plan);
 
-        var actor = engine.Agents[0];
-        // 每步经 2 轮接力攻克
-        engine.ApplyCrisisAttemptEvaluation(actor, "勘查信号塔定位源头1", new CrisisEvaluationResult(true, true, 100, "推进1", null, 1));
-        engine.ApplyCrisisAttemptEvaluation(actor, "勘查信号塔定位源头2", new CrisisEvaluationResult(true, true, 100, "攻克1", null, 1));
-        engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz干扰装置1", new CrisisEvaluationResult(true, true, 100, "推进2", null, 2));
-        engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz干扰装置2", new CrisisEvaluationResult(true, true, 100, "攻克2", null, 2));
-        // 第 3 步推满 100% 后启动最终物理部署倒计时（不再 0 秒瞬间获胜！）
-        engine.ApplyCrisisAttemptEvaluation(actor, "全城同步部署干扰覆盖1", new CrisisEvaluationResult(true, true, 100, "推进3", null, 3));
-        engine.ApplyCrisisAttemptEvaluation(actor, "全城同步部署干扰覆盖2", new CrisisEvaluationResult(true, true, 100, "启动部署", null, 3));
+        var a0 = engine.Agents[0];
+        var a1 = engine.Agents[1];
+        var a2 = engine.Agents[2];
+        a0.EquippedTool = new CraftedTool { Name = "应急干扰装置", BlastShielding = 0.7f };
+        a0.IsKol = true;
+        // 每步经 3 轮跨人接力验证（含 >=2.2h 硬核验间隔 + 实体工具与组织支撑）攻克
+        for (int stepIdx = 1; stepIdx <= 3; stepIdx++)
+        {
+            engine.ApplyCrisisAttemptEvaluation(a0, $"推进第{stepIdx}步-1", new CrisisEvaluationResult(true, true, 100, "推进1", null, stepIdx));
+            engine.Step(1.0f, simHoursPerSec: 2.5f);
+            engine.ApplyCrisisAttemptEvaluation(a1, $"推进第{stepIdx}步-2", new CrisisEvaluationResult(true, true, 100, "推进2", null, stepIdx));
+            engine.Step(1.0f, simHoursPerSec: 2.5f);
+            engine.ApplyCrisisAttemptEvaluation(a2, $"收口第{stepIdx}步-3", new CrisisEvaluationResult(true, true, 100, "攻克", null, stepIdx));
+            if (stepIdx < 3) engine.Step(1.0f, simHoursPerSec: 2.5f);
+        }
         Assert.True(plan.FinalDeploymentActive);
         Assert.Equal(SimulationEndState.Running, engine.EndState);
 
         // 推进模拟时间完成物理部署倒计时 -> 触发灾前化解大捷
-        for (int i = 0; i < 40 && !engine.IsCompleted; i++)
+        for (int i = 0; i < 60 && !engine.IsCompleted; i++)
             engine.Step(0.5f, simHoursPerSec: 0.25f);
 
         Assert.Equal(SimulationEndState.DisasterAvertedVictory, engine.EndState);

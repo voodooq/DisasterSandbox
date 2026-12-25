@@ -1018,14 +1018,23 @@ public sealed class LLMScheduler : IDisposable
 
         // 与 SimulationEngine.TryResolveLandmarkPoint / StepSheltersAndRegionalEscape 的 half = MapSize * 0.5f 严格一致
         float exitHalf = engine.Config.MapSizeMeters * 0.5f;
+        // 客观中立呈现停机坪：仅在临爆窗口(<=10h)/已灾爆、或 NPC 本身靠近停机坪(<140m)/已有整备动静时才暴露详细 evacHub，避免开局全城盲目一窝蜂冲去抢飞机
+        float hdx = me.X - engine.Helipad.X;
+        float hdz = me.Z - engine.Helipad.Z;
+        bool showEvacHub = engine.RemainingCountdownHours <= 10.0f
+                           || (hdx * hdx + hdz * hdz <= 140f * 140f)
+                           || engine.Helipad.BoardedNpcIds.Count > 0
+                           || engine.Helipad.State != EvacAircraftState.StandbyRefueling;
+
         return new
         {
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
             myShelter = myShelterInfo,
+            evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours) : null,
             coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
             sectorHazard = engine.BuildSectorHazardBrief(),
-            landmarks = $"四向逃离出口(需携>=1.2天粮或有油车):北山(0,{MathF.Min(layout.SafeZoneZ - 14f, -exitHalf * 0.88f):F0}) 南城口(0,{exitHalf * 0.90f:F0}) 东郊({exitHalf * 0.90f:F0},{layout.UrbanCenterZ:F0}) 西郊({-exitHalf * 0.90f:F0},{layout.UrbanCenterZ:F0}) | 城内:资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
+            landmarks = $"城内:资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 医院hospital({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0}) 超市supermarket({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) | 避难高地:北山north_camp(0,{layout.SafeZoneZ - 24f:F0}) | 郊区停机坪helipad({engine.Helipad.X:F0},{engine.Helipad.Z:F0})",
             shelters = shelterList.Count > 0 ? shelterList : null,
             knownPeers = peers,
             nearbyDistress = distressPeers.Count > 0 ? distressPeers : null

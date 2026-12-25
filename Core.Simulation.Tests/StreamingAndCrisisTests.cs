@@ -204,24 +204,35 @@ public sealed class StreamingAndCrisisTests
         var plan = CrisisSolutionPlan.CreateRandomizedFallback("战争与城区轰炸", engine.Agents, 702);
         engine.InstallCrisisPlan(plan);
 
-        var hero = engine.Agents[0];
+        var h0 = engine.Agents[0];
+        var h1 = engine.Agents[1];
+        var h2 = engine.Agents[2];
+        h0.EquippedTool = new CraftedTool { Name = "民用中立应答器", MobilityUtility = 0.8f };
+        h0.IsKol = true;
         for (int s = 0; s < plan.Steps.Count; s++)
         {
-            // 受单次进度上限约束，每步经 2 轮接力验证推至 100%
+            // 受单次进度上限(35%)、2.2h 硬核验冷却与实体工具/协作门槛约束，每步经 3 轮跨人接力验证推至 100%
             engine.ApplyCrisisAttemptEvaluation(
-                hero,
-                $"推进第{s + 1}步关键协作",
-                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步阶段推进", null, MatchedStepIndex: s + 1));
+                h0,
+                $"初探第{s + 1}步关键协作",
+                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步初探推进", null, MatchedStepIndex: s + 1));
+            engine.Step(1.0f, simHoursPerSec: 2.5f);
+            engine.ApplyCrisisAttemptEvaluation(
+                h1,
+                $"复核第{s + 1}步关键协作",
+                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步复核推进", null, MatchedStepIndex: s + 1));
+            engine.Step(1.0f, simHoursPerSec: 2.5f);
             bool done = engine.ApplyCrisisAttemptEvaluation(
-                hero,
+                h2,
                 $"完成第{s + 1}步关键协作",
                 new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步突破成功", null, MatchedStepIndex: s + 1));
             Assert.True(done);
+            if (s < plan.Steps.Count - 1) engine.Step(1.0f, simHoursPerSec: 2.5f);
         }
 
         // 最终步启动物理部署倒计时，推进模拟时间完成部署后宣告灾前化解大捷
         Assert.True(plan.FinalDeploymentActive);
-        for (int i = 0; i < 40 && !engine.IsCompleted; i++)
+        for (int i = 0; i < 60 && !engine.IsCompleted; i++)
             engine.Step(0.5f, simHoursPerSec: 0.25f);
 
         Assert.True(plan.IsFullySolved);

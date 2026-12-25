@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-103%2F103_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-113%2F113_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -15,14 +15,14 @@
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
-不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（由 GitHub Actions 自动通过全部 103 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney CC0 3D 皮肤资产，开箱即享与实机截图一致的高质感画面；由 GitHub Actions 自动通过全部 113 项单测后构建，附 `SHA256SUMS.txt` 校验）：
 
-| 平台 | 架构支持 | 当前版本直链（v1.2.1） | 开箱说明 |
+| 平台 | 架构支持 | 当前版本直链（v1.2.2） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.1-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.1/DisasterSandbox-v1.2.1-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
-| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.1-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.1/DisasterSandbox-v1.2.1-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.2-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.2/DisasterSandbox-v1.2.2-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.2-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.2/DisasterSandbox-v1.2.2-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
 
-> **开源仓库精简声明**：本仓库**仅包含纯开发源代码、Shader、单文件官网、实机界面截图与基础配置**，不包含任何 API Key、本机运行环境、运行期演化存档或第三方 3D 模型皮肤包。即使不下载任何皮肤包，项目也会自动启用内置程序化低模兜底正常启动；如需更精美的 Low-Poly 视觉表现，可按下方指引自行免费下载 CC0 皮肤包放入对应目录即可自动生效。
+> **开源仓库精简与皮肤声明**：本仓库包含完整源码、Shader、单文件官网、实机截图以及**精简内置的 Kenney CC0 1.0 Public Domain 3D 皮肤资产（仅 7.1 MB，涵盖人物 / 载具 / 商业建筑 / 郊区民房 / 树木 / 模块化正交道路与市政设施）**，不包含任何 API Key、本机运行环境或运行期演化存档。无论是克隆源码还是下载单机 Release 包，开箱即可直接看到完整高质感 Low-Poly 3D 城市画面！
 >
 > **项目展示官网**：零构建依赖的单文件介绍网站位于 [`docs/index.html`](docs/index.html)，已部署于 **[disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)**（Cloudflare Pages；含交互式 AI 演化遥测台、实机大图灯箱、亮/暗双主题与一键复制指南）。自行部署：在 Cloudflare Pages 关联本仓库并将 **Build output directory** 设为 `docs`（构建命令留空），或直接上传 `docs/index.html`。
 
@@ -30,25 +30,25 @@
 
 ## 实机运行界面预览
 
-### 1. 零干预 3D 城市观察台 & 市中心「📚 城市抗灾资料馆」
-> 城市中央环岛广场矗立着暖白蓝金穹顶的 **城市抗灾资料馆**；左侧为纯粹的零干预实验配置与视觉辅助图层（支持开启 **👁️ 多模态自动看图**）；开局仅觉醒 3 位 AI 便已自主涌现出【铁腕先登团】【心安互助会】【末日镜头派】三大风格迥异的原创势力。
+### 1. 正交方格 3D 现代都市全景 × 北山无缝通道 × 城郊 8 座应急停机坪
+> 基于 Kenney `City Kit (Roads)` 4-bit 邻接掩码模块化拼路的全新正交方格街区：中央矩形公园矗立着「📚 城市抗灾资料馆」，三条北上大道以挖方路基连续爬坡直抵北山安全区，东南郊区设有唯一可乘机脱离城市的 **8 座固定应急直升机停机坪** 及垂直专用引道。
 
-![3D 城市俯瞰与市中心抗灾资料馆](docs/screenshots/01_city_library_overview.jpg)
+![正交方格 3D 现代都市全景与城郊应急直升机停机坪](docs/screenshots/01_orthogonal_city_helipad_overview.jpg)
 
-### 2. AI 自主进馆研读、跨世老兵结盟 & 底部实时动态广场
-> 第 3 轮演化中：本轮新人业委会主任主动走进资料馆研读历代案例，根据历史数据独立推演出「单干 11% 抱团 27%，必须拉人做防毒面具北撤」；三世老兵建筑工人则自创【独行蜂群策略】与其结盟互通情报；右侧支持滚动查看完整人格、前世记忆与思考链路，底部广场实时滚动发言、`@回复`、争斗冲突与精确死讯。
+### 2. 近景 3D 街道实景：摩天楼、圆角弯道、红绿灯与市民迎面 `@` 交流破局
+> 拉近镜头可见精确对齐 0°/90° 的摩天楼与商业街区、悬臂式红绿灯、现代弧形路灯与克制斑马线；每位独立 AI 灵魂在街道人行道自主穿行，面对面触发实时 `@回复` 气泡互通保密危机线索。
 
-![AI 自主学习资料馆、跨世结盟与右侧滚动透视](docs/screenshots/02_ai_archive_learning_and_diplomacy.jpg)
+![近景 3D 街道视角与 AI 市民实时气泡对话](docs/screenshots/02_street_view_ai_dialogue.jpg)
 
-### 3. 终局复盘大屏：自制工具战绩、派系博弈与路线存活率对比
-> 每局结束后自动评估并归档高存活流程至 `DisasterArchiveLibrary.json`，同步对比 **单打独斗 vs 派系抱团** 与各性格象限存活率，统计自发发明的武器/工具实战生效次数与派系结盟/陷害战绩。
+### 3. 完整战术观测 HUD：可调思考节拍、单人流式推理与严谨物理裁判
+> 左侧面板支持随时切换本地大模型（Ollama / llama-server）与云端 API 并实时调节 5 档思考节拍（`0s ~ 12s`）；右侧展示 50 位独立灵魂的年龄/性别/体型、生理抗性、个人心得与近期记忆；底部动态广场实时播报互助、碰撞与严谨裁判的阶段评估。
 
-![终局复盘总结与派系胜负榜](docs/screenshots/03_endgame_summary_factions.jpg)
+![完整战术观测 HUD 双栏与全城实时动态广场](docs/screenshots/03_live_hud_and_crisis_judge.jpg)
 
-### 4. 幸存者名录 & 跨轮次老兵记忆代际传承
-> 全部活下来的幸存者自动封存人格、职业与生死教训至 `SurvivorLineage.json`，点击底部按钮即可携带老兵回归并自动由全新随机市民补满人口，通过顶栏 **「🧬 演化」** 持续追踪“经过多少轮、用哪种自救方式存活人数最多”。
+### 4. 按灾难烈度动态分级的 4 档「灾前隐藏危机线索与自主破解进度」
+> 系统根据本局原创灾难的覆盖率与杀伤维度自动生成 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含噪点零散线索，严禁剧透解法）；配合单次推进封顶、`1.2h` 物理核验冷却与多人协作收口门槛，呈现紧张真实的灾前联手破局与跨代考古演化。
 
-![幸存者名录与跨轮老兵记忆传承](docs/screenshots/04_endgame_survivors_lineage.jpg)
+![灾前隐藏危机线索与 AI 自主破解进度面板](docs/screenshots/04_crisis_clues_panel.jpg)
 
 ---
 
@@ -107,7 +107,7 @@ DisasterSandbox/
 │   └── World/                         # 有机弯曲城市路网、多地形高度场与自建防空洞/庇护所
 ├── Core.LLMBridge/                    # 纯 C# (.NET 8) 单人 SSE 流式双轨 LLM 客户端与 TriggerGate
 ├── Sandbox.HeadlessRunner/            # 控制台无头演示、Benchmark 与蒙特卡洛压测器
-├── Core.Simulation.Tests/             # xUnit 自动化单元测试（103/103 全量通过）
+├── Core.Simulation.Tests/             # xUnit 自动化单元测试（113/113 全量通过）
 ├── ConfigData/                        # 灾难与世界预设 JSON 数据
 ├── docs/                              # 单文件官网 index.html（Cloudflare Pages）与实机截图
 ├── release-assets/                    # Windows / macOS 独立单机版零隐私启动脚本与说明模板
@@ -116,7 +116,7 @@ DisasterSandbox/
     ├── Scenes/MainSandbox.tscn        # 3D 主场景
     ├── Scripts/                       # 主编排器、鼠标相机、男女分池人群/防空洞渲染、电影级 VFX 与气泡池
     ├── Shaders/                       # 体积云海、火焰、浓烟、冲击波、4 通道拟人换肤 Shader
-    └── Assets/Models/                 # [可选] 第三方 Kenney 皮肤包放置目录（默认留空自动兜底）
+    └── Assets/Models/                 # 内置精简 Kenney CC0 3D 皮肤包（人物/车辆/商业楼/郊区房/正交道路与市政设施）
 ```
 
 ---
@@ -138,18 +138,17 @@ DisasterSandbox/
 
 ---
 
-## 二、 可选 3D 皮肤包下载（Kenney CC0 免费资产）
+## 二、 内置 3D 皮肤资产与 CC0 致谢（开箱即享完整画面）
 
-> **提示**：不下载任何皮肤包即可直接运行（引擎会自动使用内置 4 通道拟人低模与程序化建筑/载具兜底渲染）。
+> **开箱即用**：本仓库与 GitHub Releases 单机包均已**精简内置全套 5 类 Kenney CC0 1.0 Public Domain 3D 皮肤资产**（共 61 个核心 `.glb` 模型与 5 张 `colormap.png`，仅占 ~7.1 MB），无需手动下载即可直接呈现与上方实机截图完全一致的高质感 Low-Poly 3D 都市画面！
 
-如需替换为精致的 Low-Poly 拟人角色、城市建筑与多载具外观，请从 [Kenney Assets](https://kenney.nl/assets) 免费下载以下 4 套 **CC0 协议** 资产包，将包内 `Models/GLB format/` 里的 `.glb` 模型和 `Textures/` 贴图文件夹复制到对应目录即可（启动时自动提取并归一化脚底贴地，无需任何手动配置）：
-
-| 资产包名称 | 放置目录（位于 `Engine.Presentation/Assets/Models/` 下） | 说明 |
+| 资产包名称（Kenney CC0） | 仓库内置目录（`Engine.Presentation/Assets/Models/`） | 覆盖内容 |
 | :--- | :--- | :--- |
 | **Mini Characters 1** | `Characters/` | 12 款男女市民 + 工人 + 警员 + 专属僵尸 |
 | **Car Kit** | `Cars/` | 轿车（`sedan`）、疏散大巴（`van`）、救援消防车（`firetruck`）、越野车（`suv`） |
 | **City Kit (Commercial)** | `CityCommercial/` | 摩天写字楼（`building-skyscraper-a~e`）与商业建筑（`building-a~h`） |
 | **City Kit (Suburban)** | `CitySuburban/` | 郊区民房（`building-type-a~h`）与树木（`tree-large` / `tree-small`） |
+| **City Kit (Roads)** | `Roads/` | 正交模块化路块（直道/斑马线/圆角弯道/丁字/十字/断头路）与红绿灯/弧形路灯/高速龙门牌/电线杆 |
 
 更详细的文件名清单见 [`Engine.Presentation/Assets/Models/README.md`](Engine.Presentation/Assets/Models/README.md)。
 

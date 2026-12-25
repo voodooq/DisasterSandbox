@@ -121,36 +121,41 @@ public sealed class FlexibleSurvivalStrategiesTests
     }
 
     [Fact]
-    public void RegionalEscape_AllowsMultiDirectionalEscapeWithEnoughFood_BlocksUnprepared()
+    public void RegionalEscape_RequiresDedicatedHelipadAircraft_NoFreeBorderEscape()
     {
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 962, maxKols: 5);
         var engine = new SimulationEngine(cfg, new FireDisasterModule());
 
         float half = cfg.MapSizeMeters * 0.5f;
-        var prepared = engine.Agents[0];
-        var unprepared = engine.Agents[1];
-
-        // 两人同处南城边界安全出口（非北山！）
-        prepared.X = 0f; prepared.Z = half * 0.90f;
-        prepared.SuppliesDays = 2.5f;
-        prepared.CurrentAction = ActionType.Evacuate;
-        prepared.MovePlan = new AutonomousMovePlan { Mode = MoveMode.GotoLandmark, Landmark = "south_gate" };
-
-        unprepared.X = 12f; unprepared.Z = half * 0.90f;
-        unprepared.SuppliesDays = 0.4f; // 粮草严重不足，无法独自远逃灾难地
-        unprepared.VehicleId = null;
-        unprepared.CurrentAction = ActionType.Evacuate;
-        unprepared.MovePlan = new AutonomousMovePlan { Mode = MoveMode.GotoLandmark, Landmark = "south_gate" };
+        var borderWalker = engine.Agents[0];
+        borderWalker.VehicleId = null;
+        borderWalker.X = 0f; borderWalker.Z = half * 0.94f;
+        borderWalker.SuppliesDays = 4.0f;
+        borderWalker.CurrentAction = ActionType.Evacuate;
+        borderWalker.MovePlan = new AutonomousMovePlan { Mode = MoveMode.GotoLandmark, Landmark = "south_gate" };
 
         engine.Step(dtSec: 0.25f, simHoursPerSec: 0.01f);
+        Assert.False(borderWalker.HasEscapedRegion, "已取消四边免费自动脱离，必须前往城郊停机坪乘应急直升机脱离");
 
-        Assert.True(prepared.HasEscapedRegion, "携充足口粮抵达南城无灾边界出口应成功逃离灾难地");
-        Assert.Contains("南城", prepared.EscapedDirectionLabel);
-        Assert.False(unprepared.HasEscapedRegion, "缺粮且无车抵达边界不应白嫖逃离灾难地");
-        Assert.Equal(1, engine.EscapedRegionCount);
+        // 安排 8 名市民前往满油检毕的停机坪登机并起飞脱离
+        engine.Helipad.FuelPercent = 100f;
+        engine.Helipad.IsInspected = true;
+        engine.Helipad.State = EvacAircraftState.ReadyBoarding;
+        for (int i = 0; i < 8; i++)
+        {
+            var a = engine.Agents[i];
+            a.VehicleId = null;
+            a.X = engine.Helipad.X;
+            a.Z = engine.Helipad.Z;
+            engine.ApplyAiActionDecision(a, ActionType.Evacuate, "helipad", new AutonomousMovePlan { Mode = MoveMode.GotoLandmark, Landmark = "helipad" });
+        }
+        for (int s = 0; s < 35 && engine.Helipad.State != EvacAircraftState.Departed; s++)
+            engine.Step(0.5f, simHoursPerSec: 0.25f);
 
+        Assert.Equal(EvacAircraftState.Departed, engine.Helipad.State);
+        Assert.Equal(8, engine.EscapedRegionCount);
         var report = engine.GenerateReport();
-        Assert.Equal(1, report.EscapedRegionSurvivors);
+        Assert.Equal(8, report.EscapedRegionSurvivors);
     }
 
     [Fact]
@@ -207,7 +212,7 @@ public sealed class FlexibleSurvivalStrategiesTests
         }
 
         Assert.Contains("sectorHazard", handler.LastUserText);
-        Assert.Contains("南城口", handler.LastUserText);
+        Assert.Contains("helipad", handler.LastUserText);
         Assert.Single(engine.BuiltShelters);
         Assert.Equal("中心地下防空洞", engine.BuiltShelters[0].Name);
         Assert.Equal(actor.Id, engine.BuiltShelters[0].BuilderNpcId);
