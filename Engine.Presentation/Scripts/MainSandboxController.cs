@@ -52,10 +52,19 @@ public partial class MainSandboxController : Node3D
 
 	// 底部全城实时互动聊天气泡流（含图片表情贴纸 + 顶部单人流式呼吸思考栏，点击可定位）
 	private PanelContainer _chatFeedPanel = null!;
+	private ScrollContainer _chatFeedScroll = null!;
 	private Label _lblStreamThinkingBar = null!;
 	private VBoxContainer _chatFeedList = null!;
 	private Button _btnToggleChatFeed = null!;
 	private Button _btnToggleVision = null!;
+
+	// 左右可折叠抽屉与自适应高度引用（保证绝不与中部广场/快讯重叠，且左侧不拖空黑长条）
+	private PanelContainer _leftDrawerPanel = null!;
+	private ScrollContainer _leftDrawerScroll = null!;
+	private VBoxContainer _leftDrawerContent = null!;
+	private PanelContainer _rightDrawerPanel = null!;
+	private Button _btnToggleLeftDrawer = null!;
+	private Button _btnToggleRightDrawer = null!;
 
 	// 左侧按需局部视觉聚焦迷你预览（展示当前 AI 正在读哪张 224×224 物证图或局部特写，平时纯文本则收起）
 	private TextureRect _visionPreviewRect = null!;
@@ -66,14 +75,26 @@ public partial class MainSandboxController : Node3D
 	private NewsAlertEvent? _activeNews;
 	private float _newsTimerSec;
 
-	// 内嵌 HUD 控件引用
-	private Label _lblTopStats = null!;
+	// 内嵌 HUD 控件引用（顶部通栏分组徽章 + 智能空态 KOL 榜 + 右侧卡片化分层透视）
+	private Label _lblTopDisaster = null!;
+	private Label _lblTopTimer = null!;
+	private Label _lblTopMetrics = null!;
 	private Label _lblLlmStats = null!;
 	private Label _lblKolHeader = null!;
+	private Label _lblKolEmptyHint = null!;
+	private ScrollContainer _kolScroll = null!;
 	private const int MaxKolRankSlots = 32;
 	private readonly Button[] _kolRankButtons = new Button[MaxKolRankSlots];
 	private readonly int[] _kolRankNpcIds = new int[MaxKolRankSlots];
-	private Label _lblNpcDetail = null!;
+	private Label _lblNpcHeader = null!;
+	private Label _lblNpcSubHeader = null!;
+	private ProgressBar _barNpcHp = null!;
+	private ProgressBar _barNpcFood = null!;
+	private ProgressBar _barNpcPanic = null!;
+	private Label _lblNpcHpVal = null!;
+	private Label _lblNpcFoodVal = null!;
+	private Label _lblNpcPanicVal = null!;
+	private RichTextLabel _rtNpcDetail = null!;
 	private OptionButton _optDisaster = null!;
 	private OptionButton _optScale = null!;
 	private OptionButton _optMaxKols = null!;
@@ -244,7 +265,7 @@ public partial class MainSandboxController : Node3D
 		{
 			_endgameShown = true;
 			_paused = true;
-			_btnPause.Text = "继续";
+			_btnPause.Text = "▶ 继续";
 			_btnShowEndgame.Visible = true;
 			RefreshHudText();
 			OpenEndgameSummary();
@@ -398,7 +419,8 @@ public partial class MainSandboxController : Node3D
 		if (used == null && _lblVisionPreviewCaption != null && _visionPreviewRect != null)
 		{
 			_visionPreviewRect.Visible = false;
-			_lblVisionPreviewCaption.Text = "⚡ 当前纯文本流式（按需看图待命中 · 省流提速）";
+			_lblVisionPreviewCaption.Text = "⚡ 纯文本流式（按需看图待命）";
+			SyncLeftDrawerHeight();
 		}
 	}
 
@@ -408,6 +430,7 @@ public partial class MainSandboxController : Node3D
 		_visionPreviewRect.Texture = ImageTexture.CreateFromImage(img);
 		_visionPreviewRect.Visible = true;
 		_lblVisionPreviewCaption.Text = caption;
+		SyncLeftDrawerHeight();
 	}
 
 	private int GetSelectedPureAiPopulation() => _optScale?.Selected switch
@@ -459,7 +482,7 @@ public partial class MainSandboxController : Node3D
 		_endgameShown = false;
 		_paused = false;
 		_simAccum = 0f;
-		_btnPause.Text = "暂停";
+		_btnPause.Text = "⏸ 暂停";
 		_btnShowEndgame.Visible = false;
 		_endgameBackdrop.Visible = false;
 		if (_evolutionBackdrop != null) _evolutionBackdrop.Visible = false;
@@ -552,33 +575,97 @@ public partial class MainSandboxController : Node3D
 		var canvas = new CanvasLayer { Name = "SandboxHUD" };
 		AddChild(canvas);
 
-		// 底层先挂载 15 槽位屏幕空间喊话气泡对象池（保证在面板下方且不拦截点击）
+		// 底层先挂载 15 槽位屏幕空间喊话气泡对象池（保证永远位于 HUD 面板下方且不拦截点击）
 		_bubblePool = new SpeechBubblePool { Name = "SpeechBubblePool" };
 		canvas.AddChild(_bubblePool);
 
-		// 统一高分屏清晰字体主题（配合 project.godot canvas_items 矢量高清缩放，全屏清晰锐利）
-		var hudTheme = new Theme { DefaultFontSize = 14 };
+		// 统一 Deep Slate Tactical Glass 专业主题系统（彻底替换原生生硬灰框，统一圆角/悬浮态/细滚动条/对比度）
+		var hudTheme = BuildProHudTheme();
 
-		// 顶部状态栏（使用 PanelContainer 自动包紧，绝不溢框）
-		var topPanel = CreateAutoPanel(new Vector2(12, 10), hudTheme);
-		canvas.AddChild(topPanel);
-		var topRow = new HBoxContainer();
-		topRow.AddThemeConstantOverride("separation", 10);
-		topPanel.AddChild(topRow);
+		// 全屏声明式弹性布局根节点（透明区 MouseFilter=Ignore，完整透传鼠标拖拽与 3D 拾取，数学上 100% 杜绝任何面板重叠！）
+		var hudRoot = new Control
+		{
+			Name = "HudRoot",
+			Theme = hudTheme,
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		canvas.AddChild(hudRoot);
 
-		_lblTopStats = new Label { Text = "初始化中..." };
-		_lblTopStats.AddThemeFontSizeOverride("font_size", 14);
-		topRow.AddChild(_lblTopStats);
+		var rootMargin = new MarginContainer
+		{
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		rootMargin.AddThemeConstantOverride("margin_left", 10);
+		rootMargin.AddThemeConstantOverride("margin_right", 10);
+		rootMargin.AddThemeConstantOverride("margin_top", 8);
+		rootMargin.AddThemeConstantOverride("margin_bottom", 10);
+		hudRoot.AddChild(rootMargin);
 
-		_btnPause = new Button { Text = "暂停" };
+		var outerVBox = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		outerVBox.AddThemeConstantOverride("separation", 8);
+		rootMargin.AddChild(outerVBox);
+
+		// ==================== 1. 顶部通栏指挥条（全宽自适应，左信息胶囊 + 右操作组，绝不溢出遮挡） ====================
+		var topBar = CreateGlassPanel(hudTheme, alpha: 0.90f, padX: 10, padY: 6, radius: 10);
+		topBar.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		outerVBox.AddChild(topBar);
+
+		var topRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		topRow.AddThemeConstantOverride("separation", 6);
+		topBar.AddChild(topRow);
+
+		// 左段：轮次与灾变主徽章（弹性占满剩余空间，过长自动省略且悬停显示全文，永不挤出右侧按钮）
+		var disasterPill = CreateBadgeContainer(new Color(0.11f, 0.17f, 0.29f, 0.92f), new Color(0.28f, 0.68f, 0.96f, 0.42f));
+		disasterPill.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		topRow.AddChild(disasterPill);
+
+		_lblTopDisaster = new Label
+		{
+			Text = "初始化中...",
+			ClipText = true,
+			TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Pass
+		};
+		_lblTopDisaster.AddThemeFontSizeOverride("font_size", 13);
+		_lblTopDisaster.AddThemeColorOverride("font_color", new Color(0.94f, 0.97f, 1.0f));
+		disasterPill.AddChild(_lblTopDisaster);
+
+		// 倒计时高对比语义微胶囊
+		var timerPill = CreateBadgeContainer(new Color(0.18f, 0.13f, 0.08f, 0.92f), new Color(0.98f, 0.72f, 0.26f, 0.55f));
+		topRow.AddChild(timerPill);
+		_lblTopTimer = new Label { Text = "T-28.0h" };
+		_lblTopTimer.AddThemeFontSizeOverride("font_size", 13);
+		_lblTopTimer.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.48f));
+		timerPill.AddChild(_lblTopTimer);
+
+		// 核心生存指标胶囊
+		var metricPill = CreateBadgeContainer(new Color(0.08f, 0.17f, 0.16f, 0.90f), new Color(0.24f, 0.82f, 0.66f, 0.45f));
+		topRow.AddChild(metricPill);
+		_lblTopMetrics = new Label { Text = "存活 50/50 · 觉醒 0" };
+		_lblTopMetrics.AddThemeFontSizeOverride("font_size", 12);
+		_lblTopMetrics.AddThemeColorOverride("font_color", new Color(0.66f, 0.96f, 0.84f));
+		metricPill.AddChild(_lblTopMetrics);
+
+		topRow.AddChild(new VSeparator());
+
+		// 播放与缩放组
+		_btnPause = CreateCompactButton("⏸ 暂停", 12);
 		_btnPause.Pressed += () =>
 		{
 			_paused = !_paused;
-			_btnPause.Text = _paused ? "继续" : "暂停";
+			_btnPause.Text = _paused ? "▶ 继续" : "⏸ 暂停";
 		};
 		topRow.AddChild(_btnPause);
 
-		_btnSpeed = new Button { Text = "1x" };
+		_btnSpeed = CreateCompactButton("1x", 12);
 		_btnSpeed.Pressed += () =>
 		{
 			_speedMultiplier = _speedMultiplier < 0.4f ? 0.5f
@@ -590,98 +677,116 @@ public partial class MainSandboxController : Node3D
 		};
 		topRow.AddChild(_btnSpeed);
 
-		var btnRestart = new Button { Text = "新局" };
+		var btnRestart = CreateCompactButton("🔄 新局", 12);
 		btnRestart.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
 		topRow.AddChild(btnRestart);
 
-		_btnUiScale = new Button { Text = "字号:标准" };
+		_btnUiScale = CreateCompactButton("A 标准", 12);
+		_btnUiScale.TooltipText = "切换界面缩放倍率（1.0x / 1.25x / 1.5x）";
 		_btnUiScale.Pressed += () =>
 		{
 			_uiScaleFactor = _uiScaleFactor < 1.1f ? 1.25f : (_uiScaleFactor < 1.4f ? 1.5f : 1.0f);
 			GetWindow().ContentScaleFactor = _uiScaleFactor;
-			_btnUiScale.Text = _uiScaleFactor < 1.1f ? "字号:标准" : (_uiScaleFactor < 1.4f ? "字号:大" : "字号:特大");
+			_btnUiScale.Text = _uiScaleFactor < 1.1f ? "A 标准" : (_uiScaleFactor < 1.4f ? "A 大" : "A 特大");
+			SyncLeftDrawerHeight();
 		};
 		topRow.AddChild(_btnUiScale);
 
-		_btnOpenLibrary = new Button { Text = $"📚 资料馆({_archiveLibrary.Count})" };
-		_btnOpenLibrary.AddThemeColorOverride("font_color", new Color(0.58f, 0.90f, 1.0f));
+		topRow.AddChild(new VSeparator());
+
+		// 深度观察弹窗入口组
+		_btnOpenLibrary = CreateCompactButton($"📚 资料馆({_archiveLibrary.Count})", 12, new Color(0.56f, 0.88f, 1.0f));
 		_btnOpenLibrary.Pressed += OpenArchiveLibraryViewer;
 		topRow.AddChild(_btnOpenLibrary);
 
-		_btnOpenEvolution = new Button { Text = $"🧬 演化({_lineageStore.CompletedGenerations}轮)" };
-		_btnOpenEvolution.AddThemeColorOverride("font_color", new Color(0.62f, 0.96f, 0.72f));
+		_btnOpenEvolution = CreateCompactButton($"🧬 演化({_lineageStore.CompletedGenerations}轮)", 12, new Color(0.56f, 0.96f, 0.74f));
 		_btnOpenEvolution.Pressed += OpenEvolutionViewer;
 		topRow.AddChild(_btnOpenEvolution);
 
-		_btnOpenCrisis = new Button { Text = "🧩 线索(0/3)" };
-		_btnOpenCrisis.AddThemeColorOverride("font_color", new Color(1.0f, 0.84f, 0.44f));
+		_btnOpenCrisis = CreateCompactButton("🧩 线索(0/3)", 12, new Color(1.0f, 0.84f, 0.44f));
 		_btnOpenCrisis.Pressed += OpenCrisisViewer;
 		topRow.AddChild(_btnOpenCrisis);
 
-		_btnShowEndgame = new Button { Text = "📊 终局总结", Visible = false };
-		_btnShowEndgame.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.40f));
+		_btnShowEndgame = CreateCompactButton("📊 总结", 12, new Color(1.0f, 0.88f, 0.40f));
+		_btnShowEndgame.Visible = false;
 		_btnShowEndgame.Pressed += OpenEndgameSummary;
 		topRow.AddChild(_btnShowEndgame);
 
-		// 顶部中央突发黑天鹅/外交权谋快讯横幅（不遮挡地图，带一键飞镜头定位按钮）
-		BuildNewsBanner(canvas, hudTheme);
+		topRow.AddChild(new VSeparator());
 
-		// 左侧实验设定面板（紧凑 226px 宽度 + 内置上下滚动 + 一键收起/展开，大幅释放左侧 3D 视野）
-		var leftPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
-		leftPanel.ClipContents = true;
-		leftPanel.AnchorLeft = 0f;
-		leftPanel.AnchorRight = 0f;
-		leftPanel.AnchorTop = 0f;
-		leftPanel.AnchorBottom = 1f;
-		leftPanel.OffsetLeft = 10f;
-		leftPanel.OffsetRight = 236f;
-		leftPanel.OffsetTop = 54f;
-		leftPanel.OffsetBottom = -12f;
-		canvas.AddChild(leftPanel);
+		// 两侧抽屉一键隐藏/呼出开关（想纯享 100% 全屏 3D 城景时一键清空两侧！）
+		_btnToggleLeftDrawer = CreateCompactButton("⚙ 设定", 12, new Color(0.68f, 0.86f, 1.0f));
+		_btnToggleLeftDrawer.TooltipText = "展开 / 隐藏左侧实验设定抽屉";
+		_btnToggleLeftDrawer.Pressed += () =>
+		{
+			_leftDrawerPanel.Visible = !_leftDrawerPanel.Visible;
+			UpdateDrawerToggleStyle(_btnToggleLeftDrawer, _leftDrawerPanel.Visible);
+		};
+		topRow.AddChild(_btnToggleLeftDrawer);
 
-		var leftRoot = new VBoxContainer
+		_btnToggleRightDrawer = CreateCompactButton("👤 透视", 12, new Color(0.68f, 0.86f, 1.0f));
+		_btnToggleRightDrawer.TooltipText = "展开 / 隐藏右侧 KOL 与 NPC 透视抽屉";
+		_btnToggleRightDrawer.Pressed += () =>
+		{
+			_rightDrawerPanel.Visible = !_rightDrawerPanel.Visible;
+			UpdateDrawerToggleStyle(_btnToggleRightDrawer, _rightDrawerPanel.Visible);
+		};
+		topRow.AddChild(_btnToggleRightDrawer);
+
+		// ==================== 2. 中间自适应三栏工作区（数学上 100% 永不重叠！） ====================
+		var workspaceRow = new HBoxContainer
 		{
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		leftRoot.AddThemeConstantOverride("separation", 4);
-		leftPanel.AddChild(leftRoot);
+		workspaceRow.AddThemeConstantOverride("separation", 10);
+		outerVBox.AddChild(workspaceRow);
+
+		// ---------- 2A. 左侧设定抽屉（贴内容自适应高度，绝不拉通底部留空黑；超屏自动滚轮） ----------
+		_leftDrawerPanel = CreateGlassPanel(hudTheme, alpha: 0.86f, padX: 8, padY: 8, radius: 10);
+		_leftDrawerPanel.CustomMinimumSize = new Vector2(236f, 0f);
+		_leftDrawerPanel.SizeFlagsVertical = Control.SizeFlags.ShrinkBegin;
+		_leftDrawerPanel.ClipContents = true;
+		workspaceRow.AddChild(_leftDrawerPanel);
+
+		var leftRoot = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		leftRoot.AddThemeConstantOverride("separation", 6);
+		_leftDrawerPanel.AddChild(leftRoot);
 
 		var leftHeader = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		var lblLeftTitle = new Label
 		{
-			Text = "🔭 实验设定",
+			Text = "⚙ 实验与大脑设定",
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		lblLeftTitle.AddThemeFontSizeOverride("font_size", 13);
+		lblLeftTitle.AddThemeColorOverride("font_color", new Color(0.92f, 0.96f, 1.0f));
 		leftHeader.AddChild(lblLeftTitle);
 
-		var leftScroll = new ScrollContainer
+		var btnHideLeft = CreateCompactButton("×", 12, new Color(0.68f, 0.76f, 0.88f));
+		btnHideLeft.TooltipText = "收起设定抽屉（可从顶部 ⚙设定 重新打开）";
+		btnHideLeft.Pressed += () =>
+		{
+			_leftDrawerPanel.Visible = false;
+			UpdateDrawerToggleStyle(_btnToggleLeftDrawer, false);
+		};
+		leftHeader.AddChild(btnHideLeft);
+		leftRoot.AddChild(leftHeader);
+
+		_leftDrawerScroll = new ScrollContainer
 		{
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
 			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
 		};
+		leftRoot.AddChild(_leftDrawerScroll);
 
-		bool leftExpanded = true;
-		var btnToggleLeft = new Button { Text = "收起" };
-		btnToggleLeft.AddThemeFontSizeOverride("font_size", 11);
-		btnToggleLeft.Pressed += () =>
-		{
-			leftExpanded = !leftExpanded;
-			leftScroll.Visible = leftExpanded;
-			leftPanel.AnchorBottom = leftExpanded ? 1f : 0f;
-			leftPanel.OffsetBottom = leftExpanded ? -12f : 94f;
-			btnToggleLeft.Text = leftExpanded ? "收起" : "展开";
-		};
-		leftHeader.AddChild(btnToggleLeft);
-		leftRoot.AddChild(leftHeader);
-		leftRoot.AddChild(leftScroll);
+		_leftDrawerContent = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_leftDrawerContent.AddThemeConstantOverride("separation", 8);
+		_leftDrawerScroll.AddChild(_leftDrawerContent);
 
-		var leftBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		leftBox.AddThemeConstantOverride("separation", 5);
-		leftScroll.AddChild(leftBox);
-
+		// 分组卡片 1：灾变与人口设定
+		var cardExperiment = CreateSubCard(_leftDrawerContent, "灾难与社区参数");
 		_optDisaster = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optDisaster.AddThemeFontSizeOverride("font_size", 12);
 		_optDisaster.AddItem("🤖 AI 无限原创灾难（每局新类型+覆盖）");
@@ -693,7 +798,7 @@ public partial class MainSandboxController : Node3D
 		_optDisaster.AddItem("经典: 战争城区轰炸");
 		_optDisaster.AddItem("经典复合: 火灾 + 瘟疫");
 		_optDisaster.Selected = 0;
-		leftBox.AddChild(_optDisaster);
+		cardExperiment.AddChild(_optDisaster);
 
 		_optScale = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optScale.AddThemeFontSizeOverride("font_size", 12);
@@ -701,7 +806,7 @@ public partial class MainSandboxController : Node3D
 		_optScale.AddItem("40位独立AI (均衡轮询)");
 		_optScale.AddItem("50位独立AI (完整小镇)");
 		_optScale.Selected = 2;
-		leftBox.AddChild(_optScale);
+		cardExperiment.AddChild(_optScale);
 
 		_optMaxKols = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optMaxKols.AddThemeFontSizeOverride("font_size", 12);
@@ -710,45 +815,32 @@ public partial class MainSandboxController : Node3D
 		_optMaxKols.AddItem("KOL 上限: 8人");
 		_optMaxKols.AddItem("KOL 上限: 12人");
 		_optMaxKols.Selected = 1;
-		leftBox.AddChild(_optMaxKols);
+		cardExperiment.AddChild(_optMaxKols);
 
-		var btnApply = new Button { Text = "应用配置并开新局", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		// 全界面唯一高对比主 CTA 按钮
+		var btnApply = new Button
+		{
+			Text = "应用配置并开新局",
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(0, 30)
+		};
 		btnApply.AddThemeFontSizeOverride("font_size", 12);
+		ApplyPrimaryCtaStyle(btnApply);
 		btnApply.Pressed += () => StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
-		leftBox.AddChild(btnApply);
+		cardExperiment.AddChild(btnApply);
 
 		var lblObserverRule = new Label
 		{
-			Text = "🔒 零干预：单干、抱团、建派、抢粮、结盟或互斗均由AI自主推理。",
+			Text = "🔒 零干预：单干、抱团、推举KOL或互斗全由AI自主推理。",
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		lblObserverRule.AddThemeFontSizeOverride("font_size", 11);
-		lblObserverRule.AddThemeColorOverride("font_color", new Color(0.76f, 0.90f, 0.78f));
-		leftBox.AddChild(lblObserverRule);
+		lblObserverRule.AddThemeColorOverride("font_color", new Color(0.62f, 0.84f, 0.72f));
+		cardExperiment.AddChild(lblObserverRule);
 
-		var lblLayerTitle = new Label { Text = "观察图层（纯视觉）" };
-		lblLayerTitle.AddThemeFontSizeOverride("font_size", 12);
-		leftBox.AddChild(lblLayerTitle);
-
-		var viewLayerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		viewLayerRow.AddThemeConstantOverride("separation", 4);
-		var btnRings = new Button { Text = "👁️ 光环", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnRings.AddThemeFontSizeOverride("font_size", 12);
-		btnRings.Pressed += () => _crowdRenderer.ShowTacticalRings = !_crowdRenderer.ShowTacticalRings;
-		viewLayerRow.AddChild(btnRings);
-
-		var btnHeatmap = new Button { Text = "🛣️ 热力", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnHeatmap.AddThemeFontSizeOverride("font_size", 12);
-		btnHeatmap.Pressed += () => _worldRenderer.ShowFullRoadHeatmap = !_worldRenderer.ShowFullRoadHeatmap;
-		viewLayerRow.AddChild(btnHeatmap);
-		leftBox.AddChild(viewLayerRow);
-
-		// 单轨本地高智商大模型 / 云端 API / 离线 Mock 切换
-		var lblBrainTitle = new Label { Text = "AI 决策大脑" };
-		lblBrainTitle.AddThemeFontSizeOverride("font_size", 12);
-		leftBox.AddChild(lblBrainTitle);
-
+		// 分组卡片 2：AI 决策大脑与按需局部看图
+		var cardBrain = CreateSubCard(_leftDrawerContent, "AI 决策大脑");
 		_optLlmTrack = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optLlmTrack.AddThemeFontSizeOverride("font_size", 12);
 		string localModelLabel = System.Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "本地大模型";
@@ -767,22 +859,23 @@ public partial class MainSandboxController : Node3D
 			ApplySelectedLlmTrack((int)idx);
 			RefreshHudText();
 		};
-		leftBox.AddChild(_optLlmTrack);
+		cardBrain.AddChild(_optLlmTrack);
 
-		_btnToggleVision = new Button { Text = "👁️ 按需局部看图:开", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		_btnToggleVision.AddThemeFontSizeOverride("font_size", 12);
+		_btnToggleVision = CreateCompactButton("👁️ 按需局部看图: 开", 12);
+		_btnToggleVision.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
 		_btnToggleVision.Pressed += () =>
 		{
 			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
-			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 按需局部看图:开" : "👁️ 按需局部看图:关";
+			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 按需局部看图: 开" : "👁️ 按需局部看图: 关";
 			if (!_llmScheduler.EnableVision)
 			{
 				_llmScheduler.LatestSceneImageBase64 = null;
 				if (_visionPreviewRect != null) _visionPreviewRect.Visible = false;
 				if (_lblVisionPreviewCaption != null) _lblVisionPreviewCaption.Text = "⚡ 已切全纯文本流式";
 			}
+			SyncLeftDrawerHeight();
 		};
-		leftBox.AddChild(_btnToggleVision);
+		cardBrain.AddChild(_btnToggleVision);
 
 		_lblLlmStats = new Label
 		{
@@ -790,10 +883,9 @@ public partial class MainSandboxController : Node3D
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		_lblLlmStats.AddThemeFontSizeOverride("font_size", 11);
-		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.68f, 0.88f, 1.0f));
-		leftBox.AddChild(_lblLlmStats);
+		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.62f, 0.86f, 1.0f));
+		cardBrain.AddChild(_lblLlmStats);
 
-		// 局部多模态聚焦预览：平时纯文本时不占屏，触发物证图或 224×224 局部特写时亮出 AI 此刻真正在看的小图！
 		_lblVisionPreviewCaption = new Label
 		{
 			Text = "⚡ 纯文本流式（按需看图待命）",
@@ -801,44 +893,77 @@ public partial class MainSandboxController : Node3D
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		_lblVisionPreviewCaption.AddThemeFontSizeOverride("font_size", 11);
-		_lblVisionPreviewCaption.AddThemeColorOverride("font_color", new Color(0.76f, 0.90f, 0.86f));
-		leftBox.AddChild(_lblVisionPreviewCaption);
+		_lblVisionPreviewCaption.AddThemeColorOverride("font_color", new Color(0.68f, 0.84f, 0.80f));
+		cardBrain.AddChild(_lblVisionPreviewCaption);
 
 		_visionPreviewRect = new TextureRect
 		{
 			Visible = false,
-			CustomMinimumSize = new Vector2(112, 112),
+			CustomMinimumSize = new Vector2(116, 116),
 			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
 			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter
 		};
-		leftBox.AddChild(_visionPreviewRect);
+		cardBrain.AddChild(_visionPreviewRect);
 
-		// 右侧 KOL 势力榜 + 可滚动 NPC 透视面板（紧凑 268px 宽度 + 下移 54px 彻底避开顶部线索按钮 + 上下滚动 + 一键收起）
-		var rightPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
-		rightPanel.ClipContents = true;
-		rightPanel.AnchorLeft = 1f;
-		rightPanel.AnchorRight = 1f;
-		rightPanel.AnchorTop = 0f;
-		rightPanel.AnchorBottom = 1f;
-		rightPanel.OffsetLeft = -278f;
-		rightPanel.OffsetRight = -10f;
-		rightPanel.OffsetTop = 54f;
-		rightPanel.OffsetBottom = -12f;
-		canvas.AddChild(rightPanel);
+		// 分组卡片 3：纯视觉观察图层
+		var cardVisual = CreateSubCard(_leftDrawerContent, "观察图层（纯视觉）");
+		var viewLayerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		viewLayerRow.AddThemeConstantOverride("separation", 6);
+		var btnRings = CreateCompactButton("👁️ 状态光环", 12);
+		btnRings.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		btnRings.Pressed += () => _crowdRenderer.ShowTacticalRings = !_crowdRenderer.ShowTacticalRings;
+		viewLayerRow.AddChild(btnRings);
+
+		var btnHeatmap = CreateCompactButton("🛣️ 路况热力", 12);
+		btnHeatmap.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		btnHeatmap.Pressed += () => _worldRenderer.ShowFullRoadHeatmap = !_worldRenderer.ShowFullRoadHeatmap;
+		viewLayerRow.AddChild(btnHeatmap);
+		cardVisual.AddChild(viewLayerRow);
+
+		// ---------- 2B. 中央安全自由 3D 视窗列（顶部嵌快讯横幅 + 中间全透明透传 + 底部嵌动态广场，永不撞左右抽屉！） ----------
+		var centerColumn = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		centerColumn.AddThemeConstantOverride("separation", 8);
+		workspaceRow.AddChild(centerColumn);
+
+		// 快讯横幅置于中央列顶部，宽度受中央列自动约束，绝不覆盖左右抽屉！
+		BuildNewsBanner(centerColumn, hudTheme);
+
+		// 中间完全透明留白，把 3D 视野与所有鼠标手势 100% 交给地图！
+		centerColumn.AddChild(new Control
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		});
+
+		// 底部全城实时互动与流式思考广场：自动夹在左右抽屉之间动态伸缩，零重叠！
+		BuildLiveChatFeed(centerColumn, hudTheme);
+
+		// ---------- 2C. 右侧 KOL 共决榜 + 分层卡片化 NPC 透视抽屉（284px 优雅窄栏） ----------
+		_rightDrawerPanel = CreateGlassPanel(hudTheme, alpha: 0.88f, padX: 8, padY: 8, radius: 10);
+		_rightDrawerPanel.CustomMinimumSize = new Vector2(284f, 0f);
+		_rightDrawerPanel.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
+		_rightDrawerPanel.ClipContents = true;
+		workspaceRow.AddChild(_rightDrawerPanel);
 
 		var rightBox = new VBoxContainer
 		{
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
 			SizeFlagsVertical = Control.SizeFlags.ExpandFill
 		};
-		rightBox.AddThemeConstantOverride("separation", 5);
-		rightPanel.AddChild(rightBox);
+		rightBox.AddThemeConstantOverride("separation", 6);
+		_rightDrawerPanel.AddChild(rightBox);
 
 		var focusRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		focusRow.AddThemeConstantOverride("separation", 4);
-		var btnFocusLeader = new Button { Text = "👑 聚焦KOL", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnFocusLeader.AddThemeFontSizeOverride("font_size", 12);
+		var btnFocusLeader = CreateCompactButton("👑 聚焦KOL", 12, new Color(1.0f, 0.88f, 0.52f));
+		btnFocusLeader.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
 		btnFocusLeader.Pressed += () =>
 		{
 			var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: 1);
@@ -850,8 +975,8 @@ public partial class MainSandboxController : Node3D
 		};
 		focusRow.AddChild(btnFocusLeader);
 
-		var btnRandNpc = new Button { Text = "🎲 随机NPC", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		btnRandNpc.AddThemeFontSizeOverride("font_size", 12);
+		var btnRandNpc = CreateCompactButton("🎲 随机NPC", 12);
+		btnRandNpc.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
 		btnRandNpc.Pressed += () =>
 		{
 			var alive = _engine.Agents.Where(a => a.IsAlive).ToList();
@@ -863,90 +988,115 @@ public partial class MainSandboxController : Node3D
 		};
 		focusRow.AddChild(btnRandNpc);
 
-		var rightContentBox = new VBoxContainer
+		var btnHideRight = CreateCompactButton("×", 12, new Color(0.68f, 0.76f, 0.88f));
+		btnHideRight.TooltipText = "收起右侧透视抽屉（可从顶部 👤透视 重新打开）";
+		btnHideRight.Pressed += () =>
 		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+			_rightDrawerPanel.Visible = false;
+			UpdateDrawerToggleStyle(_btnToggleRightDrawer, false);
 		};
-		rightContentBox.AddThemeConstantOverride("separation", 5);
-
-		bool rightExpanded = true;
-		var btnToggleRight = new Button { Text = "收起" };
-		btnToggleRight.AddThemeFontSizeOverride("font_size", 11);
-		btnToggleRight.Pressed += () =>
-		{
-			rightExpanded = !rightExpanded;
-			rightContentBox.Visible = rightExpanded;
-			rightPanel.AnchorBottom = rightExpanded ? 1f : 0f;
-			rightPanel.OffsetBottom = rightExpanded ? -12f : 96f;
-			btnToggleRight.Text = rightExpanded ? "收起" : "展开";
-		};
-		focusRow.AddChild(btnToggleRight);
+		focusRow.AddChild(btnHideRight);
 		rightBox.AddChild(focusRow);
-		rightBox.AddChild(rightContentBox);
 
+		// 右侧卡片 1：KOL 共决榜（0 KOL 时自动折叠成 1 行优雅空态提示，绝不留黑洞！）
+		var kolCard = CreateSubCard(rightBox, title: null);
 		_lblKolHeader = new Label
 		{
-			Text = "=== KOL 势力榜 ===",
+			Text = "KOL 共决榜",
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		_lblKolHeader.AddThemeFontSizeOverride("font_size", 12);
-		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.88f, 0.54f));
-		rightContentBox.AddChild(_lblKolHeader);
+		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.86f, 0.48f));
+		kolCard.AddChild(_lblKolHeader);
 
-		// 可滚动 KOL 排行榜容器（自适应窄宽度，支持任意多 KOL 滚轮翻阅）
-		var kolScroll = new ScrollContainer
+		_lblKolEmptyHint = new Label
 		{
-			CustomMinimumSize = new Vector2(0, 114),
+			Text = "尚无正式 KOL（市民正自由交互推举或单打独斗）",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_lblKolEmptyHint.AddThemeFontSizeOverride("font_size", 11);
+		_lblKolEmptyHint.AddThemeColorOverride("font_color", new Color(0.58f, 0.68f, 0.82f));
+		kolCard.AddChild(_lblKolEmptyHint);
+
+		_kolScroll = new ScrollContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(0, 88),
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
 			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
 		};
-		rightContentBox.AddChild(kolScroll);
+		kolCard.AddChild(_kolScroll);
 
 		var kolListBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		kolListBox.AddThemeConstantOverride("separation", 3);
-		kolScroll.AddChild(kolListBox);
+		_kolScroll.AddChild(kolListBox);
 
 		for (int i = 0; i < _kolRankButtons.Length; i++)
 		{
 			int slotIndex = i;
 			_kolRankNpcIds[slotIndex] = -1;
-			var btn = new Button
-			{
-				Visible = false,
-				Alignment = HorizontalAlignment.Left,
-				ClipText = true,
-				SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-				CustomMinimumSize = new Vector2(0, 24)
-			};
-			btn.AddThemeFontSizeOverride("font_size", 12);
+			var btn = CreateCompactButton(string.Empty, 12);
+			btn.Visible = false;
+			btn.Alignment = HorizontalAlignment.Left;
+			btn.ClipText = true;
+			btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+			btn.CustomMinimumSize = new Vector2(0, 24);
 			btn.Pressed += () => FocusNpcById(_kolRankNpcIds[slotIndex]);
 			_kolRankButtons[slotIndex] = btn;
 			kolListBox.AddChild(btn);
 		}
 
-		rightContentBox.AddChild(new HSeparator());
+		// 右侧卡片 2：NPC 身份、3 维直观彩色状态条 + 分色语义详情（占满剩余高度，自身丝滑滚轮无嵌套冲突！）
+		var npcCard = CreateSubCard(rightBox, title: null, expandVertical: true);
 
-		// 可滚动 NPC 详细档案与记忆阅读区（占满右侧剩余高度，自动换行 + 上下滚动看全所有信息！）
-		var detailScroll = new ScrollContainer
+		_lblNpcHeader = new Label
 		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
-			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
-		};
-		rightContentBox.AddChild(detailScroll);
-
-		_lblNpcDetail = new Label
-		{
+			Text = "点击任意市民透视",
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
-		_lblNpcDetail.AddThemeFontSizeOverride("font_size", 12);
-		detailScroll.AddChild(_lblNpcDetail);
+		_lblNpcHeader.AddThemeFontSizeOverride("font_size", 14);
+		_lblNpcHeader.AddThemeColorOverride("font_color", new Color(0.95f, 0.98f, 1.0f));
+		npcCard.AddChild(_lblNpcHeader);
 
-		// 底部中区挂载「全城实时互动聊天窗（含彩色图片表情贴纸 + @回复 + 点击定位）」
-		BuildLiveChatFeed(canvas, hudTheme);
+		_lblNpcSubHeader = new Label
+		{
+			Text = "城区 · 独立求生",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_lblNpcSubHeader.AddThemeFontSizeOverride("font_size", 11);
+		_lblNpcSubHeader.AddThemeColorOverride("font_color", new Color(0.64f, 0.78f, 0.92f));
+		npcCard.AddChild(_lblNpcSubHeader);
+
+		// 生命 / 口粮 / 恐慌 三条紧凑彩色进度微条
+		var metersBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		metersBox.AddThemeConstantOverride("separation", 3);
+		(_barNpcHp, _lblNpcHpVal) = BuildStatMeter(metersBox, "生命", new Color(0.22f, 0.84f, 0.56f));
+		(_barNpcFood, _lblNpcFoodVal) = BuildStatMeter(metersBox, "口粮", new Color(0.96f, 0.76f, 0.24f));
+		(_barNpcPanic, _lblNpcPanicVal) = BuildStatMeter(metersBox, "恐慌", new Color(0.96f, 0.42f, 0.42f));
+		npcCard.AddChild(metersBox);
+
+		npcCard.AddChild(new HSeparator());
+
+		_rtNpcDetail = new RichTextLabel
+		{
+			BbcodeEnabled = true,
+			ScrollActive = true,
+			FitContent = false,
+			SelectionEnabled = true,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		_rtNpcDetail.AddThemeFontSizeOverride("normal_font_size", 12);
+		_rtNpcDetail.AddThemeColorOverride("default_color", new Color(0.86f, 0.91f, 0.96f));
+		npcCard.AddChild(_rtNpcDetail);
+
+		UpdateDrawerToggleStyle(_btnToggleLeftDrawer, true);
+		UpdateDrawerToggleStyle(_btnToggleRightDrawer, true);
 
 		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏与保密危机线索观察窗（初始隐藏）
 		BuildEndgameOverlay(canvas, hudTheme);
@@ -955,72 +1105,67 @@ public partial class MainSandboxController : Node3D
 		BuildCrisisOverlay(canvas, hudTheme);
 	}
 
-	private void BuildLiveChatFeed(CanvasLayer canvas, Theme hudTheme)
+	private void BuildLiveChatFeed(VBoxContainer parent, Theme hudTheme)
 	{
-		_chatFeedPanel = CreateAutoPanel(Vector2.Zero, hudTheme);
-		_chatFeedPanel.AnchorLeft = 0.21f;
-		_chatFeedPanel.AnchorRight = 0.77f;
-		_chatFeedPanel.AnchorTop = 1.0f;
-		_chatFeedPanel.AnchorBottom = 1.0f;
-		_chatFeedPanel.OffsetLeft = 0f;
-		_chatFeedPanel.OffsetRight = 0f;
-		_chatFeedPanel.OffsetTop = -202f;
-		_chatFeedPanel.OffsetBottom = -10f;
+		_chatFeedPanel = CreateGlassPanel(hudTheme, alpha: 0.88f, padX: 10, padY: 7, radius: 10);
+		_chatFeedPanel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_chatFeedPanel.SizeFlagsVertical = Control.SizeFlags.ShrinkEnd;
 		_chatFeedPanel.ClipContents = true;
-		canvas.AddChild(_chatFeedPanel);
+		parent.AddChild(_chatFeedPanel);
 
-		var root = new VBoxContainer
-		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill
-		};
-		root.AddThemeConstantOverride("separation", 4);
+		var root = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		root.AddThemeConstantOverride("separation", 5);
 		_chatFeedPanel.AddChild(root);
 
-		var header = new HBoxContainer();
+		var header = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		var lblTitle = new Label
 		{
-			Text = "💬 全城实时动态·互动·争斗与死讯广场（点击定位 · 画面与AI同步可见）",
+			Text = "💬 全城实时动态·互动·推举与死讯广场（点击定位）",
+			ClipText = true,
+			TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		lblTitle.AddThemeFontSizeOverride("font_size", 12);
-		lblTitle.AddThemeColorOverride("font_color", new Color(0.64f, 0.92f, 1.0f));
+		lblTitle.AddThemeColorOverride("font_color", new Color(0.56f, 0.88f, 1.0f));
 		header.AddChild(lblTitle);
 
-		_btnToggleChatFeed = new Button { Text = "收起" };
-		_btnToggleChatFeed.AddThemeFontSizeOverride("font_size", 11);
+		_btnToggleChatFeed = CreateCompactButton("收起", 11);
 		_btnToggleChatFeed.Pressed += () =>
 		{
 			_chatFeedExpanded = !_chatFeedExpanded;
-			_chatFeedList.GetParent<Control>().Visible = _chatFeedExpanded;
-			_chatFeedPanel.OffsetTop = _chatFeedExpanded ? -202f : -66f;
+			_chatFeedScroll.Visible = _chatFeedExpanded;
 			_btnToggleChatFeed.Text = _chatFeedExpanded ? "收起" : "展开";
 		};
 		header.AddChild(_btnToggleChatFeed);
 		root.AddChild(header);
 
-		// 实时单人 SSE 流式思考呼吸栏：逐字呈现当前正在思考的那 1 位独立 AI 灵魂
+		// 实时单人 SSE 流式思考呼吸胶囊条
+		var streamPill = CreateBadgeContainer(new Color(0.14f, 0.12f, 0.24f, 0.90f), new Color(0.62f, 0.52f, 0.96f, 0.45f));
+		streamPill.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		root.AddChild(streamPill);
+
 		_lblStreamThinkingBar = new Label
 		{
 			Text = "⚡ 单人流式就绪：等待第一位独立灵魂开始思考...",
 			ClipText = true,
+			TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
 		_lblStreamThinkingBar.AddThemeFontSizeOverride("font_size", 12);
-		_lblStreamThinkingBar.AddThemeColorOverride("font_color", new Color(0.84f, 0.78f, 1.0f));
-		root.AddChild(_lblStreamThinkingBar);
+		_lblStreamThinkingBar.AddThemeColorOverride("font_color", new Color(0.86f, 0.80f, 1.0f));
+		streamPill.AddChild(_lblStreamThinkingBar);
 
-		var scroll = new ScrollContainer
+		_chatFeedScroll = new ScrollContainer
 		{
+			CustomMinimumSize = new Vector2(0, 128),
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
 			HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
 		};
-		root.AddChild(scroll);
+		root.AddChild(_chatFeedScroll);
 
 		_chatFeedList = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		_chatFeedList.AddThemeConstantOverride("separation", 4);
-		scroll.AddChild(_chatFeedList);
+		_chatFeedList.AddThemeConstantOverride("separation", 3);
+		_chatFeedScroll.AddChild(_chatFeedList);
 	}
 
 	private void AppendChatFeedRow(SpeechEventArgs evt)
@@ -1145,17 +1290,14 @@ public partial class MainSandboxController : Node3D
 		}
 	}
 
-	private void BuildNewsBanner(CanvasLayer canvas, Theme hudTheme)
+	private void BuildNewsBanner(VBoxContainer parent, Theme hudTheme)
 	{
 		_newsBannerPanel = new PanelContainer
 		{
 			Theme = hudTheme,
 			Visible = false,
-			AnchorLeft = 0.5f,
-			AnchorRight = 0.5f,
-			OffsetLeft = -310f,
-			OffsetRight = 310f,
-			OffsetTop = 60f
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ShrinkBegin
 		};
 		_newsBannerStyle = new StyleBoxFlat
 		{
@@ -1167,22 +1309,21 @@ public partial class MainSandboxController : Node3D
 			ContentMarginLeft = 14, ContentMarginRight = 12, ContentMarginTop = 8, ContentMarginBottom = 8
 		};
 		_newsBannerPanel.AddThemeStyleboxOverride("panel", _newsBannerStyle);
-		canvas.AddChild(_newsBannerPanel);
+		parent.AddChild(_newsBannerPanel);
 
-		var row = new HBoxContainer();
+		var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		row.AddThemeConstantOverride("separation", 10);
 		_newsBannerPanel.AddChild(row);
 
 		_lblNewsBanner = new Label
 		{
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			CustomMinimumSize = new Vector2(490, 0)
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
-		_lblNewsBanner.AddThemeFontSizeOverride("font_size", 14);
+		_lblNewsBanner.AddThemeFontSizeOverride("font_size", 13);
 		row.AddChild(_lblNewsBanner);
 
-		_btnNewsLocate = new Button { Text = "📍定位" };
+		_btnNewsLocate = CreateCompactButton("📍 定位", 12);
 		_btnNewsLocate.Pressed += () =>
 		{
 			if (_activeNews is NewsAlertEvent evt)
@@ -2221,25 +2362,221 @@ public partial class MainSandboxController : Node3D
 		RefreshHudText();
 	}
 
-	private static PanelContainer CreateAutoPanel(Vector2 pos, Theme theme)
+	private static Theme BuildProHudTheme()
 	{
-		var panel = new PanelContainer { Position = pos, Theme = theme };
-		var style = new StyleBoxFlat
+		var theme = new Theme { DefaultFontSize = 13 };
+
+		static StyleBoxFlat Box(Color bg, Color border, int radius = 7, int padX = 9, int padY = 4, int bw = 1) => new()
 		{
-			BgColor = new Color(0.06f, 0.09f, 0.16f, 0.88f),
-			CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10,
-			CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
-			BorderColor = new Color(0.45f, 0.58f, 0.75f, 0.38f),
-			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
-			ContentMarginLeft = 10, ContentMarginRight = 10, ContentMarginTop = 8, ContentMarginBottom = 8
+			BgColor = bg,
+			BorderColor = border,
+			CornerRadiusTopLeft = radius, CornerRadiusTopRight = radius,
+			CornerRadiusBottomLeft = radius, CornerRadiusBottomRight = radius,
+			BorderWidthLeft = bw, BorderWidthRight = bw, BorderWidthTop = bw, BorderWidthBottom = bw,
+			ContentMarginLeft = padX, ContentMarginRight = padX, ContentMarginTop = padY, ContentMarginBottom = padY
 		};
-		panel.AddThemeStyleboxOverride("panel", style);
+
+		var btnNormal  = Box(new Color(0.09f, 0.14f, 0.23f, 0.90f), new Color(0.28f, 0.40f, 0.58f, 0.48f));
+		var btnHover   = Box(new Color(0.13f, 0.20f, 0.33f, 0.96f), new Color(0.26f, 0.74f, 0.98f, 0.80f));
+		var btnPressed = Box(new Color(0.06f, 0.10f, 0.18f, 0.98f), new Color(0.38f, 0.82f, 1.0f, 0.92f));
+		var btnFocus   = Box(new Color(0.11f, 0.17f, 0.28f, 0.92f), new Color(0.24f, 0.74f, 0.98f, 0.72f));
+
+		foreach (string typeName in new[] { "Button", "OptionButton" })
+		{
+			theme.SetStylebox("normal", typeName, btnNormal);
+			theme.SetStylebox("hover", typeName, btnHover);
+			theme.SetStylebox("pressed", typeName, btnPressed);
+			theme.SetStylebox("focus", typeName, btnFocus);
+			theme.SetColor("font_color", typeName, new Color(0.92f, 0.95f, 0.99f));
+			theme.SetColor("font_hover_color", typeName, Colors.White);
+			theme.SetColor("font_pressed_color", typeName, new Color(0.75f, 0.92f, 1.0f));
+		}
+
+		// 下拉弹出菜单统一深色磨砂圆角
+		theme.SetStylebox("panel", "PopupMenu", Box(new Color(0.06f, 0.09f, 0.16f, 0.97f), new Color(0.30f, 0.46f, 0.68f, 0.65f), radius: 8, padX: 6, padY: 6));
+		theme.SetStylebox("hover", "PopupMenu", Box(new Color(0.14f, 0.24f, 0.40f, 0.96f), new Color(0.28f, 0.76f, 0.98f, 0.75f), radius: 5, padX: 6, padY: 3));
+		theme.SetColor("font_color", "PopupMenu", new Color(0.90f, 0.95f, 1.0f));
+		theme.SetColor("font_hover_color", "PopupMenu", Colors.White);
+
+		// 细腻半透明分隔线
+		theme.SetStylebox("separator", "HSeparator", new StyleBoxLine { Color = new Color(0.32f, 0.45f, 0.64f, 0.34f), Thickness = 1 });
+		theme.SetStylebox("separator", "VSeparator", new StyleBoxLine { Color = new Color(0.32f, 0.45f, 0.64f, 0.34f), Thickness = 1, Vertical = true });
+
+		// 6px 极细圆角半透明滚动条，告别默认厚重灰条
+		var sbTrack = new StyleBoxFlat { BgColor = new Color(0.05f, 0.08f, 0.14f, 0.35f), ContentMarginLeft = 3, ContentMarginRight = 3 };
+		var sbGrab  = new StyleBoxFlat { BgColor = new Color(0.34f, 0.48f, 0.68f, 0.55f), CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4, CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4 };
+		var sbHover = new StyleBoxFlat { BgColor = new Color(0.28f, 0.74f, 0.98f, 0.85f), CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4, CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4 };
+		theme.SetStylebox("scroll", "VScrollBar", sbTrack);
+		theme.SetStylebox("grabber", "VScrollBar", sbGrab);
+		theme.SetStylebox("grabber_highlight", "VScrollBar", sbHover);
+		theme.SetStylebox("grabber_pressed", "VScrollBar", sbHover);
+
+		return theme;
+	}
+
+	private static PanelContainer CreateGlassPanel(Theme theme, float alpha = 0.88f, int padX = 10, int padY = 8, int radius = 10)
+	{
+		var panel = new PanelContainer { Theme = theme };
+		panel.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.045f, 0.070f, 0.125f, alpha),
+			BorderColor = new Color(0.32f, 0.48f, 0.68f, 0.42f),
+			CornerRadiusTopLeft = radius, CornerRadiusTopRight = radius,
+			CornerRadiusBottomLeft = radius, CornerRadiusBottomRight = radius,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = padX, ContentMarginRight = padX, ContentMarginTop = padY, ContentMarginBottom = padY
+		});
 		return panel;
 	}
+
+	private static PanelContainer CreateBadgeContainer(Color bg, Color border)
+	{
+		var p = new PanelContainer { SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+		p.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = bg,
+			BorderColor = border,
+			CornerRadiusTopLeft = 6, CornerRadiusTopRight = 6,
+			CornerRadiusBottomLeft = 6, CornerRadiusBottomRight = 6,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = 8, ContentMarginRight = 8, ContentMarginTop = 3, ContentMarginBottom = 3
+		});
+		return p;
+	}
+
+	private static VBoxContainer CreateSubCard(Node parent, string? title, bool expandVertical = false)
+	{
+		var card = new PanelContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = expandVertical ? Control.SizeFlags.ExpandFill : Control.SizeFlags.ShrinkBegin
+		};
+		card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.075f, 0.115f, 0.195f, 0.88f),
+			BorderColor = new Color(0.28f, 0.42f, 0.62f, 0.34f),
+			CornerRadiusTopLeft = 8, CornerRadiusTopRight = 8,
+			CornerRadiusBottomLeft = 8, CornerRadiusBottomRight = 8,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = 8, ContentMarginRight = 8, ContentMarginTop = 7, ContentMarginBottom = 7
+		});
+		parent.AddChild(card);
+
+		var box = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = expandVertical ? Control.SizeFlags.ExpandFill : Control.SizeFlags.ShrinkBegin
+		};
+		box.AddThemeConstantOverride("separation", 5);
+		card.AddChild(box);
+
+		if (!string.IsNullOrWhiteSpace(title))
+		{
+			var lbl = new Label { Text = title };
+			lbl.AddThemeFontSizeOverride("font_size", 11);
+			lbl.AddThemeColorOverride("font_color", new Color(0.56f, 0.72f, 0.90f));
+			box.AddChild(lbl);
+		}
+		return box;
+	}
+
+	private static Button CreateCompactButton(string text, int fontSize = 12, Color? textColor = null)
+	{
+		var btn = new Button { Text = text };
+		btn.AddThemeFontSizeOverride("font_size", fontSize);
+		if (textColor.HasValue)
+			btn.AddThemeColorOverride("font_color", textColor.Value);
+		return btn;
+	}
+
+	private static void ApplyPrimaryCtaStyle(Button btn)
+	{
+		static StyleBoxFlat Cta(Color bg, Color border) => new()
+		{
+			BgColor = bg,
+			BorderColor = border,
+			CornerRadiusTopLeft = 7, CornerRadiusTopRight = 7,
+			CornerRadiusBottomLeft = 7, CornerRadiusBottomRight = 7,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = 10, ContentMarginRight = 10, ContentMarginTop = 5, ContentMarginBottom = 5
+		};
+		btn.AddThemeStyleboxOverride("normal", Cta(new Color(0.14f, 0.38f, 0.86f, 0.96f), new Color(0.36f, 0.68f, 1.0f, 0.85f)));
+		btn.AddThemeStyleboxOverride("hover", Cta(new Color(0.20f, 0.48f, 0.96f, 1.0f), new Color(0.54f, 0.82f, 1.0f, 1.0f)));
+		btn.AddThemeStyleboxOverride("pressed", Cta(new Color(0.10f, 0.28f, 0.68f, 1.0f), new Color(0.38f, 0.72f, 1.0f, 0.95f)));
+		btn.AddThemeColorOverride("font_color", Colors.White);
+	}
+
+	private static void UpdateDrawerToggleStyle(Button btn, bool active)
+	{
+		if (btn == null) return;
+		btn.AddThemeColorOverride("font_color", active ? new Color(0.45f, 0.86f, 1.0f) : new Color(0.62f, 0.70f, 0.82f));
+	}
+
+	private static (ProgressBar Bar, Label ValueLabel) BuildStatMeter(Node parent, string label, Color fillColor)
+	{
+		var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		row.AddThemeConstantOverride("separation", 6);
+		parent.AddChild(row);
+
+		var nameLbl = new Label { Text = label, CustomMinimumSize = new Vector2(30, 0) };
+		nameLbl.AddThemeFontSizeOverride("font_size", 11);
+		nameLbl.AddThemeColorOverride("font_color", new Color(0.66f, 0.76f, 0.88f));
+		row.AddChild(nameLbl);
+
+		var bar = new ProgressBar
+		{
+			MinValue = 0, MaxValue = 100, Value = 100,
+			ShowPercentage = false,
+			CustomMinimumSize = new Vector2(0, 7),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+		};
+		bar.AddThemeStyleboxOverride("background", new StyleBoxFlat
+		{
+			BgColor = new Color(0.05f, 0.08f, 0.14f, 0.92f),
+			CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4,
+			CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4
+		});
+		bar.AddThemeStyleboxOverride("fill", new StyleBoxFlat
+		{
+			BgColor = fillColor,
+			CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4,
+			CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4
+		});
+		row.AddChild(bar);
+
+		var valLbl = new Label
+		{
+			Text = "100%",
+			HorizontalAlignment = HorizontalAlignment.Right,
+			CustomMinimumSize = new Vector2(44, 0)
+		};
+		valLbl.AddThemeFontSizeOverride("font_size", 11);
+		valLbl.AddThemeColorOverride("font_color", new Color(0.88f, 0.93f, 0.98f));
+		row.AddChild(valLbl);
+
+		return (bar, valLbl);
+	}
+
+	private void SyncLeftDrawerHeight()
+	{
+		if (_leftDrawerScroll == null || _leftDrawerContent == null || !_leftDrawerPanel.Visible) return;
+		float viewH = GetViewport().GetVisibleRect().Size.Y / MathF.Max(0.5f, _uiScaleFactor);
+		float maxScrollH = MathF.Max(140f, viewH - 118f);
+		float contentH = _leftDrawerContent.GetCombinedMinimumSize().Y + 6f;
+		float targetH = MathF.Min(contentH, maxScrollH);
+		if (MathF.Abs(_leftDrawerScroll.CustomMinimumSize.Y - targetH) > 2f)
+			_leftDrawerScroll.CustomMinimumSize = new Vector2(0f, targetH);
+	}
+
+	private static string EscapeBbcode(string text) =>
+		string.IsNullOrEmpty(text) ? string.Empty : text.Replace("[", "[lb]");
 
 	private void RefreshHudText()
 	{
 		if (_engine == null) return;
+		SyncLeftDrawerHeight();
+
 		int alive = _engine.Agents.Count(a => a.IsAlive);
 		int awakened = _engine.Agents.Count(a => a.AiDecisionCount > 0);
 		string tStr = _engine.RemainingCountdownHours >= 0
@@ -2250,9 +2587,18 @@ public partial class MainSandboxController : Node3D
 			? $"第{_engine.GenerationNumber}轮(老兵{_engine.StartingVeteranCount}/新{_engine.StartingNewcomerCount})"
 			: $"第{_engine.GenerationNumber}轮";
 		string covTag = _engine.Disasters.Count > 0 && !_activeDisasterTitle.StartsWith("🤖AI构筑")
-			? $"[{_engine.GetDisasterCoverageSummary()}]"
+			? $" · {_engine.GetDisasterCoverageSummary()}"
 			: string.Empty;
-		_lblTopStats.Text = $"🔭{genTag}·{_activeDisasterTitle}{covTag} | 觉醒 {awakened}/{_engine.Agents.Count} | {tStr} | 存活 {alive}/{_engine.Agents.Count} | 进馆 {_engine.ArchiveStudiesThisRun}人 | 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+
+		string fullDisasterText = $"🔭 {genTag} · {_activeDisasterTitle}{covTag}";
+		_lblTopDisaster.Text = fullDisasterText;
+		_lblTopDisaster.TooltipText = fullDisasterText;
+
+		_lblTopTimer.Text = tStr;
+		_lblTopTimer.AddThemeColorOverride("font_color",
+			_engine.RemainingCountdownHours <= 0f ? new Color(1.0f, 0.48f, 0.44f) : new Color(1.0f, 0.86f, 0.48f));
+		_lblTopMetrics.Text = $"存活 {alive}/{_engine.Agents.Count} · 觉醒 {awakened} · 进馆 {_engine.ArchiveStudiesThisRun} · 弃车 {_engine.Roads.TotalAbandonedVehicles}";
+
 		if (_btnOpenLibrary != null)
 			_btnOpenLibrary.Text = $"📚 资料馆({_archiveLibrary.Count})";
 		if (_btnOpenEvolution != null)
@@ -2262,14 +2608,31 @@ public partial class MainSandboxController : Node3D
 			var cp = _engine.CrisisPlan;
 			_btnOpenCrisis.Text = cp != null ? $"🧩 线索({cp.SolvedStepCount}/{cp.TotalStepCount})" : "🧩 线索(生成中)";
 		}
-		_lblLlmStats.Text = $"AI状态: {_llmScheduler.StatusSummary}\n在途请求:{_llmScheduler.Gate.InFlightCount} | 队列:{_llmScheduler.Gate.PendingCount}";
+		_lblLlmStats.Text = $"{_llmScheduler.StatusSummary}\n在途: {_llmScheduler.Gate.InFlightCount} · 队列: {_llmScheduler.Gate.PendingCount}";
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
 		int totalKols = _engine.Agents.Count(a => a.IsAlive && a.IsKol);
 		int totalFollowers = _engine.Agents.Count(a => a.IsAlive && a.FollowingKolId != null);
 		int candCount = KolSystem.GetActiveCandidates(_engine.Agents, maxCount: 10).Count;
-		string candTag = candCount > 0 ? $" 推举:{candCount}" : string.Empty;
-		_lblKolHeader.Text = $"=== KOL共决榜 (活:{totalKols}/{_engine.Kols.MaxKols}{candTag} 徒:{totalFollowers} 盟:{_engine.Kols.TotalAlliancesFormed} 器:{_engine.Kols.TotalToolsCrafted}) ===";
+		string candTag = candCount > 0 ? $" · 推举:{candCount}" : string.Empty;
+		_lblKolHeader.Text = $"👑 KOL共决榜  活:{totalKols}/{_engine.Kols.MaxKols}{candTag} · 徒:{totalFollowers} · 盟:{_engine.Kols.TotalAlliancesFormed} · 器:{_engine.Kols.TotalToolsCrafted}";
+
+		// 智能空态折叠：0 KOL 时仅占 1 行优雅说明，绝不留 114px 黑洞！有 KOL 时按人数动态匹配高度！
+		bool hasKols = topKols.Count > 0;
+		_lblKolEmptyHint.Visible = !hasKols;
+		_kolScroll.Visible = hasKols;
+		if (!hasKols)
+		{
+			_lblKolEmptyHint.Text = candCount > 0
+				? $"当前有 {candCount} 位同伴发起倡议/获推举，等待交互响应共识..."
+				: "尚无正式 KOL（市民正自由交互推举或单打独斗）";
+		}
+		else
+		{
+			float desiredKolH = MathF.Min(126f, topKols.Count * 28f + 4f);
+			if (MathF.Abs(_kolScroll.CustomMinimumSize.Y - desiredKolH) > 1f)
+				_kolScroll.CustomMinimumSize = new Vector2(0f, desiredKolH);
+		}
 
 		for (int i = 0; i < _kolRankButtons.Length; i++)
 		{
@@ -2305,120 +2668,116 @@ public partial class MainSandboxController : Node3D
 		if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
 		{
 			var n = _engine.Agents[_selectedNpcId];
-			string mem = n.Memories.Count > 0
-				? string.Join("\n", n.Memories.Take(6).Select(m => $"• [{m.SimHour:F1}h] {m.Summary}"))
-				: "• 暂无重大记忆";
+			string vetBadge = n.SurvivedGenerations > 0
+				? $"🏅第{n.SurvivedGenerations + 1}世老兵"
+				: "🌱本轮新人";
+			string followTag = _followSelectedNpc ? " · 🎯跟拍中" : string.Empty;
+			_lblNpcHeader.Text = $"{n.Name} · {n.Occupation}";
+			_lblNpcSubHeader.Text = $"{vetBadge} · {(n.InSafeZone ? "📍北山安全区" : "🏙️城区/途中")} · {(n.IsAlive ? n.CurrentAction.ToString() : $"☠️{SurvivalReport.GetAgentDeathCauseLabel(n)}")}{followTag}";
 
-			string kolStatus;
+			// 更新 3 条可视化状态条（生命 / 口粮 / 恐慌）
+			_barNpcHp.Value = Math.Clamp(n.Health * 100f, 0f, 100f);
+			_lblNpcHpVal.Text = $"{n.Health * 100f:F0}%";
+			_barNpcFood.Value = Math.Clamp(n.SuppliesDays / 5.0f * 100f, 0f, 100f);
+			_lblNpcFoodVal.Text = n.SuppliesDays < 0.7f ? $"{n.SuppliesDays:F1}天!" : $"{n.SuppliesDays:F1}天";
+			_barNpcPanic.Value = Math.Clamp(n.Panic * 100f, 0f, 100f);
+			_lblNpcPanicVal.Text = $"{n.Panic * 100f:F0}%";
+
+			// 使用 BBCode 清晰分层分色展示完整档案（高对比易扫读，零密麻视觉疲劳）
+			var bb = new StringBuilder(512);
+			string personaTxt = !string.IsNullOrWhiteSpace(n.PersonaBio)
+				? EscapeBbcode(n.PersonaBio)
+				: "等待 AI 大脑首次流式唤醒...";
+			bb.AppendLine($"[color=#7DD3FC]🧠 独立人格[/color] [color=#94A3B8](思考{n.AiDecisionCount}次 · 确信{n.DisasterConfidence * 100:F0}%)[/color]");
+			bb.AppendLine($"{personaTxt}");
+
+			// 阵营与交互推举态
 			if (n.IsKol)
 			{
-				string allyStr = n.AlliedKolId is int aid && aid >= 0 && aid < _engine.Agents.Count
-					? _engine.Agents[aid].Name
-					: "无";
-				kolStatus =
-					$"👑 {(n.IsPlayerAppointedKol ? "玩家册封KOL" : "自然涌现KOL")} [{KolSystem.GetKolDoctrineTitle(n)}] 追随:{n.FollowerCount}人\n" +
-					$"公粮:{n.FactionSupplies:F1} | 盟友:{allyStr} | 陷害:{n.SabotageCount} 被算计:{n.BetrayedCount}\n" +
-					$"宣言: {n.KolManifesto}";
+				string allyStr = n.AlliedKolId is int aid && aid >= 0 && aid < _engine.Agents.Count ? EscapeBbcode(_engine.Agents[aid].Name) : "无";
+				bb.AppendLine($"\n[color=#FCD34D]👑 KOL · {EscapeBbcode(KolSystem.GetKolDoctrineTitle(n))}[/color] [color=#CBD5E1](追随{n.FollowerCount}人 · 公粮{n.FactionSupplies:F1} · 盟:{allyStr})[/color]");
+				bb.AppendLine($"[color=#FEF08A]「{EscapeBbcode(n.KolManifesto)}」[/color]");
 			}
 			else if (n.FollowingKolId is int kid && kid >= 0 && kid < _engine.Agents.Count)
 			{
-				kolStatus = $"追随 KOL: {_engine.Agents[kid].Name} [{KolSystem.GetKolDoctrineTitle(_engine.Agents[kid])}] (忠诚:{n.Allegiance * 100:F0}%)";
+				bb.AppendLine($"\n[color=#6EE7B7]🚩 追随阵营：[/color]{EscapeBbcode(_engine.Agents[kid].Name)} [{EscapeBbcode(KolSystem.GetKolDoctrineTitle(_engine.Agents[kid]))}]");
 			}
 			else
 			{
-				string extraCand = string.Empty;
+				bb.AppendLine("\n[color=#94A3B8]🚶 独立求生者（单打独斗，未入派）[/color]");
 				if (!string.IsNullOrWhiteSpace(n.ProposedInitiativeTitle))
-					extraCand = $"\n📣 发起倡议【{n.ProposedInitiativeTitle}】(待同伴响应·{n.EndorserNpcIds.Count}票)";
+					bb.AppendLine($"[color=#FDE68A]📣 发起倡议【{EscapeBbcode(n.ProposedInitiativeTitle)}】(待同伴响应·{n.EndorserNpcIds.Count}票)[/color]");
 				else if (n.EndorserNpcIds.Count > 0)
-					extraCand = $"\n🙋 已获同伴推举: {n.EndorserNpcIds.Count} 票（达2票共识成KOL）";
-				kolStatus = $"阵营: 独立求生者（单打独斗，未加入任何派系）{extraCand}";
+					bb.AppendLine($"[color=#6EE7B7]🙋 已获同伴推举：{n.EndorserNpcIds.Count} 票（达2票共识成KOL）[/color]");
 			}
 
-			string llmBlock;
+			// 装备 / 载具 / 心得 / 资料馆 / 线索 / 前世记忆（按需展示，无则隐藏保持清爽！）
+			if (n.EquippedTool != null)
+				bb.AppendLine($"[color=#67E8F9]🛠️ 装备：[/color]【{EscapeBbcode(n.EquippedTool.Name)}】{EscapeBbcode(n.EquippedTool.GetPrimaryEffectTag())} 耐久{n.EquippedTool.Durability * 100:F0}%");
+
+			if (n.VehicleId is int vid && vid >= 0 && vid < _engine.Vehicles.Count)
+			{
+				var v = _engine.Vehicles[vid];
+				string vType = v.Type switch { VehicleType.EvacuationBus => "疏散大巴", VehicleType.EmergencyRescue => "救援车", VehicleType.OffRoad => "越野车", _ => "私家车" };
+				bb.AppendLine($"[color=#93C5FD]🚗 乘车：[/color]{vType} · 油{v.FuelRatio * 100:F0}% · {v.CurrentSpeedMps:F1}m/s");
+			}
+
+			if (n.PersonalInsights.Count > 0)
+			{
+				string teachTag = n.TimesTaughtOthers > 0 ? $" · 🎓已传授{n.TimesTaughtOthers}次" : string.Empty;
+				bb.AppendLine($"\n[color=#FDE047]💡 个人学习心得 ({n.PersonalInsights.Count}/2{teachTag})[/color]");
+				for (int ins = 0; ins < n.PersonalInsights.Count; ins++)
+					bb.AppendLine($"  · {EscapeBbcode(n.PersonalInsights[ins])}");
+			}
+			else if (n.HasStudiedArchive)
+			{
+				string studyBadge = !string.IsNullOrWhiteSpace(n.StudiedArchiveCode) ? $"[{n.StudiedArchiveCode}] " : string.Empty;
+				string digestTag = !string.IsNullOrWhiteSpace(n.PendingArchiveDigestText) ? " (⏳消化中)" : string.Empty;
+				bb.AppendLine($"[color=#7DD3FC]📚 选读：[/color]{EscapeBbcode(studyBadge)}《{EscapeBbcode(n.StudiedArchiveTitle)}》{digestTag}");
+			}
+
+			if (n.KnownClues.Count > 0)
+				bb.AppendLine($"[color=#FBBF24]🔎 保密线索：[/color]{n.KnownClues.Count} 条 (贡献化解:{n.CrisisContributionsCount}次)");
+
+			if (n.VeteranLessons.Count > 0)
+				bb.AppendLine($"[color=#C4B5FD]🧬 前世记忆：[/color]{EscapeBbcode(n.VeteranLessons[0])}");
+
+			// AI 实时独立决策区
 			var dir = n.ActiveDirective;
 			string routeDesc = n.MovePlan != null
 				? n.MovePlan.DescribeShort(_engine.Agents)
 				: (!string.IsNullOrWhiteSpace(n.AiTargetIntent) ? n.AiTargetIntent : "自主巡游");
+
 			if (_streamingNpcId == n.Id)
 			{
-				llmBlock =
-					$"--- ⚡ 正在流式独立思考中... ---\n" +
-					$"实时独白: {(_streamingMonologue.Length > 0 ? _streamingMonologue + "▍" : "正在分析线索与路线▍")}\n" +
-					$"实时发言: {(_streamingSpeech.Length > 0 ? $"「{_streamingSpeech}▍」" : "构思中...")}";
+				bb.AppendLine("\n[color=#C084FC]⚡ 正在流式独立思考中...[/color]");
+				bb.AppendLine($"[color=#E9D5FF]💭 {EscapeBbcode(_streamingMonologue.Length > 0 ? _streamingMonologue + "▍" : "正在分析路线与策略▍")}[/color]");
+				if (_streamingSpeech.Length > 0)
+					bb.AppendLine($"💬 「{EscapeBbcode(_streamingSpeech)}▍」");
 			}
 			else if (dir != null)
 			{
-				string followDecision = dir.WantFollowKolId is int fk && fk >= 0 && fk < _engine.Agents.Count
-					? $"投靠 {_engine.Agents[fk].Name}"
-					: (n.IsKol ? "领袖自主号召" : "保持独立观望");
-				llmBlock =
-					$"--- AI 最近独立决策 (累计思考 {n.AiDecisionCount} 次) ---\n" +
-					$"喊话: 「{(string.IsNullOrEmpty(dir.SpeechBubble) ? "沉默观察" : dir.SpeechBubble)}」\n" +
-					$"独白: {(string.IsNullOrEmpty(dir.InnerMonologue) ? "暂无" : dir.InnerMonologue)}\n" +
-					$"自主路线: {routeDesc} | 态度: {followDecision}";
+				bb.AppendLine("\n[color=#38BDF8]⚡ AI 最近独立决策[/color]");
+				if (!string.IsNullOrEmpty(dir.SpeechBubble))
+					bb.AppendLine($"💬 「{EscapeBbcode(dir.SpeechBubble)}」");
+				if (!string.IsNullOrEmpty(dir.InnerMonologue))
+					bb.AppendLine($"[color=#CBD5E1]💭 {EscapeBbcode(dir.InnerMonologue)}[/color]");
+				bb.AppendLine($"[color=#94A3B8]🧭 路线：{EscapeBbcode(routeDesc)}[/color]");
+			}
+
+			// 近期记忆时间线
+			bb.AppendLine("\n[color=#94A3B8]── 近期记忆 ──[/color]");
+			if (n.Memories.Count > 0)
+			{
+				foreach (var m in n.Memories.Take(6))
+					bb.AppendLine($"[color=#64748B][{m.SimHour:F1}h][/color] {EscapeBbcode(m.Summary)}");
 			}
 			else
 			{
-				llmBlock = "--- AI 独立决策 ---\n排队等待 AI 大脑首次流式唤醒...";
+				bb.AppendLine("[color=#64748B]· 暂无重大记忆[/color]");
 			}
-			string clueStatusLine = n.KnownClues.Count > 0
-				? $"🔎 掌握保密线索: {n.KnownClues.Count} 条（贡献化解尝试:{n.CrisisContributionsCount}次）\n"
-				: string.Empty;
 
-			string supplyWarn = n.SuppliesDays < 0.7f ? "(饥饿!)" : "";
-			string vehicleLine = string.Empty;
-			if (n.VehicleId is int vid && vid >= 0 && vid < _engine.Vehicles.Count)
-			{
-				var v = _engine.Vehicles[vid];
-				string vType = v.Type switch
-				{
-					VehicleType.EvacuationBus   => "疏散大巴",
-					VehicleType.EmergencyRescue => "救援车",
-					VehicleType.OffRoad         => "越野车",
-					_                           => "私家车"
-				};
-				string ramNote = v.ZombiesRammed > 0 ? $" | 💥撞尸:{v.ZombiesRammed}" : "";
-				vehicleLine = $"🚗 乘车中: {vType} | 汽油:{v.FuelRatio * 100:F0}% | 车速:{v.CurrentSpeedMps:F1}m/s{ramNote}\n";
-			}
-			string personaLine = !string.IsNullOrWhiteSpace(n.PersonaBio)
-				? $"🧠 独立人格: {n.PersonaBio} (自主思考:{n.AiDecisionCount}次)\n"
-				: $"🧠 独立人格: 等待 AI 大脑首次灵魂唤醒... (自主思考:{n.AiDecisionCount}次)\n";
-			string toolLine = n.EquippedTool != null
-				? $"🛠️ 自制装备: 【{n.EquippedTool.Name}】[{n.EquippedTool.GetPrimaryEffectTag()}] 耐久:{n.EquippedTool.Durability * 100:F0}% (生效:{n.EquippedTool.UsesCount}次)\n"
-				: string.Empty;
-			string studyBadge = !string.IsNullOrWhiteSpace(n.StudiedArchiveCode) ? $"[{n.StudiedArchiveCode}] " : string.Empty;
-			string digestTag = !string.IsNullOrWhiteSpace(n.PendingArchiveDigestText) ? " (⏳正在消化卸卷)" : string.Empty;
-			string studyLine = n.HasStudiedArchive
-				? $"📚 资料馆选读: {studyBadge}《{n.StudiedArchiveTitle}》{digestTag}\n"
-				: (_archiveLibrary.Count > 0 ? $"📚 资料馆索引: 可自选查阅 ({_archiveLibrary.Count}卷)\n" : string.Empty);
-			string insightLine = string.Empty;
-			if (n.PersonalInsights.Count > 0)
-			{
-				string teachTag = n.TimesTaughtOthers > 0 ? $" | 🎓已传授:{n.TimesTaughtOthers}次" : string.Empty;
-				insightLine = $"💡 个人学习心得 ({n.PersonalInsights.Count}/2{teachTag}):\n" +
-					string.Join("\n", n.PersonalInsights.Select(ins => $"  · {ins}")) + "\n";
-			}
-			string vetBadge = n.SurvivedGenerations > 0
-				? $" [🏅第{n.SurvivedGenerations + 1}世老兵·已活{n.SurvivedGenerations}轮]"
-				: " [🌱本轮新人]";
-			string vetMemLine = n.VeteranLessons.Count > 0
-				? $"🧬 前世生死记忆: {n.VeteranLessons[0]}\n"
-				: string.Empty;
-			string followTag = _followSelectedNpc ? " [🎯镜头跟拍中·左键拖拽解除]" : "";
-			_lblNpcDetail.Text =
-				$"{n.Name} · {n.Occupation}{vetBadge}{followTag}\n" +
-				$"{(n.InSafeZone ? "北山安全区" : "城区/途中")} | 个人粮:{n.SuppliesDays:F1}天{supplyWarn}\n" +
-				personaLine +
-				vetMemLine +
-				studyLine +
-				insightLine +
-				clueStatusLine +
-				vehicleLine +
-				toolLine +
-				$"{kolStatus}\n" +
-				$"动作: {(n.IsAlive ? n.CurrentAction.ToString() : $"遇难({SurvivalReport.GetAgentDeathCauseLabel(n)})")} | 血:{n.Health * 100:F0}% 信:{n.DisasterConfidence * 100:F0}% 恐:{n.Panic * 100:F0}%\n" +
-				$"{llmBlock}\n" +
-				$"--- 近期记忆 ---\n{mem}";
+			_rtNpcDetail.Text = bb.ToString().TrimEnd();
 		}
 	}
 }
