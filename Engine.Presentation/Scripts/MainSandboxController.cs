@@ -155,9 +155,12 @@ public partial class MainSandboxController : Node3D
 			GetNodeOrNull<DirectionalLight3D>("SunLight"),
 			_camera);
 
-		// 跨局持久化「城市抗灾资料馆」与「幸存者代际传承仓库」：独立发布版存放在 exe 同级目录，编辑器态存放在项目根目录旁
+		// 跨局持久化「城市抗灾资料馆」与「幸存者代际传承仓库」：
+		// - Windows 独立发布版存放在 exe 同级目录（绿色便携）；
+		// - macOS 独立 .app 受 App Translocation 只读沙盒保护，存入标准可写 UserDataDir；
+		// - 编辑器态存放在项目根目录旁。
 		string dataDir = OS.HasFeature("standalone")
-			? OS.GetExecutablePath().GetBaseDir()
+			? (OS.HasFeature("macos") ? OS.GetUserDataDir() : OS.GetExecutablePath().GetBaseDir())
 			: ProjectSettings.GlobalizePath("res://..");
 		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
 		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
@@ -2375,6 +2378,24 @@ public partial class MainSandboxController : Node3D
 	private static Theme BuildProHudTheme()
 	{
 		var theme = new Theme { DefaultFontSize = 13 };
+		// 显式指定跨平台中文字体族，确保 Windows 与 macOS 单机包均清晰渲染中文与符号
+		var uiFont = new SystemFont
+		{
+			FontNames = new[]
+			{
+				"PingFang SC",
+				"Microsoft YaHei UI",
+				"Hiragino Sans GB",
+				"Noto Sans CJK SC",
+				"Heiti SC",
+				"Segoe UI",
+				"Helvetica Neue",
+				"Arial"
+			},
+			Antialiasing = TextServer.FontAntialiasing.Gray,
+			MultichannelSignedDistanceField = false
+		};
+		theme.DefaultFont = uiFont;
 
 		static StyleBoxFlat Box(Color bg, Color border, int radius = 7, int padX = 9, int padY = 4, int bw = 1) => new()
 		{

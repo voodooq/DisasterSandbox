@@ -1,0 +1,458 @@
+name: Build & Publish Standalone Releases (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "版本号标签（例如 v1.0.0）"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: "4.8-stable"
+  GODOT_TEMPLATE_DIR_NAME: "4.8.stable.mono"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  # =========================================================================
+  # 1. 核心单元测试门禁（81 项 xUnit 全部通过后才进入双平台打包）
+  # =========================================================================
+  test:
+    name: Core Simulation & LLMBridge Tests
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      short_version: ${{ steps.meta.outputs.short_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          SHORT="${TAG#v}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "short_version=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "Publishing tag=$TAG (version=$SHORT)"
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run full xUnit test suite
+        run: dotnet test DisasterSandbox.sln -c Release
+
+  # =========================================================================
+  # 2. Windows x64 原生单机打包
+  # =========================================================================
+  build-windows:
+    name: Build Windows x64 Standalone
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 & .NET 10 SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Cache Godot 4.8 Mono (Windows)
+        id: cache-godot-win
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/godot-win
+            ~/AppData/Roaming/Godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}
+          key: godot-${{ env.GODOT_VERSION }}-mono-win64-v1
+
+      - name: Download Godot 4.8 Mono & Windows Export Template
+        if: steps.cache-godot-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godotRoot = "${{ runner.temp }}/godot-win"
+          $tplDir = Join-Path $env:APPDATA "Godot\export_templates\${{ env.GODOT_TEMPLATE_DIR_NAME }}"
+          New-Item -ItemType Directory -Force -Path $godotRoot, $tplDir | Out-Null
+
+          $editorZip = "${{ runner.temp }}/godot_win64.zip"
+          curl.exe -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_win64.zip" -o $editorZip
+          Expand-Archive -Path $editorZip -DestinationPath $godotRoot -Force
+          Remove-Item $editorZip -Force
+
+          $tpzPath = "${{ runner.temp }}/export_templates.tpz"
+          curl.exe -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_export_templates.tpz" -o $tpzPath
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($tpzPath)
+          try {
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName -in @("templates/windows_release_x86_64.exe", "templates/version.txt")) {
+                $dest = Join-Path $tplDir ([System.IO.Path]::GetFileName($entry.FullName))
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+                Write-Host "Extracted: $dest"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+            Remove-Item $tpzPath -Force
+          }
+
+      - name: Configure NuGet & Windows Export Preset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godotRoot = "${{ runner.temp }}/godot-win"
+          $nupkgs = Get-ChildItem -Path $godotRoot -Recurse -Directory -Filter "nupkgs" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $nupkgs) { throw "Cannot locate GodotSharp/Tools/nupkgs in $godotRoot" }
+
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <add key="GodotLocal" value="$nupkgs" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content -Path "Engine.Presentation/nuget.config" -Encoding UTF8
+
+          $ver = "${{ needs.test.outputs.short_version }}"
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.0.0" }
+
+          @"
+          [preset.0]
+
+          name="Windows Desktop"
+          platform="Windows Desktop"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="../dist/windows/DisasterSandbox.exe"
+          patches=PackedStringArray()
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          debug/export_console_wrapper=0
+          binary_format/embed_pck=false
+          texture_format/s3tc_bptc=true
+          texture_format/etc2_astc=false
+          binary_format/architecture="x86_64"
+          codesign/enable=false
+          application/modify_resources=false
+          application/file_version="$ver.0"
+          application/product_version="$ver.0"
+          application/company_name="voodooq"
+          application/product_name="3D AI Disaster Sandbox"
+          application/file_description="3D AI Social Disaster Sandbox"
+          application/copyright="MIT License"
+          ssh_remote_deploy/enabled=false
+          dotnet/include_scripts_content=false
+          dotnet/include_debug_symbols=false
+          dotnet/embed_build_outputs=false
+          "@ | Set-Content -Path "Engine.Presentation/export_presets.cfg" -Encoding UTF8
+
+      - name: Export Windows x64 Standalone Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godotRoot = "${{ runner.temp }}/godot-win"
+          $godotExe = Get-ChildItem -Path $godotRoot -Recurse -File -Filter "*console*.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $godotExe) {
+            $godotExe = Get-ChildItem -Path $godotRoot -Recurse -File -Filter "Godot_*.exe" | Select-Object -First 1 -ExpandProperty FullName
+          }
+          Write-Host "Using Godot: $godotExe"
+
+          New-Item -ItemType Directory -Force -Path "dist/windows", "release" | Out-Null
+
+          # 先构建一次 C# 项目确认零错误，再执行无头导出
+          dotnet build "Engine.Presentation/Engine.Presentation.csproj" -c ExportRelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $godotExe --headless --path "Engine.Presentation" --import
+          & $godotExe --headless --path "Engine.Presentation" --export-release "Windows Desktop" "../dist/windows/DisasterSandbox.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (-not (Test-Path "dist/windows/DisasterSandbox.exe")) {
+            throw "Export failed: dist/windows/DisasterSandbox.exe was not generated."
+          }
+
+          Copy-Item "release-assets/windows/*" "dist/windows/" -Force
+          Copy-Item "LICENSE" "dist/windows/LICENSE.txt" -Force
+
+          $tag = "${{ needs.test.outputs.release_tag }}"
+          $zipPath = "release/DisasterSandbox-$tag-Windows-x64.zip"
+          Compress-Archive -Path "dist/windows/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release/DisasterSandbox-*-Windows-x64.zip
+          if-no-files-found: error
+
+  # =========================================================================
+  # 3. macOS Universal (Apple Silicon + Intel) 原生单机打包
+  # =========================================================================
+  build-macos:
+    name: Build macOS Universal Standalone
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 & .NET 10 SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Cache Godot 4.8 Mono (macOS)
+        id: cache-godot-mac
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/godot-mac
+            ~/Library/Application Support/Godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}
+          key: godot-${{ env.GODOT_VERSION }}-mono-macos-v1
+
+      - name: Download Godot 4.8 Mono & macOS Export Template
+        if: steps.cache-godot-mac.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-mac"
+          TPL_DIR="$HOME/Library/Application Support/Godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}"
+          mkdir -p "$GODOT_ROOT" "$TPL_DIR"
+
+          EDITOR_ZIP="${{ runner.temp }}/godot_macos.zip"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_macos.arm64.zip" -o "$EDITOR_ZIP"
+          unzip -q "$EDITOR_ZIP" -d "$GODOT_ROOT"
+          rm -f "$EDITOR_ZIP"
+
+          TPZ_PATH="${{ runner.temp }}/export_templates.tpz"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_export_templates.tpz" -o "$TPZ_PATH"
+          unzip -j -o "$TPZ_PATH" "templates/macos.zip" "templates/version.txt" -d "$TPL_DIR"
+          rm -f "$TPZ_PATH"
+          ls -lh "$TPL_DIR"
+
+      - name: Configure NuGet & macOS Export Preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-mac"
+          NUPKGS_DIR=$(find "$GODOT_ROOT" -type d -name "nupkgs" | head -n 1)
+          if [ -z "$NUPKGS_DIR" ]; then
+            echo "Cannot locate GodotSharp/Tools/nupkgs in $GODOT_ROOT"
+            exit 1
+          fi
+          echo "Found nupkgs: $NUPKGS_DIR"
+
+          cat > Engine.Presentation/nuget.config <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <add key="GodotLocal" value="$NUPKGS_DIR" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          VER="${{ needs.test.outputs.short_version }}"
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then VER="1.0.0"; fi
+
+          cat > Engine.Presentation/export_presets.cfg <<EOF
+          [preset.0]
+
+          name="macOS"
+          platform="macOS"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="../dist/macos/DisasterSandbox.app"
+          patches=PackedStringArray()
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          debug/export_console_wrapper=0
+          binary_format/architecture="universal"
+          application/bundle_identifier="world.pisa.disastersandbox"
+          application/name="3D AI Disaster Sandbox"
+          application/short_version="$VER"
+          application/version="$VER"
+          application/copyright="MIT License"
+          application/high_res=true
+          texture_format/s3tc_bptc=true
+          texture_format/etc2_astc=false
+          codesign/codesign=0
+          notarization/notarization=0
+          dotnet/include_scripts_content=false
+          dotnet/include_debug_symbols=false
+          dotnet/embed_build_outputs=false
+          EOF
+
+      - name: Export & Sign macOS Universal Standalone Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-mac"
+          GODOT_APP=$(find "$GODOT_ROOT" -maxdepth 2 -name "Godot*.app" | head -n 1)
+          GODOT_BIN="$GODOT_APP/Contents/MacOS/Godot"
+          if [ ! -x "$GODOT_BIN" ]; then
+            GODOT_BIN=$(find "$GODOT_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n 1)
+          fi
+          echo "Using Godot macOS binary: $GODOT_BIN"
+
+          mkdir -p dist/macos release
+
+          dotnet build "Engine.Presentation/Engine.Presentation.csproj" -c ExportRelease
+
+          "$GODOT_BIN" --headless --path "Engine.Presentation" --import || true
+          "$GODOT_BIN" --headless --path "Engine.Presentation" --export-release "macOS" "../dist/macos/DisasterSandbox.app"
+
+          if [ ! -d "dist/macos/DisasterSandbox.app" ]; then
+            echo "Export failed: dist/macos/DisasterSandbox.app was not generated."
+            exit 1
+          fi
+
+          # Apple Silicon 要求二进制必须具备有效签名（含开源 ad-hoc 签名）
+          codesign --force --deep --sign - "dist/macos/DisasterSandbox.app"
+          codesign --verify --deep --strict --verbose=2 "dist/macos/DisasterSandbox.app" || true
+
+          # 复制启动脚本并统一转为 LF + 赋予可执行权限
+          tr -d '\r' < release-assets/macos/Launch_Local_LLM.command > dist/macos/Launch_Local_LLM.command
+          tr -d '\r' < release-assets/macos/Launch_Cloud_API.command > dist/macos/Launch_Cloud_API.command
+          cp release-assets/macos/README_macOS.txt dist/macos/
+          cp LICENSE dist/macos/LICENSE.txt
+          chmod +x dist/macos/Launch_Local_LLM.command dist/macos/Launch_Cloud_API.command
+
+          TAG="${{ needs.test.outputs.release_tag }}"
+          ZIP_OUT="release/DisasterSandbox-${TAG}-macOS-Universal.zip"
+
+          # 使用 Apple 官方 ditto 打包，100% 保留 .app 内部符号链接与 Unix 可执行权限
+          ditto -c -k --sequesterRsrc dist/macos "$ZIP_OUT"
+          ls -lh "$ZIP_OUT"
+
+      - name: Upload macOS Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release/DisasterSandbox-*-macOS-Universal.zip
+          if-no-files-found: error
+
+  # =========================================================================
+  # 4. 校验并自动发布 GitHub Release
+  # =========================================================================
+  publish-release:
+    name: Publish GitHub Release
+    needs: [test, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum DisasterSandbox-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.test.outputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release_notes.md <<'EOF'
+          ## 3D AI Disaster Sandbox 独立单机版（Windows + macOS）
+
+          🌐 **在线官网**：[https://disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)
+
+          本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，内置零资产程序化 3D 低模渲染、单人真 SSE 流式独立 AI 人格、无限随机灾难、自建防空洞与四向逃离、人口学年龄性别体型认知抗性分化、伤病互助施救、交互共决 KOL、O(1) 两级索引抗灾资料馆与跨轮次老兵记忆传承。
+
+          ---
+
+          ### 📦 下载包说明
+
+          | 平台 | 文件名 | 适用设备 |
+          | :--- | :--- | :--- |
+          | **Windows** | `DisasterSandbox-*-Windows-x64.zip` | Windows 10 / 11 (64 位) |
+          | **macOS** | `DisasterSandbox-*-macOS-Universal.zip` | **通用原生包**，同时支持 Apple Silicon (M1–M4) 与 Intel Mac |
+          | **校验文件** | `SHA256SUMS.txt` | 安装包完整性 SHA-256 校验值 |
+
+          ---
+
+          ### 🚀 快速运行指南
+
+          #### Windows 用户
+          1. 完整解压 `DisasterSandbox-*-Windows-x64.zip` 到任意文件夹。
+          2. 直接双击 `DisasterSandbox.exe` 即可进入（无大模型时左侧可切换「离线演示(Mock)」）。
+          3. 如接入本机 Ollama / llama-server，右键编辑并双击 `Launch_Local_LLM.bat`；如接入 Gemini / OpenAI 兼容云端 API，编辑并双击 `Launch_Cloud_API.bat`。
+
+          #### macOS 用户（首次打开请留意 Gatekeeper）
+          1. 解压 `DisasterSandbox-*-macOS-Universal.zip`。
+          2. 因开源软件未购买 Apple 付费公证，首次运行请在「终端 (Terminal)」进入解压目录执行一次：
+             ```bash
+             xattr -dr com.apple.quarantine DisasterSandbox.app
+             ```
+             随后双击 `DisasterSandbox.app` 即可启动（或使用附带的 `Launch_Local_LLM.command` / `Launch_Cloud_API.command` 注入大模型环境变量启动）。
+          3. macOS 版跨轮老兵与资料馆存档自动保存于 `~/Library/Application Support/Godot/app_userdata/3D AI Disaster Sandbox/`。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+            gh release edit "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" release-files/* \
+              --title "3D AI Disaster Sandbox $TAG (Windows + macOS 单机版)" \
+              --notes-file release_notes.md
+          fi
