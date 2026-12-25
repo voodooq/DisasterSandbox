@@ -526,7 +526,7 @@ public sealed class DisasterArchiveLibrary
             winFaction = $"{top.Name}({top.Occupation})【{top.DoctrineTitle}】({aliveStr}·存徒{top.SurvivingFollowers}人·余粮{top.RemainingSupplies:F0})";
         }
 
-        // 提取头号死因警示
+        // 提取头号死因警示（优先展示动态原创灾难的具体死因文案）
         DeathCause worstCause = DeathCause.None;
         int worstDeaths = 0;
         foreach (var kv in report.DeathsByCause)
@@ -537,8 +537,14 @@ public sealed class DisasterArchiveLibrary
                 worstDeaths = kv.Value;
             }
         }
+        string worstLabel = SurvivalReport.GetDeathCauseLabel(worstCause);
+        if (worstCause == DeathCause.DynamicAnomaly && report.DynamicDeathsByLabel.Count > 0)
+        {
+            var topDyn = report.DynamicDeathsByLabel.OrderByDescending(kv => kv.Value).First();
+            worstLabel = topDyn.Key;
+        }
         string deathWarn = worstDeaths > 0
-            ? $"头号死因为{SurvivalReport.GetDeathCauseLabel(worstCause)}({worstDeaths}人)"
+            ? $"头号死因为{worstLabel}({worstDeaths}人)"
             : "全员奇迹零伤亡";
         if (report.DeathsByCause.TryGetValue(DeathCause.Starvation, out int starved) && starved > 0 && worstCause != DeathCause.Starvation)
             deathWarn += $"，另{starved}人断粮饿死";

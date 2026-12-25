@@ -53,6 +53,10 @@ public sealed class SurvivalReport
     public float SurvivalRatePercent => TotalPopulation > 0 ? (Survivors * 100f / TotalPopulation) : 0f;
     public int SafeZoneSurvivors { get; init; }
     public Dictionary<DeathCause, int> DeathsByCause { get; init; } = new();
+    /// <summary>
+    /// 动态随机/AI原创灾难的细分死因统计（如“极寒暴风雪冻毙”: 12，“近地陨石撞击”: 5）
+    /// </summary>
+    public Dictionary<string, int> DynamicDeathsByLabel { get; init; } = new();
     public Dictionary<string, (int Survivors, int Total)> TraitGroupSurvival { get; init; } = new();
     public float PeakRoadDeadlockPercent { get; init; }
     public int AbandonedVehicles { get; init; }
@@ -76,15 +80,21 @@ public sealed class SurvivalReport
 
     public static string GetDeathCauseLabel(DeathCause cause) => cause switch
     {
-        DeathCause.Fire          => "大火焚烧/飞火",
-        DeathCause.Plague        => "致命瘟疫",
-        DeathCause.ChaosTrample  => "恐慌踩踏",
-        DeathCause.ZombieBite    => "丧尸围城/尸变",
-        DeathCause.AlienStrike   => "外星轨道洗地",
-        DeathCause.WarBombing    => "战争轰炸/流弹",
-        DeathCause.Starvation    => "断粮饿死",
-        _                        => "其他"
+        DeathCause.Fire           => "大火焚烧/飞火",
+        DeathCause.Plague         => "致命瘟疫",
+        DeathCause.ChaosTrample   => "恐慌踩踏",
+        DeathCause.ZombieBite     => "丧尸围城/尸变",
+        DeathCause.AlienStrike    => "外星轨道洗地",
+        DeathCause.WarBombing     => "战争轰炸/流弹",
+        DeathCause.Starvation     => "断粮饿死",
+        DeathCause.DynamicAnomaly => "动态异变灾害",
+        _                         => "其他"
     };
+
+    public static string GetAgentDeathCauseLabel(NPCAgent agent) =>
+        agent.CauseOfDeath == DeathCause.DynamicAnomaly && !string.IsNullOrWhiteSpace(agent.CustomDeathCauseLabel)
+            ? agent.CustomDeathCauseLabel
+            : GetDeathCauseLabel(agent.CauseOfDeath);
 
     public string FormatConsoleSummary()
     {
@@ -158,6 +168,7 @@ public static class SurvivalReportGenerator
     {
         int survivors = 0, safeZone = 0;
         var deaths = new Dictionary<DeathCause, int>();
+        var dynamicDeaths = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (DeathCause c in Enum.GetValues<DeathCause>()) deaths[c] = 0;
 
         // 统计每个 KOL 的存活信徒数
@@ -178,6 +189,12 @@ public static class SurvivalReportGenerator
             else
             {
                 deaths[n.CauseOfDeath]++;
+                if (n.CauseOfDeath == DeathCause.DynamicAnomaly)
+                {
+                    string lbl = string.IsNullOrWhiteSpace(n.CustomDeathCauseLabel) ? "动态异变灾害" : n.CustomDeathCauseLabel;
+                    dynamicDeaths.TryGetValue(lbl, out int dc);
+                    dynamicDeaths[lbl] = dc + 1;
+                }
             }
         }
 
@@ -278,6 +295,7 @@ public static class SurvivalReportGenerator
             Survivors = survivors,
             SafeZoneSurvivors = safeZone,
             DeathsByCause = deaths,
+            DynamicDeathsByLabel = dynamicDeaths,
             TraitGroupSurvival = traitGroups,
             PeakRoadDeadlockPercent = roadGraph.PeakDeadlockShare * 100f,
             AbandonedVehicles = roadGraph.TotalAbandonedVehicles,

@@ -5,6 +5,7 @@ using Core.Simulation.Agents;
 using Core.Simulation.Disasters;
 using Core.Simulation.Traffic;
 using Core.Simulation.World;
+using Engine.Presentation.Camera;
 using Godot;
 
 namespace Engine.Presentation.World;
@@ -844,6 +845,11 @@ public partial class WorldAndTrafficRenderer : Node3D
 			}
 		};
 		_staticWorldRoot.AddChild(ring);
+	}
+
+	public void BindSceneAtmosphere(WorldEnvironment? worldEnv, DirectionalLight3D? sunLight, GodCameraController? camera)
+	{
+		_vfxManager?.BindSceneAtmosphere(worldEnv, sunLight, camera);
 	}
 
 	public void SyncDynamicWorld(SimulationEngine engine, int selectedNpcId, float deltaSec)

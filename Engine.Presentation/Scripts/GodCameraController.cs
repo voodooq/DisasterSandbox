@@ -30,8 +30,38 @@ public partial class GodCameraController : Camera3D
 	private Vector2 _pressPos;
 	private Vector2 _lastMousePos;
 
+	// 真实地震 / 陨石撞击 / 近距爆炸触发的阻尼相机震动（不影响鼠标拖拽 FocusTarget）
+	private float _shakeIntensity;
+	private float _shakeDuration;
+	private float _shakeElapsed;
+	private float _shakePhase;
+
 	public override void _Ready()
 	{
+		UpdateTransform();
+	}
+
+	public void AddShake(float intensity, float duration = 0.65f)
+	{
+		float clamped = Mathf.Clamp(intensity, 0f, 3.8f);
+		if (clamped > _shakeIntensity * (1f - (_shakeDuration > 0.01f ? _shakeElapsed / _shakeDuration : 1f)))
+		{
+			_shakeIntensity = clamped;
+			_shakeDuration = Mathf.Max(0.18f, duration);
+			_shakeElapsed = 0f;
+		}
+	}
+
+	public void StepShake(float dt)
+	{
+		if (_shakeDuration <= 0f) return;
+		_shakeElapsed += dt;
+		_shakePhase += dt * 42f;
+		if (_shakeElapsed >= _shakeDuration)
+		{
+			_shakeDuration = 0f;
+			_shakeIntensity = 0f;
+		}
 		UpdateTransform();
 	}
 
@@ -144,11 +174,23 @@ public partial class GodCameraController : Camera3D
 
 	public void UpdateTransform()
 	{
-		float x = FocusTarget.X + Distance * Mathf.Sin(Pitch) * Mathf.Sin(Yaw);
-		float y = FocusTarget.Y + Distance * Mathf.Cos(Pitch);
-		float z = FocusTarget.Z + Distance * Mathf.Sin(Pitch) * Mathf.Cos(Yaw);
-		GlobalPosition = new Vector3(x, Mathf.Max(8f, y), z);
-		LookAt(FocusTarget, Vector3.Up);
+		Vector3 shakeOffset = Vector3.Zero;
+		if (_shakeDuration > 0f && _shakeIntensity > 0.01f)
+		{
+			float remain = Mathf.Clamp(1f - _shakeElapsed / _shakeDuration, 0f, 1f);
+			float amp = _shakeIntensity * remain * remain * Mathf.Clamp(Distance / 160f, 0.35f, 2.2f);
+			shakeOffset = new Vector3(
+				Mathf.Sin(_shakePhase * 1.13f) * amp,
+				Mathf.Cos(_shakePhase * 1.57f) * amp * 0.65f,
+				Mathf.Sin(_shakePhase * 0.89f + 1.4f) * amp);
+		}
+
+		Vector3 aim = FocusTarget + shakeOffset * 0.55f;
+		float x = aim.X + Distance * Mathf.Sin(Pitch) * Mathf.Sin(Yaw);
+		float y = aim.Y + Distance * Mathf.Cos(Pitch);
+		float z = aim.Z + Distance * Mathf.Sin(Pitch) * Mathf.Cos(Yaw);
+		GlobalPosition = new Vector3(x, Mathf.Max(8f, y), z) + shakeOffset;
+		LookAt(aim, Vector3.Up);
 	}
 
 	private bool TryIntersectHorizontalPlane(Vector2 screenPos, float planeY, out Vector3 hit)

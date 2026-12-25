@@ -41,7 +41,8 @@ public enum DeathCause
     ZombieBite,
     AlienStrike,
     WarBombing,
-    Starvation
+    Starvation,
+    DynamicAnomaly
 }
 
 /// <summary>
@@ -224,6 +225,10 @@ public sealed class NPCAgent
     public float ActionLockTimer { get; set; }
     public bool IsAlive => Health > 0f && !IsZombie;
     public DeathCause CauseOfDeath { get; set; } = DeathCause.None;
+    /// <summary>
+    /// 当 CauseOfDeath == DynamicAnomaly 时记录本局动态原创灾难的精准死因（如“极寒暴风雪冻毙”“近地陨石冲击”）
+    /// </summary>
+    public string CustomDeathCauseLabel { get; set; } = string.Empty;
     public bool InSafeZone { get; set; }
 
     // 认知信念

@@ -7,6 +7,7 @@ using System.Text.Json.Serialization;
 using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
 using Core.Simulation.Crises;
+using Core.Simulation.Disasters;
 
 namespace Core.LLMBridge;
 
@@ -146,7 +147,8 @@ public sealed class DualTrackLLMClient : IDisposable
         int unaffiliatedCount = 0,
         int maxKols = 5,
         string? archiveCatalogHint = null,
-        IReadOnlyList<string>? recentEvents = null)
+        IReadOnlyList<string>? recentEvents = null,
+        string? disasterDetail = null)
     {
         var result = new Dictionary<int, LLMDirective>();
         if (batch.Count == 0) return result;
@@ -215,9 +217,14 @@ public sealed class DualTrackLLMClient : IDisposable
             int activeKolCount = activeKolIntel?.Count ?? 0;
             int kolSlotsLeft = Math.Max(0, maxKols - activeKolCount);
 
+            string? shortDetail = string.IsNullOrWhiteSpace(disasterDetail)
+                ? null
+                : (disasterDetail.Length > 76 ? disasterDetail[..76] : disasterDetail);
+
             string userTextJson = JsonSerializer.Serialize(new
             {
                 disaster = disasterName,
+                disasterBrief = shortDetail,
                 phase = phaseDesc,
                 remainingHours = MathF.Round(remainingCountdownHours, 1),
                 unaffiliatedCitizens = unaffiliatedCount,
@@ -389,7 +396,8 @@ public sealed class DualTrackLLMClient : IDisposable
         Action<int, string, string>? onStreamPartial = null,
         CancellationToken externalCt = default,
         string? visionCaption = null,
-        IReadOnlyList<ArchiveIndexEntry>? archiveIndex = null)
+        IReadOnlyList<ArchiveIndexEntry>? archiveIndex = null,
+        string? disasterDetail = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -471,9 +479,14 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            string? shortDetail = string.IsNullOrWhiteSpace(disasterDetail)
+                ? null
+                : (disasterDetail.Length > 76 ? disasterDetail[..76] : disasterDetail);
+
             string userTextJson = JsonSerializer.Serialize(new
             {
                 disaster = disasterName,
+                disasterBrief = shortDetail,
                 phase = phaseDesc,
                 remainingHours = MathF.Round(remainingCountdownHours, 1),
                 unaffiliatedCitizens = unaffiliatedCount,
@@ -648,6 +661,201 @@ public sealed class DualTrackLLMClient : IDisposable
     }
 
     /// <summary>
+    /// 【每局原创无限灾难】：开局由本地大模型（或云端模型）自由发明 1 种或 2 种复合全新灾变，
+    /// 包含灾难名、机制特征、精准死因、7 种随机空间覆盖形态、30%~100% 覆盖比例、7 维物理权重与 3D 雾色！
+    /// </summary>
+    public async Task<List<DynamicDisasterProfile>?> GenerateDynamicDisasterProfilesAsync(
+        int seed,
+        bool wantCompound,
+        LLMTrack track = LLMTrack.LocalHighFreq,
+        CancellationToken externalCt = default)
+    {
+        var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
+        if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
+        if (track == LLMTrack.CloudHighQuality && string.IsNullOrWhiteSpace(ep.ApiKey)) return null;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(ep.Timeout.TotalMilliseconds, 40000)));
+
+        try
+        {
+            string[] domains =
+            {
+                "极端气候突变（极寒白化/热穹顶/超级冰雹/大气臭氧撕裂）",
+                "地质与地壳剧变（深层断层地震/地热岩浆/泥石流/地下甲烷毒隙）",
+                "宇宙与高能电磁（太阳日冕EMP/近地陨石群/电离磁暴雷云/重力异常潮）",
+                "工业化工与前沿科技失控（剧毒氯气/强酸雨/纳米微机械云/核热辐射尘）",
+                "生态与未知生物异变（深红发光孢子/毒雾蝗潮/突变藻毒红潮/声波狂躁云）",
+                "跨界复合自然奇观（火山毒灰雷暴/液氨寒雾泄漏/高地塌陷毒渊）"
+            };
+            var rng = new Random(seed ^ 0x5B3A79);
+            string angle1 = domains[rng.Next(domains.Length)];
+            string angle2 = domains[(rng.Next(domains.Length - 1) + 1) % domains.Length];
+            int count = wantCompound ? 2 : 1;
+
+            string userJson = JsonSerializer.Serialize(new
+            {
+                seed,
+                disasterCount = count,
+                creativeDirections = wantCompound ? new[] { angle1, angle2 } : new[] { angle1 }
+            }, CompactJsonOptions);
+
+            const string sysPrompt =
+                "你是3D城市灾难演化沙盒的灾害创意导演。请根据给定种子与灵感方向，自由原创全新且机制独特的城市灾难（禁止写普通火灾/普通丧尸/常规空袭等老套题材），并为其设计真实物理参数与空间覆盖范围！\n" +
+                "coveragePattern必须从以下7种中自由挑选:localized(多核局部),sweeping(单向推进锋面),moving_eye(游走风暴眼),encircle(四面缩圈合围),strikes(随机天降打击),blanket(全城波峰笼罩),safe_ambush(高地逆向异变)。coverage为0.32~1.00。\n" +
+                "7维物理权重[0.0~1.0]:fire(烈焰高温),toxic(毒雾酸蚀辐射),kinetic(地震冲击陨石撕裂),thermal(极寒酷热失温),emp(电磁瘫痪车辆毁路),spoil(粮食腐败加速),mutate(生物感染异变)，至少突出2~3项核心特征(0.6~0.95)。rgb为3D雾效颜色[0..1,0..1,0..1]，vfx选explosion/meteor/lightning/beam/shock/plume。\n" +
+                "严格输出纯JSON:{\"disasters\":[{\"name\":\"<=12字灾变名\",\"desc\":\"<=34字机制与危害\",\"deathCause\":\"<=10字死因\",\"precursor\":\"<=26字灾前异象\",\"pattern\":\"moving_eye\",\"coverage\":0.58,\"fire\":0.1,\"toxic\":0.85,\"kinetic\":0.3,\"thermal\":0.2,\"emp\":0.1,\"spoil\":0.6,\"mutate\":0.4,\"rgb\":[0.8,0.9,0.2],\"vfx\":\"plume\"}]}";
+
+            string payload = JsonSerializer.Serialize(new
+            {
+                model = ep.Model,
+                temperature = 0.92,
+                max_tokens = 900,
+                chat_template_kwargs = track == LLMTrack.LocalHighFreq ? new { enable_thinking = false } : null,
+                messages = new object[]
+                {
+                    new { role = "system", content = sysPrompt },
+                    new { role = "user", content = userJson }
+                }
+            }, CompactJsonOptions);
+
+            var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseUrl.TrimEnd('/')}/chat/completions");
+            if (!string.IsNullOrWhiteSpace(ep.ApiKey))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            string content = ExtractJsonObject(ExtractMessageContentFromNonStream(raw));
+            if (string.IsNullOrWhiteSpace(content)) return null;
+
+            return ParseDynamicDisastersJson(content);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    public static List<DynamicDisasterProfile>? ParseDynamicDisastersJson(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        var results = new List<DynamicDisasterProfile>(2);
+        if (root.TryGetProperty("disasters", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                var p = ParseSingleDynamicDisasterItem(item);
+                if (p != null) results.Add(p);
+                if (results.Count >= 2) break;
+            }
+        }
+        else
+        {
+            var single = ParseSingleDynamicDisasterItem(root);
+            if (single != null) results.Add(single);
+        }
+
+        return results.Count > 0 ? results : null;
+    }
+
+    private static DynamicDisasterProfile? ParseSingleDynamicDisasterItem(JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return null;
+        string name = item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String
+            ? (nEl.GetString() ?? string.Empty).Trim()
+            : string.Empty;
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        if (name.Length > 16) name = name[..16];
+
+        string desc = item.TryGetProperty("desc", out var dEl) && dEl.ValueKind == JsonValueKind.String
+            ? (dEl.GetString() ?? string.Empty).Trim()
+            : "突发异常灾变席卷区域";
+        if (desc.Length > 48) desc = desc[..48];
+
+        string deathCause = item.TryGetProperty("deathCause", out var dcEl) && dcEl.ValueKind == JsonValueKind.String
+            ? (dcEl.GetString() ?? string.Empty).Trim()
+            : $"{name}遇难";
+        if (deathCause.Length > 14) deathCause = deathCause[..14];
+
+        string precursor = item.TryGetProperty("precursor", out var prEl) && prEl.ValueKind == JsonValueKind.String
+            ? (prEl.GetString() ?? string.Empty).Trim()
+            : $"{name}前期监测出现剧烈异常";
+
+        string patStr = item.TryGetProperty("pattern", out var pEl) && pEl.ValueKind == JsonValueKind.String
+            ? (pEl.GetString() ?? string.Empty).Trim().ToLowerInvariant()
+            : string.Empty;
+        var pattern = patStr switch
+        {
+            "sweeping" or "sweeping_front" or "front" => DisasterCoveragePattern.SweepingFront,
+            "moving_eye" or "eye" or "vortex"         => DisasterCoveragePattern.MovingEye,
+            "encircle" or "pincer" or "shrink"        => DisasterCoveragePattern.PincerEncirclement,
+            "strikes" or "scattered" or "meteor"      => DisasterCoveragePattern.ScatteredStrikes,
+            "blanket" or "citywide" or "global"       => DisasterCoveragePattern.CitywideBlanket,
+            "safe_ambush" or "ambush" or "highland"   => DisasterCoveragePattern.SafeZoneAmbush,
+            _                                         => DisasterCoveragePattern.LocalizedCluster
+        };
+
+        float coverage = TryGetFloat(item, "coverage", out float cv) ? Math.Clamp(cv > 1.0f ? cv / 100f : cv, 0.30f, 1.0f) : 0.60f;
+        float fire = TryGetFloat(item, "fire", out float f) ? Math.Clamp(f, 0f, 1f) : 0f;
+        float toxic = TryGetFloat(item, "toxic", out float t) ? Math.Clamp(t, 0f, 1f) : 0f;
+        float kinetic = TryGetFloat(item, "kinetic", out float k) ? Math.Clamp(k, 0f, 1f) : 0f;
+        float thermal = TryGetFloat(item, "thermal", out float th) ? Math.Clamp(th, 0f, 1f) : 0f;
+        float emp = TryGetFloat(item, "emp", out float e) ? Math.Clamp(e, 0f, 1f) : 0f;
+        float spoil = TryGetFloat(item, "spoil", out float sp) ? Math.Clamp(sp, 0f, 1f) : 0f;
+        float mutate = TryGetFloat(item, "mutate", out float mu) ? Math.Clamp(mu, 0f, 1f) : 0f;
+
+        // 保证至少有一个明显主导物理致伤通道（防止 AI 造出全 0 零伤害灾难）
+        float maxPhys = MathF.Max(MathF.Max(fire, toxic), MathF.Max(kinetic, thermal));
+        if (maxPhys < 0.35f)
+            toxic = 0.72f;
+
+        float r = 0.45f, g = 0.85f, b = 0.96f;
+        if (item.TryGetProperty("rgb", out var rgbEl) && rgbEl.ValueKind == JsonValueKind.Array && rgbEl.GetArrayLength() >= 3)
+        {
+            if (rgbEl[0].TryGetSingle(out float rv) && rgbEl[1].TryGetSingle(out float gv) && rgbEl[2].TryGetSingle(out float bv))
+            {
+                if (rv > 1f || gv > 1f || bv > 1f) { rv /= 255f; gv /= 255f; bv /= 255f; }
+                r = Math.Clamp(rv, 0.10f, 1.0f);
+                g = Math.Clamp(gv, 0.10f, 1.0f);
+                b = Math.Clamp(bv, 0.10f, 1.0f);
+            }
+        }
+
+        string vfx = item.TryGetProperty("vfx", out var vfxEl) && vfxEl.ValueKind == JsonValueKind.String
+            ? (vfxEl.GetString() ?? "shock").Trim().ToLowerInvariant()
+            : "shock";
+        if (vfx is not ("explosion" or "beam" or "shock" or "plume" or "meteor" or "lightning"))
+            vfx = fire >= 0.55f ? "explosion" : (emp >= 0.6f ? "lightning" : (toxic >= 0.55f ? "plume" : "shock"));
+
+        return new DynamicDisasterProfile
+        {
+            Name = name,
+            Description = desc,
+            DeathCauseLabel = deathCause,
+            PrecursorHint = precursor,
+            CoveragePattern = pattern,
+            CoverageRatio = MathF.Round(coverage, 2),
+            FireHeat = fire,
+            ToxicBio = toxic,
+            KineticShock = kinetic,
+            ThermalExtreme = thermal,
+            EmpDisrupt = emp,
+            SupplySpoilage = spoil,
+            BioMutation = mutate,
+            ColorR = r,
+            ColorG = g,
+            ColorB = b,
+            StrikeVfxStyle = vfx,
+            GeneratedByLlm = true
+        };
+    }
+
+    /// <summary>
     /// 开局由本地大模型动态随机生成一套「本局专属隐藏 3 步灾前化解方案」（绝不写死固定剧本！）
     /// </summary>
     public async Task<CrisisSolutionPlan?> GenerateCrisisPlanAsync(
@@ -655,7 +863,8 @@ public sealed class DualTrackLLMClient : IDisposable
         IReadOnlyList<string> availableOccupations,
         int seed,
         LLMTrack track = LLMTrack.LocalHighFreq,
-        CancellationToken externalCt = default)
+        CancellationToken externalCt = default,
+        string? disasterDetail = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
@@ -679,6 +888,7 @@ public sealed class DualTrackLLMClient : IDisposable
             string userJson = JsonSerializer.Serialize(new
             {
                 disaster = disasterName,
+                disasterMechanism = string.IsNullOrWhiteSpace(disasterDetail) ? null : disasterDetail,
                 seed,
                 randomAngleInspiration = inspiration,
                 availableJobsInCity = availableOccupations.Distinct().Take(18).ToArray()

@@ -145,6 +145,46 @@ public sealed class SimulationEngine
     public string GetDisasterSummary() =>
         Disasters.Count > 0 ? string.Join(" + ", Disasters.Select(d => d.Name)) : "未知灾难";
 
+    public string GetDisasterCoverageSummary() =>
+        Disasters.Count > 0 ? string.Join(" | ", Disasters.Select(d => d.CoverageSummary)) : "未知范围";
+
+    public string GetDisasterMechanismBrief() =>
+        Disasters.Count > 0 ? string.Join("；", Disasters.Select(d => d.MechanicBrief)) : "未知灾难机制";
+
+    /// <summary>
+    /// 在灾前尚未爆发阶段热替换本局动态随机/AI原创灾难组合（不中断已运行的 3D 场景与 NPC 状态）
+    /// </summary>
+    public bool InstallDynamicDisasters(IEnumerable<IDisasterModule> modules)
+    {
+        if (IsCompleted || RemainingCountdownHours <= 0f) return false;
+        var list = modules?.Where(m => m != null).ToList();
+        if (list == null || list.Count == 0) return false;
+
+        Disasters.Clear();
+        Disasters.AddRange(list);
+
+        // 同步主异变视觉雾色（取首个 ProceduralDisasterModule 的主题色）
+        foreach (var d in Disasters)
+        {
+            if (d is ProceduralDisasterModule pdm)
+            {
+                Grid.AnomalyColorR = Math.Clamp(pdm.Profile.ColorR, 0.08f, 1.0f);
+                Grid.AnomalyColorG = Math.Clamp(pdm.Profile.ColorG, 0.08f, 1.0f);
+                Grid.AnomalyColorB = Math.Clamp(pdm.Profile.ColorB, 0.08f, 1.0f);
+                break;
+            }
+        }
+
+        string title = GetDisasterSummary();
+        string cov = GetDisasterCoverageSummary();
+        RecordTimelineStep("灾变确立", $"本局灾变：{title}（覆盖：{cov}）");
+        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+            NewsAlertSeverity.Info,
+            $"🌍 本局动态灾变已生成：【{title}】({cov})",
+            0f, 0f));
+        return true;
+    }
+
     /// <summary>
     /// 推送一条全城实时事件：同步进入底部互动广场展示，并进入 RecentWorldEvents 供其他 AI 大脑感知趋利避害
     /// </summary>
@@ -345,6 +385,7 @@ public sealed class SimulationEngine
         {
             Array.Clear(Grid.FireIntensity, 0, Grid.FireIntensity.Length);
             Array.Clear(Grid.PathogenDensity, 0, Grid.PathogenDensity.Length);
+            Array.Clear(Grid.AnomalyHazard, 0, Grid.AnomalyHazard.Length);
             EndState = SimulationEndState.DisasterAvertedVictory;
             string winHeadline = $"🌟 奇迹！全城齐心协力破解《{CrisisPlan.Title}》，成功在灾难失控前化解危机（{AliveCount}/{Agents.Count} 生还）！";
             RecordTimelineStep("化解成功", winHeadline);
@@ -2123,7 +2164,9 @@ public sealed class SimulationEngine
                 }
                 else
                 {
-                    string causeLabel = SurvivalReport.GetDeathCauseLabel(a.CauseOfDeath);
+                    string causeLabel = a.CauseOfDeath == DeathCause.DynamicAnomaly && !string.IsNullOrWhiteSpace(a.CustomDeathCauseLabel)
+                        ? a.CustomDeathCauseLabel
+                        : SurvivalReport.GetDeathCauseLabel(a.CauseOfDeath);
                     PushWorldFeedEvent(
                         WorldFeedKind.Death,
                         "skull_danger",

@@ -7,7 +7,11 @@ namespace Core.Simulation.Disasters;
 public enum DisasterVfxType : byte
 {
     BombExplosion = 0,
-    OrbitalBeam = 1
+    OrbitalBeam = 1,
+    ShockRing = 2,
+    ToxicPlume = 3,
+    MeteorImpact = 4,
+    LightningArc = 5
 }
 
 public readonly record struct DisasterVfxEvent(
@@ -66,6 +70,13 @@ public sealed class WorldGridState
     public float[] FireIntensity { get; }
     public float[] SmokeDensity { get; }
     public float[] PathogenDensity { get; }
+    /// <summary>
+    /// 通用动态异变环境场（[0,1]：暴风雪/酸雨/毒气/辐射/地震尘霾/地磁风暴等动态灾难的空间覆盖强度）
+    /// </summary>
+    public float[] AnomalyHazard { get; }
+    public float AnomalyColorR { get; set; } = 0.36f;
+    public float AnomalyColorG { get; set; } = 0.84f;
+    public float AnomalyColorB { get; set; } = 0.96f;
     public float[] NoiseDensity { get; }
     public float[] ThermalDensity { get; }
 
@@ -90,6 +101,7 @@ public sealed class WorldGridState
         FireIntensity = new float[n];
         SmokeDensity = new float[n];
         PathogenDensity = new float[n];
+        AnomalyHazard = new float[n];
         NoiseDensity = new float[n];
         ThermalDensity = new float[n];
 
@@ -128,8 +140,8 @@ public sealed class WorldGridState
     {
         int idx = ToCellIndex(x, z);
         return MathF.Max(
-            FireIntensity[idx],
-            MathF.Max(SmokeDensity[idx] * 0.65f, PathogenDensity[idx] * 0.5f));
+            MathF.Max(FireIntensity[idx], AnomalyHazard[idx] * 0.90f),
+            MathF.Max(SmokeDensity[idx] * 0.65f, PathogenDensity[idx] * 0.55f));
     }
 }
 
@@ -140,6 +152,9 @@ public interface IDisasterModule
 {
     string Name { get; }
     bool IsActive { get; }
+    string CoverageSummary => "常规随机扩散";
+    string MechanicBrief => Name;
+    float EstimatedCoveragePercent => 50f;
 
     void OnPrecursorTick(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, float remainingHours, float simHour);
     void OnIgnite(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, float simHour);
