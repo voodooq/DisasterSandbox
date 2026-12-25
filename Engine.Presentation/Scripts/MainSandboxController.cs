@@ -57,6 +57,10 @@ public partial class MainSandboxController : Node3D
 	private Button _btnToggleChatFeed = null!;
 	private Button _btnToggleVision = null!;
 
+	// 左侧按需局部视觉聚焦迷你预览（展示当前 AI 正在读哪张 224×224 物证图或局部特写，平时纯文本则收起）
+	private TextureRect _visionPreviewRect = null!;
+	private Label _lblVisionPreviewCaption = null!;
+	private (TargetedVisionPayload Payload, Image PreviewImage)? _cachedEvidenceArtifact;
 	// 顶部突发黑天鹅与外交权谋快讯队列
 	private readonly Queue<NewsAlertEvent> _newsQueue = new();
 	private NewsAlertEvent? _activeNews;
@@ -150,6 +154,8 @@ public partial class MainSandboxController : Node3D
 		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
+		_llmScheduler.TargetedVisionProvider = ProvideTargetedVisionForNpc;
+		_llmScheduler.OnTargetedVisionUsed += HandleTargetedVisionUsed;
 
 		BuildOverlayHud();
 		StartNewSimulation(GetSelectedPureAiPopulation(), disasterIdx: 0);
@@ -238,11 +244,9 @@ public partial class MainSandboxController : Node3D
 			OpenEndgameSummary();
 		}
 
-		// 异步 LLM 单人真流式调度每帧非阻塞推进；每 5 位流式思考精准按需抓 1 帧低分辨率现场缩略图
+		// 异步 LLM 单人真流式调度每帧非阻塞推进；视觉看图改为完全由 TargetedVisionProvider 按需局部触发（平时 0 截图零开销！）
 		if (!_paused && !_engine.IsCompleted)
 		{
-			if (_llmScheduler.NeedsVisionCaptureNow)
-				CaptureViewportForVision();
 			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
 		}
 
@@ -328,24 +332,66 @@ public partial class MainSandboxController : Node3D
 	}
 
 	/// <summary>
-	/// 抓取当前 3D 视口轻量化缩略图（384×216 JPEG Base64，仅 ~15KB），喂给开启多模态图片识别的大模型
+	/// 按需局部多模态供图器（224×224 极简特征图）：
+	/// - 物证分析：返回本局随机生成的 224×224 神秘视觉物证图（波形/显微切片/管网热力）；
+	/// - 局部现场/物品特写：按该 NPC 的 3D 屏幕投影仅裁取周边 224×224 无 HUD 局部特写，彻底省去无用全屏像素！
 	/// </summary>
-	private void CaptureViewportForVision()
+	private TargetedVisionPayload? ProvideTargetedVisionForNpc(NPCAgent npc, TargetedVisionKind kind, string disasterName)
 	{
-		try
+		if (kind == TargetedVisionKind.CrisisEvidenceArtifact)
 		{
-			var tex = GetViewport()?.GetTexture();
-			var img = tex?.GetImage();
-			if (img == null) return;
-			img.Resize(384, 216, Image.Interpolation.Bilinear);
-			byte[] jpgBytes = img.SaveJpgToBuffer(0.68f);
-			if (jpgBytes != null && jpgBytes.Length > 0)
-				_llmScheduler.LatestSceneImageBase64 = Convert.ToBase64String(jpgBytes);
+			_cachedEvidenceArtifact ??= VisualEvidenceGenerator.CreateCrisisEvidenceArtifact(disasterName, _engine.Config.Seed);
+			UpdateVisionPreview(_cachedEvidenceArtifact.Value.PreviewImage, $"🔍 {npc.Occupation}{npc.Name} 正在读 224×224 物证图");
+			return _cachedEvidenceArtifact.Value.Payload;
 		}
-		catch (InvalidOperationException)
+
+		if (kind == TargetedVisionKind.LocalHazardOrItemRoi)
 		{
-			// 视口尚未就绪时静默跳过，等待下一周期抓帧
+			try
+			{
+				var fullImg = GetViewport()?.GetTexture()?.GetImage();
+				if (fullImg == null) return null;
+
+				float y = WorldAndTrafficRenderer.SampleNpcFootY(npc, _engine.Layout, _engine.NavGrid);
+				Vector3 worldPt = new(npc.X, y + 1.2f, npc.Z);
+				bool inFront = !_camera.IsPositionBehind(worldPt);
+				Vector2 screenPt = inFront ? _camera.UnprojectPosition(worldPt) : Vector2.Zero;
+
+				string reason = npc.EquippedTool != null
+					? $"装备【{npc.EquippedTool.Name}】及周边现场"
+					: "周边突发火情/危险局部画面";
+
+				var cropped = VisualEvidenceGenerator.CropLocalRoi(fullImg, screenPt, inFront, $"{npc.Occupation}{npc.Name}", reason);
+				if (cropped != null)
+				{
+					UpdateVisionPreview(cropped.Value.PreviewImage, $"🎯 {npc.Occupation}{npc.Name} 局部特写(224×224)");
+					return cropped.Value.Payload;
+				}
+			}
+			catch (InvalidOperationException)
+			{
+				// 视口尚未就绪时静默跳过
+			}
 		}
+
+		return null;
+	}
+
+	private void HandleTargetedVisionUsed(int npcId, TargetedVisionPayload? used)
+	{
+		if (used == null && _lblVisionPreviewCaption != null && _visionPreviewRect != null)
+		{
+			_visionPreviewRect.Visible = false;
+			_lblVisionPreviewCaption.Text = "⚡ 当前纯文本流式（按需看图待命中 · 省流提速）";
+		}
+	}
+
+	private void UpdateVisionPreview(Image img, string caption)
+	{
+		if (_visionPreviewRect == null || _lblVisionPreviewCaption == null) return;
+		_visionPreviewRect.Texture = ImageTexture.CreateFromImage(img);
+		_visionPreviewRect.Visible = true;
+		_lblVisionPreviewCaption.Text = caption;
 	}
 
 	private int GetSelectedPureAiPopulation() => _optScale?.Selected switch
@@ -400,6 +446,9 @@ public partial class MainSandboxController : Node3D
 		_streamingNpcId = -1;
 		_streamingMonologue = string.Empty;
 		_streamingSpeech = string.Empty;
+		_cachedEvidenceArtifact = null;
+		if (_visionPreviewRect != null) _visionPreviewRect.Visible = false;
+		if (_lblVisionPreviewCaption != null) _lblVisionPreviewCaption.Text = "⚡ 当前纯文本流式（按需看图待命中）";
 		_newsQueue.Clear();
 		_activeNews = null;
 		_newsTimerSec = 0f;
@@ -635,15 +684,17 @@ public partial class MainSandboxController : Node3D
 		};
 		leftBox.AddChild(_optLlmTrack);
 
-		_btnToggleVision = new Button { Text = "👁️ 低频看图(每5人1次):开" };
+		_btnToggleVision = new Button { Text = "👁️ 按需局部看图(物证/特写):开" };
 		_btnToggleVision.Pressed += () =>
 		{
 			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
-			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 低频看图(每5人1次):开" : "👁️ 低频看图:关(纯文本流式)";
-			if (_llmScheduler.EnableVision)
-				CaptureViewportForVision();
-			else
-				_llmScheduler.LatestSceneImageBase64 = null; // 关闭看图时立刻清空缓存帧，下一位秒切极速纯文本流式！
+			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 按需局部看图(物证/特写):开" : "👁️ 按需局部看图:关(纯文本)";
+			if (!_llmScheduler.EnableVision)
+			{
+				_llmScheduler.LatestSceneImageBase64 = null;
+				if (_visionPreviewRect != null) _visionPreviewRect.Visible = false;
+				if (_lblVisionPreviewCaption != null) _lblVisionPreviewCaption.Text = "⚡ 已切全纯文本流式模式";
+			}
 		};
 		leftBox.AddChild(_btnToggleVision);
 
@@ -655,6 +706,27 @@ public partial class MainSandboxController : Node3D
 		_lblLlmStats.AddThemeFontSizeOverride("font_size", 12);
 		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.68f, 0.88f, 1.0f));
 		leftBox.AddChild(_lblLlmStats);
+
+		// 局部多模态聚焦预览：平时纯文本时不占屏，触发物证图或 224×224 局部特写时亮出 AI 此刻真正在看的小图！
+		_lblVisionPreviewCaption = new Label
+		{
+			Text = "⚡ 当前纯文本流式（按需看图待命中）",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			CustomMinimumSize = new Vector2(280, 0)
+		};
+		_lblVisionPreviewCaption.AddThemeFontSizeOverride("font_size", 11);
+		_lblVisionPreviewCaption.AddThemeColorOverride("font_color", new Color(0.76f, 0.90f, 0.86f));
+		leftBox.AddChild(_lblVisionPreviewCaption);
+
+		_visionPreviewRect = new TextureRect
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(132, 132),
+			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter
+		};
+		leftBox.AddChild(_visionPreviewRect);
 
 		// 右侧 KOL 势力榜 + 可滚动 NPC 透视面板（全高自适应锚定 + ClipContents，彻底杜绝内容冲出屏幕底部）
 		var rightPanel = CreateAutoPanel(Vector2.Zero, hudTheme);

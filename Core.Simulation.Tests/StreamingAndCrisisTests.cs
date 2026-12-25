@@ -269,4 +269,30 @@ public sealed class StreamingAndCrisisTests
         Assert.Equal(MoveMode.GotoLandmark, engine.Agents[0].MovePlan!.Mode);
         Assert.Contains("\"stream\":true", handler.CapturedBodies[0]);
     }
+
+    [Fact]
+    public void LLMScheduler_TargetedVisionGate_SkipsRoutineTurns_AndTriggersForEvidenceOrLocalRoi()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 704, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new WarBombingModule());
+        engine.InstallCrisisPlan(CrisisSolutionPlan.CreateRandomizedFallback("战争与城区轰炸", engine.Agents, 704));
+
+        using var scheduler = new LLMScheduler();
+        scheduler.ResetForNewSimulation(engine);
+
+        // 1. 普通市民无碎片线索、远离研究场所、无火情无工具 -> 应返回 None（0 图片极速纯文本）
+        var routineNpc = engine.Agents.First(a => a.KnownClues.Count == 0 && a.Role == AgentRole.Civilian);
+        routineNpc.X = 180f;
+        routineNpc.Z = 180f;
+        routineNpc.EquippedTool = null;
+        Assert.Equal(TargetedVisionKind.None, scheduler.DetermineTargetedVisionNeed(engine, routineNpc));
+
+        // 2. 持有危机碎片线索的 NPC -> 应精准触发神秘视觉物证图分析
+        var clueHolder = engine.Agents.First(a => a.KnownClues.Count > 0);
+        Assert.Equal(TargetedVisionKind.CrisisEvidenceArtifact, scheduler.DetermineTargetedVisionNeed(engine, clueHolder));
+
+        // 3. 持有自制特殊物品的普通市民（无线索） -> 应触发 224×224 局部特写 ROI
+        routineNpc.EquippedTool = new CraftedTool { Name = "频谱干扰盾", BlastShielding = 0.8f };
+        Assert.Equal(TargetedVisionKind.LocalHazardOrItemRoi, scheduler.DetermineTargetedVisionNeed(engine, routineNpc));
+    }
 }

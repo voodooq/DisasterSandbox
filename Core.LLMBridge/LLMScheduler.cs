@@ -52,6 +52,22 @@ public sealed record SpeechEventArgs(
 );
 
 /// <summary>
+/// 按需局部多模态视觉请求类型（只在纯文字无法表达的局部特写或物证图像时才看图，严禁盲目全屏抓图！）
+/// </summary>
+public enum TargetedVisionKind : byte
+{
+    None = 0,
+    CrisisEvidenceArtifact = 1, // 神秘视觉物证图（异常波形/显微镜切片/管网热力图等文字难述细节）
+    LocalHazardOrItemRoi = 2    // NPC 周边 224×224 无 UI 局部现场/自制物品特写裁剪
+}
+
+public sealed record TargetedVisionPayload(
+    TargetedVisionKind Kind,
+    string Base64Jpeg,
+    string Caption
+);
+
+/// <summary>
 /// 单人真 SSE 流式思考实时增量事件（驱动 3D 气泡、底部流式思考条与右侧面板逐字呈现）
 /// </summary>
 public sealed record StreamThinkingArgs(
@@ -77,7 +93,7 @@ public sealed class LLMScheduler : IDisposable
     public DualTrackLLMClient Client { get; }
     public LLMRunMode Mode { get; set; } = LLMRunMode.LocalOllama;
     /// <summary>
-    /// 是否开启多模态视觉看图（每 5 位流式思考附带 1 次低频看图，兼顾 3~5s 极速流式与画面感知）
+    /// 是否开启按需局部多模态看图（仅在遇到文字难述的神秘物证图或局部险境/物品特写时附带 224×224 小图，日常 0 图片极速流式！）
     /// </summary>
     public bool EnableVision { get; set; } = true;
     /// <summary>
@@ -89,14 +105,11 @@ public sealed class LLMScheduler : IDisposable
     /// </summary>
     public bool AutoGenerateCrisisPlan { get; set; } = false;
     /// <summary>
-    /// 指示表现层当前是否正好轮到低频看图周期（每 5 位流式 AI 抓 1 帧缩略图）
+    /// 按需局部视觉提供器（由表现层在主线程注入）：仅当某 NPC 确实需要看神秘物证图或局部 224×224 ROI 特写时才被调用！
     /// </summary>
-    public bool NeedsVisionCaptureNow =>
-        EnableVision && Mode != LLMRunMode.DemoMock
-        && (_streamTurnCounter % VisionEveryNTurns == 0)
-        && string.IsNullOrWhiteSpace(LatestSceneImageBase64);
+    public Func<NPCAgent, TargetedVisionKind, string, TargetedVisionPayload?>? TargetedVisionProvider { get; set; }
     /// <summary>
-    /// 最近一帧 3D 场景轻量化 JPEG Base64 截图（由表现层定期注入）
+    /// 保留兼容字段（已升级为优先由 TargetedVisionProvider 按需局部供图）
     /// </summary>
     public string? LatestSceneImageBase64 { get; set; }
     /// <summary>
@@ -106,8 +119,7 @@ public sealed class LLMScheduler : IDisposable
 
     public event Action<SpeechEventArgs>? OnSpeechGenerated;
     public event Action<StreamThinkingArgs>? OnStreamThinkingUpdated;
-
-    private const int VisionEveryNTurns = 5;
+    public event Action<int, TargetedVisionPayload?>? OnTargetedVisionUsed;
 
     private readonly ConcurrentQueue<(int NpcId, LLMDirective Directive, TriggerPriority Priority, bool IsMock)> _completed = new();
     private readonly ConcurrentQueue<StreamThinkingArgs> _streamUpdates = new();
@@ -116,6 +128,7 @@ public sealed class LLMScheduler : IDisposable
     private readonly List<TriggerRequest> _dequeueBuf = new(8);
     private readonly List<PublicChatEntry> _recentChats = new(24);
     private readonly List<int> _diverseAwakeningOrder = new(64);
+    private readonly HashSet<int> _evidenceViewedNpcIds = new();
     private readonly float[] _lastConfidenceSnapshot = new float[4096];
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly Random _diplomacyRng = new(2026);
@@ -128,6 +141,7 @@ public sealed class LLMScheduler : IDisposable
     private int _roundRobinCursor;
     private int _kolDiplomacyCursor;
     private int _deliveredCount;
+    private int _lastRoiVisionTurn = -99;
     private int _streamTurnCounter;
     private bool _crisisPlanRequested;
     private bool _crisisPlanGenerating;
@@ -164,6 +178,8 @@ public sealed class LLMScheduler : IDisposable
         _kolDiplomacyCursor = 0;
         _deliveredCount = 0;
         _streamTurnCounter = 0;
+        _lastRoiVisionTurn = -99;
+        _evidenceViewedNpcIds.Clear();
         _crisisPlanRequested = false;
         _crisisPlanGenerating = false;
         Volatile.Write(ref _crisisEvalInFlight, 0);
@@ -457,17 +473,37 @@ public sealed class LLMScheduler : IDisposable
             recentEventPayload.Add(txt.Length > 48 ? txt[..48] : txt);
         }
 
-        // 每 5 位流式思考附带 1 次低频看图（其余 4 位极速纯文本流式，3~5s 丝滑轮转！）
+        // 【按需局部精准看图门控】：平时 0 图片极速纯文本流式！仅当该 NPC 真正遇到文字无法表达的神秘物证图或局部险境/物品特写时才看 224×224 小图！
         bool singleStreaming = UseStreamingSingleMode && batchSnapshots.Count == 1;
         string? visionFrame = null;
-        if (EnableVision && !string.IsNullOrWhiteSpace(LatestSceneImageBase64))
+        string? visionCaption = null;
+        TargetedVisionPayload? targetedVision = null;
+
+        if (EnableVision && Mode != LLMRunMode.DemoMock && singleStreaming)
         {
-            if (!singleStreaming || (_streamTurnCounter % VisionEveryNTurns == 0))
+            var realNpc = engine.Agents[batchSnapshots[0].Snapshot.Id];
+            TargetedVisionKind needKind = DetermineTargetedVisionNeed(engine, realNpc);
+            if (needKind != TargetedVisionKind.None && TargetedVisionProvider != null)
             {
-                visionFrame = LatestSceneImageBase64;
-                LatestSceneImageBase64 = null;
+                targetedVision = TargetedVisionProvider(realNpc, needKind, disasterName);
+                if (targetedVision != null && !string.IsNullOrWhiteSpace(targetedVision.Base64Jpeg))
+                {
+                    visionFrame = targetedVision.Base64Jpeg;
+                    visionCaption = targetedVision.Caption;
+                    if (needKind == TargetedVisionKind.CrisisEvidenceArtifact)
+                        _evidenceViewedNpcIds.Add(realNpc.Id);
+                    else
+                        _lastRoiVisionTurn = _streamTurnCounter;
+                }
             }
+            OnTargetedVisionUsed?.Invoke(realNpc.Id, targetedVision);
         }
+        else if (EnableVision && !string.IsNullOrWhiteSpace(LatestSceneImageBase64) && !singleStreaming)
+        {
+            visionFrame = LatestSceneImageBase64;
+            LatestSceneImageBase64 = null;
+        }
+
         if (singleStreaming)
             _streamTurnCounter++;
 
@@ -531,7 +567,8 @@ public sealed class LLMScheduler : IDisposable
                         {
                             _streamUpdates.Enqueue(new StreamThinkingArgs(snap.Id, snap.Name, snap.Occupation, snap.IsKol, mono, sp, IsFinished: false));
                         },
-                        externalCt: _lifetimeCts.Token);
+                        externalCt: _lifetimeCts.Token,
+                        visionCaption: visionCaption);
 
                     if (dir != null)
                     {
@@ -583,6 +620,43 @@ public sealed class LLMScheduler : IDisposable
                 Gate.NotifyRequestCompleted();
             }
         });
+    }
+
+    /// <summary>
+    /// 按需视觉门控判定：仅在纯文字无法完整表达的 2 类高价值场景下才触发 224×224 局部视觉分析，其余全部纯文本极速流式！
+    /// 1) 神秘视觉物证图（持有危机碎片线索 / 已进资料馆 / 身处医院或资料馆调查的专业人士，且尚未读过物证图）；
+    /// 2) 局部险境/物品特写 ROI（身处烈火浓烟/险境或刚自造新工具，且距上次局部特写至少间隔 4 轮以控速省流）。
+    /// </summary>
+    public TargetedVisionKind DetermineTargetedVisionNeed(SimulationEngine engine, NPCAgent npc)
+    {
+        // 1. 优先触发：解读文字无法表达的神秘视觉物证图（频谱波形/显微镜切片/管网热力图）
+        if (engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved && !_evidenceViewedNpcIds.Contains(npc.Id))
+        {
+            bool hasClueOrArchive = npc.KnownClues.Count > 0 || npc.HasStudiedArchive;
+            bool nearResearchVenue = IsNearPoint(npc.X, npc.Z, engine.Layout.LibraryPoint.X, engine.Layout.LibraryPoint.Z, 42f)
+                                     || IsNearPoint(npc.X, npc.Z, engine.Layout.HospitalPoint.X, engine.Layout.HospitalPoint.Z, 42f);
+            bool specialistAtVenue = nearResearchVenue && npc.Role is AgentRole.Doctor or AgentRole.Engineer or AgentRole.Police or AgentRole.CommunityLeader;
+
+            if (hasClueOrArchive || specialistAtVenue)
+                return TargetedVisionKind.CrisisEvidenceArtifact;
+        }
+
+        // 2. 次优触发：身处局部火海/危机现场或持有自制特殊物品时，仅裁取 224×224 无 UI 局部特写（至少间隔 4 轮防频繁看图）
+        if (_streamTurnCounter - _lastRoiVisionTurn >= 4)
+        {
+            float localHazard = engine.Grid.SampleHazardAt(npc.X, npc.Z);
+            if (localHazard > 0.14f || npc.EquippedTool != null)
+                return TargetedVisionKind.LocalHazardOrItemRoi;
+        }
+
+        return TargetedVisionKind.None;
+    }
+
+    private static bool IsNearPoint(float x, float z, float tx, float tz, float radius)
+    {
+        float dx = x - tx;
+        float dz = z - tz;
+        return dx * dx + dz * dz <= radius * radius;
     }
 
     private void RequestDynamicCrisisPlanGeneration(SimulationEngine engine, string disasterName)

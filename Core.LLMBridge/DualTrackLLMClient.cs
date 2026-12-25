@@ -386,7 +386,8 @@ public sealed class DualTrackLLMClient : IDisposable
         int maxKols,
         string? archiveCatalogHint,
         Action<int, string, string>? onStreamPartial = null,
-        CancellationToken externalCt = default)
+        CancellationToken externalCt = default,
+        string? visionCaption = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -455,6 +456,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 maxKols,
                 kolSlotsLeft,
                 archiveCatalog = string.IsNullOrWhiteSpace(archiveCatalogHint) ? null : archiveCatalogHint,
+                visionTarget = !string.IsNullOrWhiteSpace(sceneImageBase64) && !string.IsNullOrWhiteSpace(visionCaption) ? visionCaption : null,
                 crisisBoard,
                 spatial = spatialContext,
                 activeKols = activeKolIntel != null && activeKolIntel.Count > 0 ? activeKolIntel : null,
@@ -468,7 +470,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 "重要机制：重大灾难爆发前如果全城齐心协力通过交流拼出线索、找对专家合作(研发药剂/工具/破译/外交和谈等)解决隐藏难题，是有机会彻底避免灾难的；也可选择单干、撤离、囤粮、抱团、建派或抢粮，一切由你独立推理！严格仅输出单个纯JSON对象。\n" +
                 "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟某KOL填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
                 "2)灾前解谜与线索交流(可选):若你掌握myClues愿分享给全城则填shareClue;若你决定采取实质举措尝试破解灾难难题(如调研/配药/造装置/和平外交谈判/联合专家合作)则填crisisAction:{approach(<=32字具体方案),partnerNpcId(协作伙伴id,无则省略)}。\n" +
-                "3)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(有图时写目击)。\n" +
+                "3)进阶自由选择(可选):becomeKol:true+doctrineName+manifesto(kolSlotsLeft>0且想带队时);diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason}(KOL间);craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId(回复recentChats中speakerId);visualNote(仅当附图且visionTarget非空时,必须仔细解读图中图形/颜色/波形/局部异常细节写入visualNote并用于推理)。\n" +
                 "输出格式示例:{\"id\":3,\"persona\":\"冷静务实,略微固执\",\"monologue\":\"医院线索和通信异常有关,先抄近道找工程师核对\",\"speech\":\"工程师在哪？我手上有医院的异常数据！\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":7,\"style\":\"shortcut_offroad\",\"reason\":\"找专家碰头\"},\"shareClue\":\"医院检出异常微粒\",\"crisisAction\":{\"approach\":\"去医院核对样本并与工程师比对源头\",\"partnerNpcId\":7}}";
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
