@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-81%2F81_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-102%2F102_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -15,12 +15,12 @@
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
-不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（由 GitHub Actions 自动通过全部 81 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（由 GitHub Actions 自动通过全部 102 项单测后构建，附 `SHA256SUMS.txt` 校验）：
 
-| 平台 | 架构支持 | 当前版本直链 | 开箱说明 |
+| 平台 | 架构支持 | 当前版本直链（v1.2.0） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.0.0-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-Windows-x64.zip)（74.09 MB） | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
-| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.0.0-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-macOS-Universal.zip)（124.43 MB） | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.0-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.0/DisasterSandbox-v1.2.0-Windows-x64.zip)（74.12 MB） | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.0-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.0/DisasterSandbox-v1.2.0-macOS-Universal.zip)（124.49 MB） | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
 
 > **开源仓库精简声明**：本仓库**仅包含纯开发源代码、Shader、单文件官网、实机界面截图与基础配置**，不包含任何 API Key、本机运行环境、运行期演化存档或第三方 3D 模型皮肤包。即使不下载任何皮肤包，项目也会自动启用内置程序化低模兜底正常启动；如需更精美的 Low-Poly 视觉表现，可按下方指引自行免费下载 CC0 皮肤包放入对应目录即可自动生效。
 >
@@ -70,10 +70,10 @@
   - **对外界认知差异**：少年/青年对社交喊话响应更快、更易受群体恐慌传染；长者阅历更深、怀疑论基线更高、更看重官方广播与亲身经验；
 - **5 类突发伤病困境与互助/抢夺**：包含 **意外割伤持续流血致死**、**废墟重物压困**、**断粮求援/暴力抢夺**、**瘟疫/异变感染** 与 **急性惊恐僵直**；AI 自主发起 `aidAction`（急救止血、分粮、拉脱废墟、心理安抚、共享工具或危难呼救），在保住自身底线的前提下决定是否施以援手。
 
-### 4. 无限 AI 原创随机灾难 × 电影级 3D 体积气候演出 × 灾前危机解谜
-- **无限随机灾难与 7 种动态覆盖形态**：不再局限于固定 5 种模板！开局由本地大模型（离线平滑降级 14+ 原型程序化工厂）原创全新异变灾难，叠加 **多核局部爆发 / 推进锋面 / 游走风暴眼 / 四面缩圈合围 / 随机天降打击 / 全城波峰笼罩 / 高地逆向异变** 与 30%–100% 随机覆盖范围，并保留经典 5 大灾难与局中黑天鹅反转；
+### 4. 22 类全谱系 AI 动态灾难 × 电影级 3D 演出 × 4 档动态危机解谜
+- **全谱系 AI 自由原创随机灾难（零固定剧本）**：覆盖 **火山爆发、大地震、超级海啸、特大洪水、暴风雪与极寒、极端酷热干旱、全城大饥荒缺粮、瘟疫与变异病毒、丧尸围城、外星舰队入侵、国家全面战争轰炸、核弹袭击与核辐射尘、超级龙卷风、太阳风暴 EMP、近地陨石雨与化工/孢子异变** 等 22 类物理联动灾变，叠加 7 种动态覆盖形态、30%–100% 随机覆盖范围与 35% 概率双灾复合；
 - **电影级 3D 灾害演出**：内置体积翻滚云海 Shader、全场景天空日光空气雾演进、1,100 枚 3D 天气降水流、320m 高空斜坠陨石弹道、240m 锯齿分支闪电、175m 弯曲旋转龙卷风漏斗柱与距离衰减震屏；
-- **动态随机「灾前化解危机」机制**：每局秘密生成 3 步保密灾前化解蓝图（医学配药、工程抢修、信号破译、外交谈判等），初始仅将残缺线索分给少数专业 NPC，必须通过面对面 18m 交流或公开分享拼凑协作，灾前完成全部步骤即触发 **「🌟 人类齐心奇迹 — 灾前成功化解危机！」**；
+- **按灾难物理烈度动态分级的 4 档「灾前危机解谜」与物理执行摩擦**：依据灾难覆盖率、多维伤害与是否双灾复合自动映射 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含待证伪噪点线索），开放前序维度并行推进、单次进度封顶强制多轮接力验证，并在最终执行步引入真实物理部署倒计时（`1.5h–3.5h`；若未赶在灾爆前完工，已完成进度仍会按比例真实削弱初始灾场最高 `35%`）；
 - **载具 vs 行人真实博弈**：汽车速度快、可避火绕路并撞开丧尸，但耗汽油（没油抛锚全员下车）、易堵死且易在火海/炮火下油箱殉爆；行人平时循人行道秩序行进，近身遇险可灵活跨空地切往安全道路。
 
 ### 5. 按需局部多模态看图、交互共决 KOL 与开放式自由造物
@@ -82,10 +82,10 @@
 - **开放式 AI 自由发明武器与工具（`CraftedTool`）**：不设道具白名单，由 AI 结合职业自由构思工具名与制造原理，映射至 5 维物理效果（灭火阻燃、医疗防毒、近战反杀僵尸、防爆护盾、抛锚车现场补油）真实生效；
 - **底部全城动态广场**：汇总带 12 款矢量表情贴纸的 `@回复` 互动、互助施救、建防空洞、抢粮冲突、派系权谋与每一位遇难者的精确死因。
 
-### 6. O(1) 两级索引「城市抗灾资料馆」× 跨轮老兵记忆传承 × 三大终局
-- **两级索引 Agentic RAG（永不撑爆 8K）**：市中心矗立实体「📚 城市抗灾资料馆」，无论演化多少轮仅向 AI 发送轻量目录索引；NPC 自主选卷借阅、一次性读完提炼个人心得（`studyInsight`）后立即卸卷，并支持主动/街头 18m 面对面将心得传授给同伴；
-- **幸存者保留记忆进入下一轮 + 新人补满人口**：幸存者完整保留姓名、性别、年龄、体型、人格、个人心得与生死教训（`SurvivorLineage.json`）作为「🏅多世老兵」回归下一轮，内置 **「🧬 跨轮演化分析大屏」** 追踪各轮次存活趋势与最优自救方式；
-- **三大终局与零重叠战术玻璃 HUD**：完整支持 **🌟 灾前化解危机** / **🏆 人类文明幸存** / **☠️ 灾难一方获胜** 三大终局复盘（含自建防空洞、逃离灾区、四代年龄群体与单干/抱团存活率对比），全界面采用 Deep Slate Tactical Glass 声明式 Flex 布局，彻底杜绝重叠遮挡。
+### 6. 取消上帝自动归档 → 末日物理留痕、跨世代废墟考古与老兵传承
+- **观察者战报与世界内资料馆彻底解耦**：`DisasterArchiveLibrary.json` 降级为纯玩家复盘战报，NPC 无法读取上帝视角统计；市中心「📚 城市资料馆」仅收录由生还者带出或由后世考古发掘并送回入库的真实传世遗物（`CivilizationRelicBank.json`），若全员覆灭且无可读物理载体扛过灾难，则发生真实文明断代；
+- **4 类物理留痕载体 × 四维抗毁 × 确定性残缺风化**：灾后处于绝境的 NPC 可自主选择暂停逃生、消耗体力封存遗言（**掩体密封盒**抗火毒 EMP 怕塌陷、**循环无线电信标**远距可截获怕 EMP、**托付手记**随受托人逃生 100% 入馆、**原址刻字**零门槛但最易损）；每跨 1 世自然风化衰减，中度损毁呈现 `[焦黑无法辨认]` / `[电波滋啦中断]` / `[风化缺字]` 等确定性残缺，3D 地图废墟信标支持点击查看并由新世代 NPC 实地发掘；
+- **幸存者保留记忆回归（保留 30% 新人更替）× 三大终局**：幸存老兵（最多占总人口 70%）保留人格与教训回归下一轮，灾前化解局单独归因「协作破局」，完整支持 **🌟 灾前化解危机** / **🏆 人类文明幸存** / **☠️ 灾难一方获胜** 三大终局复盘。
 
 ---
 
@@ -107,7 +107,7 @@ DisasterSandbox/
 │   └── World/                         # 有机弯曲城市路网、多地形高度场与自建防空洞/庇护所
 ├── Core.LLMBridge/                    # 纯 C# (.NET 8) 单人 SSE 流式双轨 LLM 客户端与 TriggerGate
 ├── Sandbox.HeadlessRunner/            # 控制台无头演示、Benchmark 与蒙特卡洛压测器
-├── Core.Simulation.Tests/             # xUnit 自动化单元测试（81/81 全量通过）
+├── Core.Simulation.Tests/             # xUnit 自动化单元测试（102/102 全量通过）
 ├── ConfigData/                        # 灾难与世界预设 JSON 数据
 ├── docs/                              # 单文件官网 index.html（Cloudflare Pages）与实机截图
 ├── release-assets/                    # Windows / macOS 独立单机版零隐私启动脚本与说明模板
