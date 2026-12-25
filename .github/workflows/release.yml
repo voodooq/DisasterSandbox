@@ -221,12 +221,14 @@ jobs:
           if-no-files-found: error
 
   # =========================================================================
-  # 3. macOS Universal (Apple Silicon + Intel) 原生单机打包
+  # 3. macOS Universal (Apple Silicon + Intel) 极速跨平台单机打包
+  #    使用 ubuntu-latest（0秒排队）+ Godot 4.8 官方 Linux Mono + macos.zip 模板
+  #    + Godot 内置跨平台 ad-hoc Mach-O 签名，2分钟内产出同时支持 M1-M4 与 Intel Mac 的通用包
   # =========================================================================
   build-macos:
     name: Build macOS Universal Standalone
     needs: test
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -238,26 +240,26 @@ jobs:
             8.0.x
             10.0.x
 
-      - name: Cache Godot 4.8 Mono (macOS)
+      - name: Cache Godot 4.8 Mono (Linux for macOS Cross-Export)
         id: cache-godot-mac
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/godot-mac
-            ~/Library/Application Support/Godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}
-          key: godot-${{ env.GODOT_VERSION }}-mono-macos-v1
+            ${{ runner.temp }}/godot-linux
+            ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}
+          key: godot-${{ env.GODOT_VERSION }}-mono-linux-for-macos-v1
 
-      - name: Download Godot 4.8 Mono & macOS Export Template
+      - name: Download Godot 4.8 Mono (Linux) & macOS Export Template
         if: steps.cache-godot-mac.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          GODOT_ROOT="${{ runner.temp }}/godot-mac"
-          TPL_DIR="$HOME/Library/Application Support/Godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}"
+          GODOT_ROOT="${{ runner.temp }}/godot-linux"
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}"
           mkdir -p "$GODOT_ROOT" "$TPL_DIR"
 
-          EDITOR_ZIP="${{ runner.temp }}/godot_macos.zip"
-          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_macos.arm64.zip" -o "$EDITOR_ZIP"
+          EDITOR_ZIP="${{ runner.temp }}/godot_linux.zip"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_linux_x86_64.zip" -o "$EDITOR_ZIP"
           unzip -q "$EDITOR_ZIP" -d "$GODOT_ROOT"
           rm -f "$EDITOR_ZIP"
 
@@ -267,11 +269,11 @@ jobs:
           rm -f "$TPZ_PATH"
           ls -lh "$TPL_DIR"
 
-      - name: Configure NuGet & macOS Export Preset
+      - name: Configure NuGet & macOS Universal Export Preset
         shell: bash
         run: |
           set -euo pipefail
-          GODOT_ROOT="${{ runner.temp }}/godot-mac"
+          GODOT_ROOT="${{ runner.temp }}/godot-linux"
           NUPKGS_DIR=$(find "$GODOT_ROOT" -type d -name "nupkgs" | head -n 1)
           if [ -z "$NUPKGS_DIR" ]; then
             echo "Cannot locate GodotSharp/Tools/nupkgs in $GODOT_ROOT"
@@ -304,7 +306,7 @@ jobs:
           export_filter="all_resources"
           include_filter=""
           exclude_filter=""
-          export_path="../dist/macos/DisasterSandbox.app"
+          export_path="../dist/macos_app_raw.zip"
           patches=PackedStringArray()
           encryption_include_filters=""
           encryption_exclude_filters=""
@@ -327,42 +329,54 @@ jobs:
           application/high_res=true
           texture_format/s3tc_bptc=true
           texture_format/etc2_astc=false
-          codesign/codesign=0
+          codesign/codesign=1
+          codesign/entitlements/allow_jit_code_execution=true
+          codesign/entitlements/allow_unsigned_executable_memory=true
+          codesign/entitlements/disable_library_validation=true
           notarization/notarization=0
           dotnet/include_scripts_content=false
           dotnet/include_debug_symbols=false
           dotnet/embed_build_outputs=false
           EOF
 
-      - name: Export & Sign macOS Universal Standalone Package
+      - name: Export macOS Universal Standalone Package
         shell: bash
         run: |
           set -euo pipefail
-          GODOT_ROOT="${{ runner.temp }}/godot-mac"
-          GODOT_APP=$(find "$GODOT_ROOT" -maxdepth 2 -name "Godot*.app" | head -n 1)
-          GODOT_BIN="$GODOT_APP/Contents/MacOS/Godot"
-          if [ ! -x "$GODOT_BIN" ]; then
-            GODOT_BIN=$(find "$GODOT_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n 1)
+          GODOT_ROOT="${{ runner.temp }}/godot-linux"
+          GODOT_BIN=$(find "$GODOT_ROOT" -type f -name "Godot_v*_linux.x86_64" | head -n 1)
+          if [ -z "$GODOT_BIN" ]; then
+            GODOT_BIN=$(find "$GODOT_ROOT" -type f -executable -name "Godot*" | head -n 1)
           fi
-          echo "Using Godot macOS binary: $GODOT_BIN"
+          chmod +x "$GODOT_BIN"
+          echo "Using Godot Linux binary: $GODOT_BIN"
 
           mkdir -p dist/macos release
 
           dotnet build "Engine.Presentation/Engine.Presentation.csproj" -c ExportRelease
 
           "$GODOT_BIN" --headless --path "Engine.Presentation" --import || true
-          "$GODOT_BIN" --headless --path "Engine.Presentation" --export-release "macOS" "../dist/macos/DisasterSandbox.app"
+          "$GODOT_BIN" --headless --path "Engine.Presentation" --export-release "macOS" "../dist/macos_app_raw.zip"
 
-          if [ ! -d "dist/macos/DisasterSandbox.app" ]; then
-            echo "Export failed: dist/macos/DisasterSandbox.app was not generated."
+          if [ ! -f "dist/macos_app_raw.zip" ]; then
+            echo "Export failed: dist/macos_app_raw.zip was not generated."
             exit 1
           fi
 
-          # Apple Silicon 要求二进制必须具备有效签名（含开源 ad-hoc 签名）
-          codesign --force --deep --sign - "dist/macos/DisasterSandbox.app"
-          codesign --verify --deep --strict --verbose=2 "dist/macos/DisasterSandbox.app" || true
+          # 解压 Godot 导出的带原生 ad-hoc 签名与可执行权限的 .app，并加入启动脚本与说明
+          unzip -q dist/macos_app_raw.zip -d dist/macos
+          APP_DIR=$(find dist/macos -maxdepth 1 -type d -name "*.app" | head -n 1)
+          if [ -z "$APP_DIR" ]; then
+            echo "Exported zip did not contain a .app bundle!"
+            ls -la dist/macos
+            exit 1
+          fi
+          if [ "$(basename "$APP_DIR")" != "DisasterSandbox.app" ]; then
+            mv "$APP_DIR" "dist/macos/DisasterSandbox.app"
+          fi
 
-          # 复制启动脚本并统一转为 LF + 赋予可执行权限
+          # 确认内部可执行文件具备可执行权限，并将启动脚本转为纯 LF + 可执行
+          chmod +x dist/macos/DisasterSandbox.app/Contents/MacOS/* || true
           tr -d '\r' < release-assets/macos/Launch_Local_LLM.command > dist/macos/Launch_Local_LLM.command
           tr -d '\r' < release-assets/macos/Launch_Cloud_API.command > dist/macos/Launch_Cloud_API.command
           cp release-assets/macos/README_macOS.txt dist/macos/
@@ -370,10 +384,10 @@ jobs:
           chmod +x dist/macos/Launch_Local_LLM.command dist/macos/Launch_Cloud_API.command
 
           TAG="${{ needs.test.outputs.release_tag }}"
-          ZIP_OUT="release/DisasterSandbox-${TAG}-macOS-Universal.zip"
+          ZIP_OUT="$PWD/release/DisasterSandbox-${TAG}-macOS-Universal.zip"
 
-          # 使用 Apple 官方 ditto 打包，100% 保留 .app 内部符号链接与 Unix 可执行权限
-          ditto -c -k --sequesterRsrc dist/macos "$ZIP_OUT"
+          # 使用 zip -ry 完整保留符号链接与 Unix 可执行权限位
+          (cd dist/macos && zip -qry "$ZIP_OUT" .)
           ls -lh "$ZIP_OUT"
 
       - name: Upload macOS Release Artifact
