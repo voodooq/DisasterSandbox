@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>3D AI Disaster Sandbox — 零干预全员独立 AI 人格灾难演化沙盒</title>
-  <meta name="description" content="基于纯 C# 0.213ms 物理模拟内核、单人真 SSE 流式本地/云端多模态大模型与 Godot 4 (.NET) 3D 表现层构建的零干预全员独立 AI 人格社会灾难演化沙盒。">
+  <meta name="description" content="3D AI Disaster Sandbox 开源零干预全员独立 AI 人格灾难演化沙盒：提供 Windows x64 与 macOS Universal 免安装单机版开箱即玩，内置纯 C# 0.213ms 物理模拟内核与单人流式多模态大模型。">
   <meta name="theme-color" content="#070B14">
   <meta property="og:title" content="3D AI Disaster Sandbox — 全员独立 AI 人格灾难演化沙盒">
-  <meta property="og:description" content="50 位独立 AI 灵魂在无限随机灾难中自主求生：自建防空洞、四向逃离、交互共决 KOL、伤病互助、灾前解谜与跨世老兵传承。">
+  <meta property="og:description" content="v1.0.0 Windows / macOS 独立单机版已发布！50 位独立 AI 灵魂在无限随机灾难中自主求生：自建防空洞、四向逃离、交互共决 KOL、伤病互助、灾前解谜与跨世老兵传承。">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B1324'/%3E%3Cpath d='M16 5L26 10.5V21.5L16 27L6 21.5V10.5L16 5Z' fill='none' stroke='%2338BDF8' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23F59E0B'/%3E%3C/svg%3E">
   <style>
@@ -1298,6 +1298,172 @@
     }
 
     /* ==========================================================================
+       8.5 单机版下载中心（Windows & macOS 双端独立包 + GitHub Releases 引导）
+       ========================================================================== */
+    .download-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 20px;
+    }
+
+    @media (min-width: 860px) {
+      .download-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    .download-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 26px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      transition: border-color var(--dur-normal) ease, transform var(--dur-normal) var(--ease-out);
+    }
+
+    .download-card:hover {
+      border-color: var(--border-accent);
+      transform: translateY(-2px);
+    }
+
+    .download-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .download-platform {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .download-platform h3 {
+      font-size: 1.18rem;
+      margin-bottom: 4px;
+    }
+
+    .download-meta {
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .download-badge {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      background: var(--accent-cyan-bg);
+      color: var(--accent-cyan-fg);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .download-badge.badge-mac {
+      background: var(--accent-emerald-bg);
+      color: var(--accent-emerald-fg);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .download-desc {
+      font-size: 0.92rem;
+      color: var(--text-secondary);
+    }
+
+    .download-card .code-wrap {
+      margin-bottom: 0;
+    }
+
+    .download-card pre {
+      padding: 12px 14px;
+      font-size: 0.82rem;
+    }
+
+    .download-tip {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    .download-tip strong {
+      color: var(--text-primary);
+    }
+
+    .download-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: auto;
+      padding-top: 6px;
+    }
+
+    .download-actions .btn {
+      flex: 1 1 180px;
+    }
+
+    .release-banner {
+      margin-top: 20px;
+      padding: 18px 22px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .release-banner-info {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      min-width: 0;
+      flex: 1 1 320px;
+    }
+
+    .release-banner-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: var(--accent-amber-bg);
+      color: var(--accent-amber-fg);
+      border: 1px solid rgba(245, 158, 11, 0.32);
+    }
+
+    .release-banner-info p {
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+
+    .release-banner-info strong {
+      color: var(--text-primary);
+    }
+
+    .release-banner-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    /* ==========================================================================
        9. 页脚与状态 Toast
        ========================================================================== */
     .site-footer {
@@ -1389,11 +1555,11 @@
 
       <nav aria-label="主导航">
         <ul class="nav-links">
+          <li><a href="#download">单机版下载</a></li>
           <li><a href="#features">核心特性</a></li>
           <li><a href="#gallery">实机画廊</a></li>
           <li><a href="#architecture">架构与性能</a></li>
-          <li><a href="#quickstart">快速上手</a></li>
-          <li><a href="#deploy">Cloudflare 部署</a></li>
+          <li><a href="#quickstart">源码与部署</a></li>
         </ul>
       </nav>
 
@@ -1408,11 +1574,13 @@
           </svg>
         </button>
 
-        <a class="btn btn-primary btn-nav-gh" href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">
+        <a class="btn btn-primary btn-nav-gh" href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">
           <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/>
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
           </svg>
-          <span>GitHub 源码</span>
+          <span>下载单机版</span>
         </a>
 
         <button id="mobileMenuBtn" type="button" class="icon-btn mobile-menu-btn" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mobileDrawer">
@@ -1424,12 +1592,13 @@
     </div>
 
     <div id="mobileDrawer" class="mobile-drawer" role="region" aria-label="移动端导航">
+      <a href="#download">单机版下载 (Win / Mac)</a>
       <a href="#features">核心特性</a>
       <a href="#gallery">实机画廊</a>
       <a href="#architecture">架构与性能</a>
-      <a href="#quickstart">快速上手</a>
-      <a href="#deploy">Cloudflare 部署</a>
-      <a href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">访问 GitHub 仓库</a>
+      <a href="#quickstart">源码与部署</a>
+      <a href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">前往 GitHub 下载页 (Releases)</a>
+      <a href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">查看 GitHub 开源仓库</a>
     </div>
   </header>
 
@@ -1441,27 +1610,27 @@
         <div>
           <div class="eyebrow">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>零玩家干预 · 纯 AI 独立人格社会演化实验</span>
+            <span>v1.0.0 单机版已发布 · Windows &amp; macOS 开箱即玩</span>
           </div>
           <h1>
             当重大灾难降临，<br>
             <span class="highlight">50 位独立 AI 灵魂</span>如何活到最后？
           </h1>
           <p class="hero-lead">
-            <strong>3D AI Disaster Sandbox</strong> 是一款融合 <strong>纯 C# 毫秒级物理模拟内核</strong>、<strong>单人真 SSE 流式本地/云端多模态大模型</strong> 与 <strong>Godot 4 (.NET) 3D 城市场景</strong> 的开源社会灾难沙盒。没有预设脚本，没有玩家干预——自建防空洞、四向突围、抱团推举 KOL、抢粮或施救、甚至灾前联手化解危机，全部由 AI 自主推理演化。
+            <strong>3D AI Disaster Sandbox</strong> 是一款融合 <strong>纯 C# 毫秒级物理模拟内核</strong>、<strong>单人真 SSE 流式本地/云端多模态大模型</strong> 与 <strong>Godot 4 (.NET) 3D 城市场景</strong> 的开源社会灾难沙盒。无需安装开发引擎，直接下载 Windows / macOS 独立单机版即可观察 AI 自主自建防空洞、四向突围、推举 KOL、施救抢粮与灾前联手解谜。
           </p>
           <div class="hero-ctas">
-            <a class="btn btn-primary" href="#quickstart">
-              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-              <span>立即克隆运行</span>
+            <a class="btn btn-primary" href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>前往 GitHub 下载单机版</span>
+            </a>
+            <a class="btn btn-secondary" href="#download">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+              <span>选择 Win / Mac 压缩包</span>
             </a>
             <a class="btn btn-secondary" href="#gallery">
               <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>
               <span>浏览实机画面</span>
-            </a>
-            <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">
-              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-              <span>前往 GitHub</span>
             </a>
           </div>
 
@@ -1525,6 +1694,137 @@
             </div>
           </div>
         </aside>
+      </div>
+    </section>
+
+    <!-- 单机版下载中心（GitHub Releases 直达） -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>STANDALONE RELEASES · v1.0.0</span>
+          </span>
+          <h2>开箱即玩：Windows &amp; macOS 独立单机版</h2>
+          <p>免安装 Godot 引擎与 .NET SDK，全部二进制包由 GitHub Actions 自动通过 81 项单测后公开构建并托管于 GitHub Releases，支持一键直下或前往发布页核对校验值。</p>
+        </div>
+
+        <div class="download-grid">
+          <!-- Windows 卡片 -->
+          <article class="download-card">
+            <div class="download-card-head">
+              <div class="download-platform">
+                <div class="feature-icon fi-cyan" aria-hidden="true" style="margin-bottom:0">
+                  <svg class="icon icon-lg" viewBox="0 0 24 24">
+                    <rect x="3" y="3" width="8" height="8" rx="1"/>
+                    <rect x="13" y="3" width="8" height="8" rx="1"/>
+                    <rect x="3" y="13" width="8" height="8" rx="1"/>
+                    <rect x="13" y="13" width="8" height="8" rx="1"/>
+                  </svg>
+                </div>
+                <div>
+                  <h3>Windows 独立单机版</h3>
+                  <div class="download-meta tabular">v1.0.0 · x64 · 74.09 MB</div>
+                </div>
+              </div>
+              <span class="download-badge">Win 10 / 11</span>
+            </div>
+
+            <p class="download-desc">
+              绿色免安装压缩包，内含独立可执行程序与全套运行时。解压后即可立即进入 3D 城市观察台，无需配置开发环境。
+            </p>
+
+            <ul class="feature-points">
+              <li>双击 <span class="inline-code">DisasterSandbox.exe</span> 或离线批处理即刻试玩</li>
+              <li>内置本地大模型（Ollama / llama-server）与云端 API <span class="inline-code">.bat</span> 零隐私模板</li>
+              <li>跨轮资料馆与老兵传承数据保存在本地程序目录，方便随时备份</li>
+            </ul>
+
+            <div class="download-tip">
+              <strong>快速启动建议：</strong>没有配置大模型也可先运行包内 <span class="inline-code">仅离线演示启动.bat</span> 体验全 3D 沙盒，再随时接入本机 8K 本地大模型享受 0 成本独立 AI 演化。
+            </div>
+
+            <div class="download-actions">
+              <a class="btn btn-primary" href="https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-Windows-x64.zip" rel="noopener noreferrer">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>直下 Windows (.zip)</span>
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                <span>GitHub 下载页</span>
+              </a>
+            </div>
+          </article>
+
+          <!-- macOS 卡片 -->
+          <article class="download-card">
+            <div class="download-card-head">
+              <div class="download-platform">
+                <div class="feature-icon fi-emerald" aria-hidden="true" style="margin-bottom:0">
+                  <svg class="icon icon-lg" viewBox="0 0 24 24">
+                    <rect x="3" y="4" width="18" height="12" rx="2"/>
+                    <path d="M2 20h20"/>
+                    <path d="M9 10l2 2 4-4"/>
+                  </svg>
+                </div>
+                <div>
+                  <h3>macOS 通用单机版</h3>
+                  <div class="download-meta tabular">v1.0.0 · Universal · 124.43 MB</div>
+                </div>
+              </div>
+              <span class="download-badge badge-mac">M1–M4 + Intel</span>
+            </div>
+
+            <p class="download-desc">
+              原生 Universal 双架构 <span class="inline-code">.app</span> 应用包，同时支持 Apple Silicon（M1/M2/M3/M4）与 Intel Mac，已适配中文系统字体回退与标准用户存档目录。
+            </p>
+
+            <ul class="feature-points">
+              <li>内置 <span class="inline-code">.command</span> 双击启动脚本，支持本机 Ollama 与云端 API</li>
+              <li>抗灾资料馆与老兵传承自动写入 <span class="inline-code">~/Library/Application Support/</span></li>
+            </ul>
+
+            <div class="code-wrap">
+              <div class="code-head">
+                <span>macOS 首次运行（解除未公证隔离提示）</span>
+                <button type="button" class="copy-btn" data-copy-target="code-macos-xattr">复制命令</button>
+              </div>
+              <pre id="code-macos-xattr">xattr -dr com.apple.quarantine DisasterSandbox.app</pre>
+            </div>
+
+            <div class="download-actions">
+              <a class="btn btn-primary" href="https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-macOS-Universal.zip" rel="noopener noreferrer">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>直下 macOS (.zip)</span>
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                <span>GitHub 下载页</span>
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <!-- 底部 GitHub Releases 通栏 -->
+        <div class="release-banner">
+          <div class="release-banner-info">
+            <span class="release-banner-icon" aria-hidden="true">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            </span>
+            <div>
+              <p><strong>透明开源构建与完整性校验：</strong>所有发布包均由 GitHub Actions 从公开源码自动打包，未混入任何私钥或用户数据；查看历史版本、更新日志或核对哈希请前往 GitHub Releases。</p>
+            </div>
+          </div>
+          <div class="release-banner-links">
+            <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+              <span>全部 Releases 版本</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">
+              <span>SHA-256 校验文件</span>
+            </a>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1826,10 +2126,10 @@
         <div class="section-head">
           <span class="section-kicker">
             <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-            <span>QUICK START & CLOUDFLARE PAGES</span>
+            <span>DEVELOPER GUIDE &amp; CLOUDFLARE PAGES</span>
           </span>
-          <h2>三分钟启动沙盒，或一键上线本单文件官网</h2>
-          <p>仓库仅托管纯源码、Shader 与截图，不含密钥与第三方大型资产包；未装皮肤包自动使用程序化低模兜底启动。</p>
+          <h2>开发者源码编译运行，或部署本单文件官网</h2>
+          <p>只想直接试玩请前往上方 <a href="#download" style="color:var(--accent-cyan-fg)">单机版下载中心</a>；若要二次开发、跑千人压测或自行托管官网，请按下方指南操作。</p>
         </div>
 
         <div class="guide-tabs" role="tablist" aria-label="上手与部署指南分类">
@@ -1934,6 +2234,7 @@ $env:LLM_LOCAL_TIMEOUT_MS = "90000"
         <strong>3D AI Disaster Sandbox</strong> · MIT Open Source License · 基于 Godot Engine 4 (.NET) 与 Kenney CC0 资产体系构建
       </div>
       <div class="footer-links">
+        <a href="https://github.com/voodooq/DisasterSandbox/releases/latest" target="_blank" rel="noopener noreferrer">单机版下载 (Releases)</a>
         <a href="https://github.com/voodooq/DisasterSandbox" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
         <a href="https://github.com/voodooq/DisasterSandbox/blob/main/README.md" target="_blank" rel="noopener noreferrer">完整文档</a>
         <a href="https://github.com/voodooq/DisasterSandbox/issues" target="_blank" rel="noopener noreferrer">反馈与讨论</a>

@@ -1,14 +1,26 @@
 # 3D AI Disaster Sandbox（3D 全员独立 AI 人格灾难演化沙盒）
 
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
+[![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
 [![Tests](https://img.shields.io/badge/xUnit-81%2F81_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
 > **🌐 在线官网：[https://disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)**（亦可访问 [disaster-sandbox.pages.dev](https://disaster-sandbox.pages.dev)）
+>
+> **📦 独立单机版下载（免装 Godot / .NET）：[前往 GitHub Releases 最新下载页](https://github.com/voodooq/DisasterSandbox/releases/latest)**
 
 一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。50 位独立 AI 灵魂在无限随机灾难中**零玩家干预、全凭自主推理求生**：自建防空洞、四向逃离灾区、交互推举 KOL 或单打独斗、互助施救或抢夺、灾前联手解谜、跨轮传承老兵记忆。
+
+### 🚀 独立单机版开箱下载（推荐普通玩家）
+
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（由 GitHub Actions 自动通过全部 81 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+
+| 平台 | 架构支持 | 当前版本直链 | 开箱说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.0.0-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-Windows-x64.zip)（74.09 MB） | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.0.0-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.0.0/DisasterSandbox-v1.0.0-macOS-Universal.zip)（124.43 MB） | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
 
 > **开源仓库精简声明**：本仓库**仅包含纯开发源代码、Shader、单文件官网、实机界面截图与基础配置**，不包含任何 API Key、本机运行环境、运行期演化存档或第三方 3D 模型皮肤包。即使不下载任何皮肤包，项目也会自动启用内置程序化低模兜底正常启动；如需更精美的 Low-Poly 视觉表现，可按下方指引自行免费下载 CC0 皮肤包放入对应目录即可自动生效。
 >
@@ -98,6 +110,8 @@ DisasterSandbox/
 ├── Core.Simulation.Tests/             # xUnit 自动化单元测试（81/81 全量通过）
 ├── ConfigData/                        # 灾难与世界预设 JSON 数据
 ├── docs/                              # 单文件官网 index.html（Cloudflare Pages）与实机截图
+├── release-assets/                    # Windows / macOS 独立单机版零隐私启动脚本与说明模板
+├── .github/workflows/release.yml      # GitHub Actions 自动化单测与双端单机版打包发布流水线
 └── Engine.Presentation/               # Godot 4 (.NET) 3D 表现层、GPU Shader 与零重叠战术 HUD
     ├── Scenes/MainSandbox.tscn        # 3D 主场景
     ├── Scripts/                       # 主编排器、鼠标相机、男女分池人群/防空洞渲染、电影级 VFX 与气泡池
