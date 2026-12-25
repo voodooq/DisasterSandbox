@@ -218,6 +218,70 @@ public sealed class CrisisResolutionFixesTests
         {
             Assert.DoesNotContain(freshPlan.InitialClues, c => c.ClueText.Contains(step.SecretMethodSummary, StringComparison.Ordinal));
         }
+
+        // 9. 社会分工防碰壁校验：当剩余可评估步处于冷却或卡 60% 等实体工具时，空手非专业市民被拦截避免刷屏碰壁，专业持工具人员放行
+        var divPlan = BuildThreeStepNanoPlan();
+        divPlan.Steps[0].IsSolved = true;
+        divPlan.Steps[0].ProgressPercent = 100;
+        divPlan.Steps[1].ProgressPercent = 60;
+        divPlan.Steps[1].LastProgressSimHour = 1.0f;
+
+        var courier = new NPCAgent { Id = 10, Name = "程雅婷", Occupation = "外卖骑手" };
+        var specialistWithTool = new NPCAgent
+        {
+            Id = 11, Name = "郑磊", Occupation = "急诊科医生",
+            EquippedTool = new CraftedTool { Name = "生化采样监测仪", MedicalProtection = 0.8f }
+        };
+
+        // 冷却期内（simHour = 2.0h < 1.0 + 2.2h）：所有人均应等待冷却不重复提交
+        Assert.True(divPlan.ShouldSkipRedundantAttempt(courier, currentSimHour: 2.0f, cityToolCount: 0, qualifiedKolCount: 0, out string coolReason));
+        Assert.Contains("冷却", coolReason);
+        Assert.True(divPlan.ShouldSkipRedundantAttempt(specialistWithTool, currentSimHour: 2.0f, cityToolCount: 1, qualifiedKolCount: 0, out _));
+
+        // 冷却结束后（simHour = 5.0h）但全城 0 工具：空手外卖骑手被挡（等待专业道具），持工具专家放行推进！
+        Assert.True(divPlan.ShouldSkipRedundantAttempt(courier, currentSimHour: 5.0f, cityToolCount: 0, qualifiedKolCount: 0, out string waitToolReason));
+        Assert.Contains("工具", waitToolReason);
+        Assert.False(divPlan.ShouldSkipRedundantAttempt(specialistWithTool, currentSimHour: 5.0f, cityToolCount: 1, qualifiedKolCount: 0, out _));
+
+        // 10. 需 KOL 统一领导步骤（最终步/外交步）校验：无达标 KOL 或单打独斗散客严格止步 50%，正式 KOL(>=2追随者)带队方可突破！
+        var kolCfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 4111, maxKols: 5);
+        var kolEngine = new SimulationEngine(kolCfg, new IDisasterModule[] { new FireDisasterModule() });
+        var kolPlan = BuildThreeStepNanoPlan();
+        kolEngine.InstallCrisisPlan(kolPlan);
+        kolPlan.Steps[0].IsSolved = true; kolPlan.Steps[0].ProgressPercent = 100;
+        kolPlan.Steps[1].IsSolved = true; kolPlan.Steps[1].ProgressPercent = 100;
+
+        var loneWolf = kolEngine.Agents[0];
+        loneWolf.EquippedTool = new CraftedTool { Name = "干扰发射器", BlastShielding = 0.8f };
+        var leader = kolEngine.Agents[1];
+        var member = kolEngine.Agents[2];
+
+        // 全城 0 达标 KOL 时，单干散客推最终步最高止步 50%（先推到 35%，再过冷却推被卡在 50%）
+        kolEngine.ApplyCrisisAttemptEvaluation(loneWolf, "独自尝试全城同步广播", new CrisisEvaluationResult(true, true, 100, "初探", null, 3));
+        Assert.Equal(35, kolPlan.Steps[2].ProgressPercent);
+        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
+        kolEngine.ApplyCrisisAttemptEvaluation(member, "另一散客尝试同步广播", new CrisisEvaluationResult(true, true, 100, "散客续推", null, 3));
+        Assert.Equal(50, kolPlan.Steps[2].ProgressPercent);
+        Assert.Contains("正式KOL", kolPlan.AttemptHistory[0].Feedback);
+
+        // 此时 ShouldSkipRedundantAttempt 拦截无达标 KOL 的继续碰壁
+        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
+        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 0, out string kolWait, kolEngine.Agents));
+        Assert.Contains("KOL", kolWait);
+
+        // 一旦全城诞生达标 KOL（率领 >=2 名真实追随者）：单干散客仍被拒之门外，而达标 KOL 本人及其阵营成员可顺利突破 50% 推进至启动部署！
+        leader.IsKol = true;
+        member.FollowingKolId = leader.Id;
+        kolEngine.Agents[3].FollowingKolId = leader.Id;
+        leader.FollowerCount = 2;
+        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 1, out _, kolEngine.Agents));
+        Assert.False(kolPlan.ShouldSkipRedundantAttempt(leader, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 1, out _, kolEngine.Agents));
+
+        kolEngine.ApplyCrisisAttemptEvaluation(leader, "KOL 统一指挥全城阵营同步启动干扰覆盖", new CrisisEvaluationResult(true, true, 100, "领袖统筹大步推进", null, 3));
+        Assert.Equal(85, kolPlan.Steps[2].ProgressPercent);
+        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
+        kolEngine.ApplyCrisisAttemptEvaluation(member, "阵营成员协同完成最终同步启动", new CrisisEvaluationResult(true, true, 100, "协同启动部署", null, 3));
+        Assert.True(kolPlan.FinalDeploymentActive);
     }
 
     [Fact]
@@ -238,7 +302,10 @@ public sealed class CrisisResolutionFixesTests
         var a2 = engine.Agents[2];
         a0.EquippedTool = new CraftedTool { Name = "应急干扰装置", BlastShielding = 0.7f };
         a0.IsKol = true;
-        // 每步经 3 轮跨人接力验证（含 >=2.2h 硬核验间隔 + 实体工具与组织支撑）攻克
+        a0.FollowerCount = 3;
+        a1.FollowingKolId = a0.Id;
+        a2.FollowingKolId = a0.Id;
+        // 每步经 3 轮跨人接力验证（含 >=2.2h 硬核验间隔 + 实体工具与达标 KOL 团队统领）攻克
         for (int stepIdx = 1; stepIdx <= 3; stepIdx++)
         {
             engine.ApplyCrisisAttemptEvaluation(a0, $"推进第{stepIdx}步-1", new CrisisEvaluationResult(true, true, 100, "推进1", null, stepIdx));
@@ -297,19 +364,23 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(CrisisComplexityTier.Tier1_LocalAnomaly, s1.Tier);
         Assert.Equal(3, s1.StepCount);
         Assert.Equal(8, s1.InitialClueCount);
+        Assert.Equal(1.2f, s1.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier2_RegionalCrisis, s2.Tier);
         Assert.Equal(4, s2.StepCount);
         Assert.Equal(12, s2.InitialClueCount);
+        Assert.Equal(1.3f, s2.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3.Tier);
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3Comp.Tier);
         Assert.Equal(5, s3.StepCount);
         Assert.Equal(15, s3.InitialClueCount);
+        Assert.Equal(1.4f, s3.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier4_Apocalypse, s4.Tier);
         Assert.Equal(6, s4.StepCount);
         Assert.Equal(18, s4.InitialClueCount);
+        Assert.Equal(1.5f, s4.StepCooldownHours, precision: 2);
 
         // 2. 验证 EnsureSpecCompliance 自动对齐步骤数与含噪点线索数
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4106, maxKols: 5);

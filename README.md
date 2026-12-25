@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-113%2F113_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-114%2F114_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -11,16 +11,16 @@
 >
 > **📦 独立单机版下载（免装 Godot / .NET）：[前往 GitHub Releases 最新下载页](https://github.com/voodooq/DisasterSandbox/releases/latest)**
 
-一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。50 位独立 AI 灵魂在无限随机灾难中**零玩家干预、全凭自主推理求生**：自建防空洞、四向逃离灾区、交互推举 KOL 或单打独斗、互助施救或抢夺、灾前联手解谜、跨轮传承老兵记忆。
+一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。50 位独立 AI 灵魂在无限随机灾难中**零玩家干预、全凭自主推理求生**：自建防空洞、专业分工与 KOL 领队灾前解谜、终局一筹莫展时全民民主投票争夺 8 座应急直升机席位、互助施救或抢夺、末日物理留痕与跨世代废墟考古。
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
-不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney CC0 3D 皮肤资产，开箱即享与实机截图一致的高质感画面；由 GitHub Actions 自动通过全部 113 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney CC0 3D 皮肤资产，开箱即享与实机截图一致的高质感画面；由 GitHub Actions 自动通过全部 114 项单测后构建，附 `SHA256SUMS.txt` 校验）：
 
-| 平台 | 架构支持 | 当前版本直链（v1.2.2） | 开箱说明 |
+| 平台 | 架构支持 | 当前版本直链（v1.2.3） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.2-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.2/DisasterSandbox-v1.2.2-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
-| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.2-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.2/DisasterSandbox-v1.2.2-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.3-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.3/DisasterSandbox-v1.2.3-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.3-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.3/DisasterSandbox-v1.2.3-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
 
 > **开源仓库精简与皮肤声明**：本仓库包含完整源码、Shader、单文件官网、实机截图以及**精简内置的 Kenney CC0 1.0 Public Domain 3D 皮肤资产（仅 7.1 MB，涵盖人物 / 载具 / 商业建筑 / 郊区民房 / 树木 / 模块化正交道路与市政设施）**，不包含任何 API Key、本机运行环境或运行期演化存档。无论是克隆源码还是下载单机 Release 包，开箱即可直接看到完整高质感 Low-Poly 3D 城市画面！
 >
@@ -46,7 +46,7 @@
 ![完整战术观测 HUD 双栏与全城实时动态广场](docs/screenshots/03_live_hud_and_crisis_judge.jpg)
 
 ### 4. 按灾难烈度动态分级的 4 档「灾前隐藏危机线索与自主破解进度」
-> 系统根据本局原创灾难的覆盖率与杀伤维度自动生成 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含噪点零散线索，严禁剧透解法）；配合单次推进封顶、`1.2h` 物理核验冷却与多人协作收口门槛，呈现紧张真实的灾前联手破局与跨代考古演化。
+> 系统根据本局原创灾难的覆盖率与杀伤维度自动生成 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含噪点零散线索，严禁剧透解法）；配合专业工具分工、KOL 统一领队门槛、`1.2h ~ 1.5h` 物理核验冷却与多人协作收口机制，呈现紧张真实的灾前联手破局与终局 8 座船票公决。
 
 ![灾前隐藏危机线索与 AI 自主破解进度面板](docs/screenshots/04_crisis_clues_panel.jpg)
 
@@ -59,10 +59,10 @@
 - **1 人 1 次 · 真 SSE 流式思考（`stream: true`）**：彻底告别批量调用与同帧集体刷屏——每次只调用 1 位独立 AI 灵魂，3D 头顶气泡、右侧透视面板与底部「⚡ 实时流式思考栏」同步逐字浮现；支持本地单模型（如 `Qwen4-35B-A3B` / `llama-server` / Ollama，实测 8K 上下文稳守零溢出）与云端 OpenAI/Gemini 兼容 API；
 - **完全自主行走路线与空间决策（`movePlan`）**：AI 拥有真实城市坐标、五方位实时灾情侦察（`sectorHazard`）与周边同行位置感知，可自由决定去找某位专家面对面沟通（`goto_npc`）、前往任意自由坐标（`goto_point`）、多向逃离或选择地标（`goto_landmark`）并自定路线风格（`road_orderly` 循路 / `shortcut_offroad` 抄近道 / `detour_safe` 安全绕行）。
 
-### 2. 灵活多元求生：自建防空洞 × 四向逃离灾难地 × 粮草工具硬约束
-- **打破「死磕地图角落」的单一套路**：系统实时监测 **北 / 南 / 东 / 西 / 中** 五方位灾情并向 AI 开放地图四向边界出口（北山通道、南城高速、东郊公路、西郊乡道）与全城任意可行地段的建造权；
-- **自建物理防空洞与抗灾庇护所（`BuiltShelter`）**：AI 可消耗真实物资/公粮或工具耐久，自发建造 4 类专长掩体——**加固防空洞（抗爆防冲击）**、**密闭防毒舱（抗毒雾瘟疫）**、**抗寒隔热营（抗极温省粮）**、**防火防尸堡（防火阻尸）**，支持自由命名、多人共享、协作加固与建立掩体公共粮仓；3D 场景实时渲染半埋装甲穹顶、庇护范围光圈与耐久状态灯（承受强灾真实磨损，无人维护会被打穿坍塌，断粮同样会饿死！）；
-- **四向边界逃离受灾城市**：抵达任意未受重灾封锁的边界出口且携带 **≥ 1.2 天长途口粮**（持机动工具降至 0.85 天）或乘坐有油逃生车辆，即可彻底逃离灾难地，不再被迫滞留城内。
+### 2. 灵活多元求生：自建防空洞 × 城郊 8 座应急直升机停机坪 × 终局全民民主投票
+- **打破「死磕地图角落」与「贴边白嫖逃生」**：取消四边边界免费自动脱离，全城仅在东南郊区设有一处 **8 座固定应急直升机停机坪（每局 1 架次）**，必须多人协作增量加油至 100% 且检修就绪、满足满员 `8/8` 或临爆 `<= 4h` 才会启动 `1.2h` 引擎预热起飞；
+- **一筹莫展时启动「8 座船票全民民主投票」**：当倒计时逼近最后关头（`<= 8.0h` 仍未化解危机）或进入灾爆期时，自动激活全民公决——50 位独立 AI 依据各自人格自由推举少年、整备/施救功臣、专业人才、火种携带者或自荐竞争 8 个稀缺席位；常规登机阶段严格为公选 Top-8 预留席位，起飞预热最后 `0.45h` 或遇险时开放现场递补防空飞（且支持带出留城者的托付遗物 `entrusted_note` 完整入馆）；
+- **自建物理防空洞与抗灾庇护所（`BuiltShelter`）**：AI 可消耗真实物资/公粮或工具耐久，自发建造 4 类专长掩体——**加固防空洞（抗爆防冲击）**、**密闭防毒舱（抗毒雾瘟疫）**、**抗寒隔热营（抗极温省粮）**、**防火防尸堡（防火阻尸）**，支持自由命名、多人共享、协作加固与建立掩体公共粮仓；3D 场景实时渲染半埋装甲穹顶、庇护范围光圈与耐久状态灯（承受强灾真实磨损，无人维护会被打穿坍塌，断粮同样会饿死！）。
 
 ### 3. 人口学认知抗性分化 × 5 类伤病困境与人性互助
 - **年龄、性别与体型真实分化**：全城 NPC 覆盖 **少年（12–17岁）/ 青年（18–34岁）/ 中年（35–54岁）/ 长者（55–76岁）** 四代、均衡男女比例与 **纤瘦 / 匀称 / 健壮 / 敦实** 4 种体型，姓名与职业自然贴合（并精准映射至 3D 男女分池模型与身高肩宽缩放）；
@@ -73,7 +73,7 @@
 ### 4. 22 类全谱系 AI 动态灾难 × 电影级 3D 演出 × 4 档动态危机解谜
 - **全谱系 AI 自由原创随机灾难（零固定剧本）**：覆盖 **火山爆发、大地震、超级海啸、特大洪水、暴风雪与极寒、极端酷热干旱、全城大饥荒缺粮、瘟疫与变异病毒、丧尸围城、外星舰队入侵、国家全面战争轰炸、核弹袭击与核辐射尘、超级龙卷风、太阳风暴 EMP、近地陨石雨与化工/孢子异变** 等 22 类物理联动灾变，叠加 7 种动态覆盖形态、30%–100% 随机覆盖范围与 35% 概率双灾复合；
 - **电影级 3D 灾害演出**：内置体积翻滚云海 Shader、全场景天空日光空气雾演进、1,100 枚 3D 天气降水流、320m 高空斜坠陨石弹道、240m 锯齿分支闪电、175m 弯曲旋转龙卷风漏斗柱与距离衰减震屏；
-- **按灾难物理烈度动态分级的 4 档「灾前危机解谜」与物理执行摩擦**：依据灾难覆盖率、多维伤害与是否双灾复合自动映射 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含待证伪噪点线索），开放前序维度并行推进、单次进度封顶强制多轮接力验证，并在最终执行步引入真实物理部署倒计时（`1.5h–3.5h`；若未赶在灾爆前完工，已完成进度仍会按比例真实削弱初始灾场最高 `35%`）；
+- **按灾难物理烈度动态分级的 4 档「灾前危机解谜」、社会分工与 KOL 领队硬门槛**：依据灾难覆盖率、多维伤害与是否双灾复合自动映射 **Ⅰ~Ⅳ 级**（`3~6` 步、`8~18` 条含待证伪噪点线索），引入 **`1.2h ~ 1.5h` 物理核验冷却**、**60% 实体专业工具门槛**、**50% 正式 KOL 统一领队门槛**（外交与全城协同部署必须由真正凝聚追随者的 KOL 统领推进，普通市民智能分工避碰壁）与 **75% 双人协作收口**，最终执行步需经历真实物理部署倒计时（`1.5h–3.5h`；未完工仍按比例真实削弱初始灾场最高 `35%`）；
 - **载具 vs 行人真实博弈**：汽车速度快、可避火绕路并撞开丧尸，但耗汽油（没油抛锚全员下车）、易堵死且易在火海/炮火下油箱殉爆；行人平时循人行道秩序行进，近身遇险可灵活跨空地切往安全道路。
 
 ### 5. 按需局部多模态看图、交互共决 KOL 与开放式自由造物
@@ -107,7 +107,7 @@ DisasterSandbox/
 │   └── World/                         # 有机弯曲城市路网、多地形高度场与自建防空洞/庇护所
 ├── Core.LLMBridge/                    # 纯 C# (.NET 8) 单人 SSE 流式双轨 LLM 客户端与 TriggerGate
 ├── Sandbox.HeadlessRunner/            # 控制台无头演示、Benchmark 与蒙特卡洛压测器
-├── Core.Simulation.Tests/             # xUnit 自动化单元测试（113/113 全量通过）
+├── Core.Simulation.Tests/             # xUnit 自动化单元测试（114/114 全量通过）
 ├── ConfigData/                        # 灾难与世界预设 JSON 数据
 ├── docs/                              # 单文件官网 index.html（Cloudflare Pages）与实机截图
 ├── release-assets/                    # Windows / macOS 独立单机版零隐私启动脚本与说明模板

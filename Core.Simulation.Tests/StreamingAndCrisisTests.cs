@@ -209,6 +209,9 @@ public sealed class StreamingAndCrisisTests
         var h2 = engine.Agents[2];
         h0.EquippedTool = new CraftedTool { Name = "民用中立应答器", MobilityUtility = 0.8f };
         h0.IsKol = true;
+        h0.FollowerCount = 3;
+        h1.FollowingKolId = h0.Id;
+        h2.FollowingKolId = h0.Id;
         for (int s = 0; s < plan.Steps.Count; s++)
         {
             // 受单次进度上限(35%)、2.2h 硬核验冷却与实体工具/协作门槛约束，每步经 3 轮跨人接力验证推至 100%

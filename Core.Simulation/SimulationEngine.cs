@@ -388,7 +388,7 @@ public sealed class SimulationEngine
             ? Math.Min(Math.Max(rawDelta, eval.StepCompleted ? singleCap : 0), singleCap)
             : 0;
 
-        float cooldownHours = MathF.Max(1.5f, CrisisPlan.DifficultySpec.StepCooldownHours);
+        float cooldownHours = MathF.Max(1.0f, CrisisPlan.DifficultySpec.StepCooldownHours);
         string frictionNote = string.Empty;
         if (delta > 0 && step.ProgressPercent > 0)
         {
@@ -423,42 +423,42 @@ public sealed class SimulationEngine
         {
             int projectedProgress = Math.Min(100, step.ProgressPercent + delta);
 
-            // 物理执行摩擦 1B：标明需要工具/研发的步骤，若全城尚未自制任何抗灾工具/装备且提交者空手，理论推演最高止步 60%！
+            // 物理执行摩擦 1B：检查实体工具与「需 KOL 统一领导」硬门槛（外交步 / 最终全城同步执行步绝不能靠散兵游勇单打独斗完成！）
             int cityActiveTools = 0;
-            int activeKolCount = 0;
             for (int i = 0; i < Agents.Count; i++)
-            {
-                var ag = Agents[i];
-                if (!ag.IsAlive) continue;
-                if (ag.EquippedTool != null) cityActiveTools++;
-                if (ag.IsKol) activeKolCount++;
-            }
+                if (Agents[i].IsAlive && Agents[i].EquippedTool != null)
+                    cityActiveTools++;
 
+            int qualifiedKolCount = CrisisSolutionPlan.CountQualifiedKols(Agents);
+            bool requiresKolLead = CrisisPlan.RequiresKolLeadership(step);
+            bool actorHasKolTeam = CrisisSolutionPlan.HasQualifiedKolBacking(actor, Agents);
+
+            bool needsKolLeadership = requiresKolLead
+                && projectedProgress > 50
+                && (qualifiedKolCount == 0 || !actorHasKolTeam);
             bool needsPhysicalTool = (step.RequiresToolOrResearch || isFinalExecStep)
                 && projectedProgress > 60
                 && actor.EquippedTool == null
                 && cityActiveTools == 0;
-            bool needsFinalOrg = isFinalExecStep
-                && projectedProgress > 60
-                && activeKolCount == 0
-                && step.ContributorNpcIds.Count < 2;
 
             // 物理执行摩擦 1C：标明需要多人协作的步骤，单靠 1 位市民无法独自收口（须至少 2 位不同市民参与接力验证方可越过 75% 突破线）
             bool wouldNeedSecondPartner = step.RequiresCollaboration
                 && projectedProgress > 75
                 && !step.ContributorNpcIds.Any(cid => cid != actor.Id);
 
-            if (needsPhysicalTool)
+            if (needsKolLeadership)
+            {
+                projectedProgress = Math.Max(step.ProgressPercent, 50);
+                delta = projectedProgress - step.ProgressPercent;
+                frictionNote = qualifiedKolCount == 0
+                    ? "（该阶段须由正式KOL率领至少2名追随者统一指挥完成，当前全城尚无达标KOL，最高止步50%）"
+                    : "（该阶段须由达标KOL或其阵营成员统一协同完成，单打独斗无法独立突破50%）";
+            }
+            else if (needsPhysicalTool)
             {
                 projectedProgress = Math.Max(step.ProgressPercent, 60);
                 delta = projectedProgress - step.ProgressPercent;
                 frictionNote = "（理论方向已明但全城尚无实体自制工具/阻断装备支撑，最高止步60%，需先动手造物）";
-            }
-            else if (needsFinalOrg)
-            {
-                projectedProgress = Math.Max(step.ProgressPercent, 60);
-                delta = projectedProgress - step.ProgressPercent;
-                frictionNote = "（全城同步执行须有KOL统筹或至少3位不同市民协同接力，最高止步60%）";
             }
             else if (wouldNeedSecondPartner)
             {
@@ -2325,7 +2325,20 @@ public sealed class SimulationEngine
     {
         if (!Helipad.IsOperational) return;
 
-        // 1. 清理舱内已意外阵亡的乘客
+        // 0. 最后时刻一筹莫展时，自动开启「8 座应急直升机全民投票」：
+        //    当倒计时 <= 8.0h 且危机尚未化解/未进入部署（或已进入灾爆期），全城 50 位独立 AI 开始自主投票决定让哪 8 人乘机逃生！
+        bool crisisUnresolvedLate = RemainingCountdownHours <= EvacuationHelipad.SeatVotingCountdownThresholdHours
+            && (CrisisPlan == null || (!CrisisPlan.IsFullySolved && !CrisisPlan.FinalDeploymentActive));
+        if (!Helipad.SeatVotingActive && crisisUnresolvedLate)
+        {
+            Helipad.SeatVotingActive = true;
+            string voteNotice = $"🗳️ 末日方舟投票开启：最后时刻逼近且危局未解！城郊停机坪仅有 {Helipad.Capacity} 个直升机座位，全城开始自主投票决定让谁乘机活下去！";
+            RecordTimelineStep("船票投票", voteNotice);
+            PushWorldFeedEvent(WorldFeedKind.Milestone, "salute_rally", voteNotice, -1, Helipad.X, Helipad.Z);
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, voteNotice, Helipad.X, Helipad.Z));
+        }
+
+        // 1. 清理舱内已意外阵亡的乘客并刷新 Top-8 当选名单（剔除遇难者）
         for (int b = Helipad.BoardedNpcIds.Count - 1; b >= 0; b--)
         {
             int bid = Helipad.BoardedNpcIds[b];
@@ -2335,6 +2348,8 @@ public sealed class SimulationEngine
                 Helipad.BoardedNpcIds.RemoveAt(b);
             }
         }
+        if (Helipad.SeatVotingActive && Helipad.TotalVotesCast > 0)
+            Helipad.RecomputeElectedTop8(Agents);
 
         // 2. 采样停机坪网格实时灾场：重灾/强冲击会中止起飞并损毁机身
         int cellIdx = Grid.ToCellIndex(Helipad.X, Helipad.Z);
@@ -2432,29 +2447,52 @@ public sealed class SimulationEngine
                 }
             }
 
-            // 3B. 主动登机（核载 8 座，需非重伤流血）
+            // 3B. 主动登机（核载 8 座，需非重伤流血；若全民船票投票已生效，优先为公选 Top-8 预留席位，最后 0.45h 预热或周边遇险才允许在坪市民递补防空飞！）
             if (!a.IsBoardedEvacAircraft && !a.IsBleeding && Helipad.BoardedNpcIds.Count < Helipad.Capacity)
             {
-                // 若乘车抵达停机坪，先下车脱离载具
-                if (a.VehicleId is int vid && vid >= 0 && vid < Vehicles.Count)
+                bool allowBoard = true;
+                if (Helipad.HasActiveElectionOrder && !Helipad.IsElectedForSeat(a.Id))
                 {
-                    Vehicles[vid].PassengerIds.Remove(a.Id);
-                    a.VehicleId = null;
-                }
-                a.IsBoardedEvacAircraft = true;
-                a.ShelteredInId = null;
-                a.X = Helipad.X;
-                a.Z = Helipad.Z;
-                a.VelX = 0f;
-                a.VelZ = 0f;
-                Helipad.BoardedNpcIds.Add(a.Id);
+                    int seatsLeft = Helipad.SeatsRemaining;
+                    int unboardedElected = Helipad.CountUnboardedElectedAlive(Agents);
+                    bool lastCallFallback = (Helipad.State == EvacAircraftState.WarmingUp && (Helipad.WarmupRequiredHours - Helipad.WarmupElapsedHours) <= 0.45f)
+                        || localHazard >= 0.18f
+                        || RemainingCountdownHours <= 0.5f;
 
-                a.PushMemory(ElapsedSimHours, $"已登上城郊停机坪应急直升机（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）等待起飞！", 0.96f);
-                PushWorldFeedEvent(
-                    WorldFeedKind.Milestone,
-                    "car_go",
-                    $"🚁 登机就位：{a.Occupation}{a.Name} 登上城郊应急直升机（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）！",
-                    a.Id, Helipad.X, Helipad.Z);
+                    if (!lastCallFallback && seatsLeft <= unboardedElected)
+                    {
+                        allowBoard = false;
+                        if (a.Memories.Count == 0 || !a.Memories[^1].Summary.Contains("公选席位", StringComparison.Ordinal))
+                        {
+                            a.PushMemory(ElapsedSimHours, $"停机坪剩余 {seatsLeft} 座已按全城投票优先留给公选席位当选者，暂在坪外等候或寻找其他出路", 0.85f);
+                        }
+                    }
+                }
+
+                if (allowBoard)
+                {
+                    // 若乘车抵达停机坪，先下车脱离载具
+                    if (a.VehicleId is int vid && vid >= 0 && vid < Vehicles.Count)
+                    {
+                        Vehicles[vid].PassengerIds.Remove(a.Id);
+                        a.VehicleId = null;
+                    }
+                    a.IsBoardedEvacAircraft = true;
+                    a.ShelteredInId = null;
+                    a.X = Helipad.X;
+                    a.Z = Helipad.Z;
+                    a.VelX = 0f;
+                    a.VelZ = 0f;
+                    Helipad.BoardedNpcIds.Add(a.Id);
+
+                    string voteBadge = Helipad.IsElectedForSeat(a.Id) ? $"[🗳️公选{Helipad.GetVotesFor(a.Id)}票]" : string.Empty;
+                    a.PushMemory(ElapsedSimHours, $"已登上城郊停机坪应急直升机{voteBadge}（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）等待起飞！", 0.96f);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Milestone,
+                        "car_go",
+                        $"🚁 登机就位：{a.Occupation}{a.Name}{voteBadge} 登上城郊应急直升机（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）！",
+                        a.Id, Helipad.X, Helipad.Z);
+                }
             }
         }
 
@@ -2549,6 +2587,52 @@ public sealed class SimulationEngine
         RecordTimelineStep("乘机撤离", headline);
         PushWorldFeedEvent(WorldFeedKind.Alliance, "car_go", headline, -1, Helipad.X, Helipad.Z);
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, Helipad.X, Helipad.Z));
+    }
+
+    /// <summary>
+    /// 执行一位独立 AI 在最后时刻对 8 座应急直升机船票的民主投票（100% 由 AI 自主选择推举谁或自荐）
+    /// </summary>
+    public bool ApplyHelipadSeatVote(NPCAgent voter, int nomineeNpcId, string? reason)
+    {
+        if (!Helipad.SeatVotingActive || !Helipad.IsOperational) return false;
+        if (!voter.IsAlive || nomineeNpcId < 0 || nomineeNpcId >= Agents.Count) return false;
+        var nominee = Agents[nomineeNpcId];
+        if (!nominee.IsAlive || nominee.HasEscapedRegion) return false;
+
+        bool prevElected = Helipad.IsElectedForSeat(nomineeNpcId);
+        bool hadVotedSame = Helipad.SeatVotesByVoter.TryGetValue(voter.Id, out int prevNom) && prevNom == nomineeNpcId;
+        if (!Helipad.CastSeatVote(voter.Id, nomineeNpcId, reason, Agents)) return false;
+        if (hadVotedSame) return true;
+
+        int votes = Helipad.GetVotesFor(nomineeNpcId);
+        string shortReason = string.IsNullOrWhiteSpace(reason) ? "经独立权衡作出选择" : (reason.Length > 26 ? reason[..26] : reason.Trim());
+
+        if (voter.Id == nominee.Id)
+        {
+            voter.PushMemory(ElapsedSimHours, $"在 8 座直升机投票中自荐争取席位（现 {votes} 票）", 0.86f);
+            PushWorldFeedEvent(
+                WorldFeedKind.Alliance,
+                "salute_rally",
+                $"🗳️ 船票自荐：{voter.Occupation}{voter.Name}({voter.Age}岁) 投票给自己争取 8 座机位（现{votes}票）—「{shortReason}」",
+                voter.Id, voter.X, voter.Z);
+        }
+        else
+        {
+            voter.PushMemory(ElapsedSimHours, $"将宝贵的 8 座直升机船票投给了 {nominee.Age}岁{nominee.Occupation}{nominee.Name}（现 {votes} 票）", 0.90f);
+            nominee.PushMemory(ElapsedSimHours, $"[获选船票] {voter.Occupation}{voter.Name} 投票推举我登直升机（现 {votes} 票{(Helipad.IsElectedForSeat(nominee.Id) ? "·已入Top8" : "")}）！", 0.94f);
+            PushWorldFeedEvent(
+                WorldFeedKind.Alliance,
+                "medic_heart",
+                $"🗳️ 方舟投票：{voter.Occupation}{voter.Name} 将 8 座船票投给 {nominee.Age}岁{nominee.Occupation}{nominee.Name}（现{votes}票）—「{shortReason}」",
+                voter.Id, voter.X, voter.Z);
+        }
+
+        if (!prevElected && Helipad.IsElectedForSeat(nomineeNpcId) && Helipad.TotalVotesCast <= 12)
+        {
+            RecordTimelineStep("船票推举", $"{nominee.Age}岁{nominee.Occupation}{nominee.Name}获{votes}票进入8座直升机公选名单");
+        }
+
+        return true;
     }
 
     /// <summary>

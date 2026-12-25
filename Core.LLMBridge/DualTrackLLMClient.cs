@@ -116,7 +116,7 @@ public sealed class DualTrackLLMClient : IDisposable
         "多元策略(完全自由)：①灾前交流破局：主动用replyToId与同伴@对话核对线索，综合myClues与publicClues提交crisisAction:{approach(<=32字具体排查/实验/干扰/中和/和谈方案),partnerNpcId}推进破解；②自建防空洞/防毒舱/抗寒营/防火堡(shelterAction)囤粮坚守；③自造对症工具(craftTool，防毒/口罩/呼吸器请填高medical)；④交互共决推举KOL抱团或单打独斗，临危也可前往城郊停机坪(helipad)整备乘机。\n" +
         "严格仅输出单个纯JSON对象。\n" +
         "1)必写:id,monologue(<=24字真实推理),speech(<=20字喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/helipad/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-        "2)可选字段(按user.activeHints按需使用):crisisAction:{approach(<=32字具体破局方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
+        "2)可选字段(按user.activeHints按需使用):crisisAction:{approach(<=32字具体破局方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};voteHeliSeatNpcId(仅最后时刻8座直升机投票开启后使用,填你投票推举登机的市民ID,可投他人或自己);legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
         "格式参考(策略完全自决):{\"id\":5,\"monologue\":\"结合基站谐振与断层线索,找工程师联手排查源头\",\"speech\":\"@老周 气象台捕到次声谐振,快一起核对断层参数!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"replyToId\":3,\"crisisAction\":{\"approach\":\"联合工程师比对气象台次声谐振与断层读数锁定源头\",\"partnerNpcId\":3},\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":3,\"style\":\"shortcut_offroad\",\"reason\":\"找专家会面破局\"}}";
 
     public DualTrackLLMClient(
@@ -532,10 +532,41 @@ public sealed class DualTrackLLMClient : IDisposable
                 hintsSb.Append("遇险可aidAction(beg_help/heal/share_food/rescue/calm);");
             if (hasCrisisCtx)
             {
-                if (npc.KnownClues.Count >= 2)
-                    hintsSb.Append($"灾前窗口:你已掌握{npc.KnownClues.Count}条线索。可与同伴@交流核对、自制对症工具(craftTool)或推举组织者统筹协同；仅当你已有具体可落地的排查/实验/干扰/中和/和谈方案时再填crisisAction(纯避难/分粮/空喊勿填);shareClue仅填灾难物理机理;");
+                bool pauseAttempts = false;
+                bool hasBottleneck = false;
+                bool needsKolLeadership = false;
+                if (crisisBoard != null)
+                {
+                    var pProp = crisisBoard.GetType().GetProperty("pauseCrisisAttempts");
+                    if (pProp?.GetValue(crisisBoard) is bool pb) pauseAttempts = pb;
+                    var kProp = crisisBoard.GetType().GetProperty("needsKolLeadership");
+                    if (kProp?.GetValue(crisisBoard) is bool kb) needsKolLeadership = kb;
+                    var bProp = crisisBoard.GetType().GetProperty("currentBottlenecks");
+                    hasBottleneck = bProp?.GetValue(crisisBoard) != null;
+                }
+
+                bool isSpecialist = CrisisSolutionPlan.IsSpecialistOccupation(npc.Occupation);
+                bool hasTool = npc.EquippedTool != null;
+
+                if (needsKolLeadership && pauseAttempts)
+                {
+                    hintsSb.Append("统一组织提示:关键阶段须由正式KOL(率>=2追随者)带队统一完成，单人推进无效！请勿再填crisisAction碰壁，请立即通过社交交互发起倡议建派(becomeKol+doctrineName+manifesto)或推举/响应加入可靠领袖(endorseNpcId/followKolId)凝聚团队，同时可造工具(craftTool)或建掩体;");
+                }
+                else if (pauseAttempts || (hasBottleneck && !isSpecialist && !hasTool))
+                {
+                    if (isSpecialist && !hasTool)
+                        hintsSb.Append("社会分工提示:当前危机阶段正在冷却或卡在缺特殊工具/装备，请勿重复提交crisisAction碰壁！你是专业人员，优先用craftTool研制对症检测/阻断工具、或推举KOL统筹社区(becomeKol/endorseNpcId)，等装备/冷却就绪后再推进;");
+                    else
+                        hintsSb.Append("社会分工提示:当前危机阶段正等待核验冷却或专业人员备齐特殊装备/KOL带队，请勿再填crisisAction反复碰壁！请把精力放在同等重要的生存与社区事务：囤粮自保、自建/加固防空洞(shelterAction)、推举或加入KOL凝聚队伍(becomeKol/endorseNpcId/followKolId)或互助施救;");
+                }
+                else if (npc.KnownClues.Count >= 2 && (isSpecialist || hasTool || npc.IsKol))
+                {
+                    hintsSb.Append($"灾前窗口:你具备专业/装备或领袖身份且握有{npc.KnownClues.Count}条线索，可与同伴@核对线索、用craftTool研制对症装备、凝聚队伍或提交可落地crisisAction(见currentBottlenecks提示冷却/缺工具/缺KOL则勿碰壁该阶段);");
+                }
                 else
-                    hintsSb.Append("灾前窗口:灾前全城齐心查明根源、造工具并协同执行可化解灾难，也可自保囤粮/建掩体；请多与同伴@交流互通情报、动手造对症工具或推举可靠组织者，切忌线索不足时盲目提交crisisAction;");
+                {
+                    hintsSb.Append("灾前窗口:全城需要合理分工——请积极囤粮自保、自建防空洞、交互推举/加入KOL统筹行动、与同伴@交流线索或用craftTool造防护工具；非专业且空手时切勿盲目提交crisisAction碰壁;");
+                }
             }
             if (hasArchiveCtx)
                 hintsSb.Append("资料馆:有archiveIndex可填studyCaseId去library;有readingCase须写客观studyInsight(禁写私事);有myInsights可teachNpcId;");
@@ -547,6 +578,24 @@ public sealed class DualTrackLLMClient : IDisposable
                     : "KOL可replyToId回应同伴或stepDownKol卸任。");
             if (!string.IsNullOrWhiteSpace(legacyActionHint))
                 hintsSb.Append(legacyActionHint);
+
+            // 若最后时刻一筹莫展已开启「8 座应急直升机全民投票」，通过 user.activeHints 动态注入投票权（绝不影响静态前缀缓存！）
+            if (spatialContext != null)
+            {
+                var ehObj = spatialContext.GetType().GetProperty("evacHub")?.GetValue(spatialContext);
+                if (ehObj != null)
+                {
+                    var vaVal = ehObj.GetType().GetProperty("votingActive")?.GetValue(ehObj);
+                    if (vaVal is true)
+                    {
+                        var electedVal = ehObj.GetType().GetProperty("amIElected")?.GetValue(ehObj);
+                        bool amElected = electedVal is true;
+                        hintsSb.Append(amElected
+                            ? "【最后时刻·8座直升机投票】危局难解、仅8座！你已获全城投票入选Top8！可填voteHeliSeatNpcId继续推举同伴并前往helipad协助整备登机(或大度让座将机会留给他人)；"
+                            : "【最后时刻·8座直升机投票】大家一筹莫展、城郊停机坪仅有8个座位！请按你的人格填voteHeliSeatNpcId投票决定让哪位市民乘机离开(参考evacHub.notableCandidates/electedTop8，可保少年/专家/救人功臣/火种携带者，也可自私投自己)；未入选者可建掩体/北山避难或去helipad帮忙加油/托付手记(entrusted_note)！");
+                    }
+                }
+            }
 
             string userTextJson = JsonSerializer.Serialize(new
             {
@@ -1728,6 +1777,10 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
+            int? voteHeliSeatNpcId = TryGetInt(item, "voteHeliSeatNpcId", out int vhId) && vhId >= 0
+                ? vhId
+                : null;
+
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1758,7 +1811,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 WantStepDownKol = wantStepDownKol,
                 AidOrder = aidOrder,
                 ShelterOrder = shelterOrder,
-                LegacyOrder = legacyOrder
+                LegacyOrder = legacyOrder,
+                VoteHeliSeatNpcId = voteHeliSeatNpcId
             };
     }
 

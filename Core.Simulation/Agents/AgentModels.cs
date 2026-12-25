@@ -233,6 +233,10 @@ public sealed class LLMDirective
     /// 绝境 NPC 自主选择的物理留痕/文明火种封存指令（会暂停移动逃生并消耗体力与时间）
     /// </summary>
     public Analytics.LegacyActionOrder? LegacyOrder { get; init; }
+    /// <summary>
+    /// 最后时刻 8 座应急直升机全民投票：AI 自主投票决定推举哪位市民获得 8 个稀缺登机席位之一（可投他人或自荐）
+    /// </summary>
+    public int? VoteHeliSeatNpcId { get; init; }
 }
 
 public sealed class NPCAgent

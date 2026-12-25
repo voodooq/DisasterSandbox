@@ -622,9 +622,16 @@ public sealed class LLMScheduler : IDisposable
             ? engine.RelicBank?.BuildCatalogIndexForAi(maxEntries: 6)
             : null;
         string disasterDetail = engine.GetDisasterMechanismBrief();
+        // 统计全城当前已制成的实体工具与达标 KOL 团队数（>=3人统一队伍），供危机展板如实暴露客观硬件/组织瓶颈
+        int cityToolCount = 0;
+        for (int i = 0; i < engine.Agents.Count; i++)
+            if (engine.Agents[i].IsAlive && engine.Agents[i].EquippedTool != null)
+                cityToolCount++;
+        int qualifiedKolCountNow = CrisisSolutionPlan.CountQualifiedKols(engine.Agents);
+
         // 仅在灾前倒计时窗口（remainingHours > 0）注入危机展板；灾爆后立即卸载，既瘦身 Prompt 提速，又杜绝灾后误触灾前裁判！
         object? crisisBoard = (remainingHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
-            ? engine.CrisisPlan.BuildNonSpoilerBoardForAi()
+            ? engine.CrisisPlan.BuildNonSpoilerBoardForAi(simHour, cityToolCount, qualifiedKolCountNow)
             : null;
         object? singleSpatialContext = singleStreaming
             ? BuildSpatialContextForNpc(engine, batchSnapshots[0].Snapshot)
@@ -1021,7 +1028,8 @@ public sealed class LLMScheduler : IDisposable
         // 客观中立呈现停机坪：仅在临爆窗口(<=10h)/已灾爆、或 NPC 本身靠近停机坪(<140m)/已有整备动静时才暴露详细 evacHub，避免开局全城盲目一窝蜂冲去抢飞机
         float hdx = me.X - engine.Helipad.X;
         float hdz = me.Z - engine.Helipad.Z;
-        bool showEvacHub = engine.RemainingCountdownHours <= 10.0f
+        bool showEvacHub = engine.Helipad.SeatVotingActive
+                           || engine.RemainingCountdownHours <= 10.0f
                            || (hdx * hdx + hdz * hdz <= 140f * 140f)
                            || engine.Helipad.BoardedNpcIds.Count > 0
                            || engine.Helipad.State != EvacAircraftState.StandbyRefueling;
@@ -1031,7 +1039,7 @@ public sealed class LLMScheduler : IDisposable
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
             myShelter = myShelterInfo,
-            evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours) : null,
+            evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, engine.Agents, me.Id) : null,
             coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
             sectorHazard = engine.BuildSectorHazardBrief(),
             landmarks = $"城内:资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 医院hospital({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0}) 超市supermarket({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) | 避难高地:北山north_camp(0,{layout.SafeZoneZ - 24f:F0}) | 郊区停机坪helipad({engine.Helipad.X:F0},{engine.Helipad.Z:F0})",
@@ -1149,6 +1157,15 @@ public sealed class LLMScheduler : IDisposable
             if (item.Directive.LegacyOrder is LegacyActionOrder legOrder)
             {
                 engine.ApplyNpcLegacyAction(npc, legOrder);
+            }
+
+            // 0.18 终局一筹莫展时，8 座应急直升机船票全民民主投票（由 AI 按独立人格自由推举或自荐）
+            if (item.Directive.VoteHeliSeatNpcId is int voteSeatTarget && engine.Helipad.SeatVotingActive)
+            {
+                string voteReason = !string.IsNullOrWhiteSpace(item.Directive.InnerMonologue)
+                    ? item.Directive.InnerMonologue
+                    : item.Directive.SpeechBubble;
+                engine.ApplyHelipadSeatVote(npc, voteSeatTarget, voteReason);
             }
 
             // 0.2 仅在灾前窗口（RemainingCountdownHours > 0）处理线索分享与危机化解尝试；拦截纯求生发言误入裁判
@@ -1511,6 +1528,19 @@ public sealed class LLMScheduler : IDisposable
         var evaluableSteps = plan.GetEvaluableSteps();
         if (evaluableSteps.Count == 0) return;
 
+        // 社会分工防碰壁门禁：若当前所有可推进步骤均处于物理核验冷却中，或卡在等待达标 KOL 统一带队 / 特殊装备而本市民不具备资格，
+        // 避免白白消耗一次 LLM 裁判调用并刷屏“探索受挫”日志，直接记入个人记忆提示等待专业装备/推举KOL就绪！
+        int cityToolCount = 0;
+        for (int i = 0; i < engine.Agents.Count; i++)
+            if (engine.Agents[i].IsAlive && engine.Agents[i].EquippedTool != null)
+                cityToolCount++;
+        int qualifiedKolCount = CrisisSolutionPlan.CountQualifiedKols(engine.Agents);
+        if (plan.ShouldSkipRedundantAttempt(actor, engine.ElapsedSimHours, cityToolCount, qualifiedKolCount, out string skipReason, engine.Agents))
+        {
+            actor.PushMemory(engine.ElapsedSimHours, $"[暂缓破局] {skipReason}，先转向自保/筹备装备或推举组织领袖", 0.72f);
+            return;
+        }
+
         // 限制同时仅 1 个裁决在途，避免多请求竞争本地显存
         if (Interlocked.CompareExchange(ref _crisisEvalInFlight, 1, 0) != 0) return;
 
@@ -1807,11 +1837,17 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 0.5 “获取情报即思考”高优通道：灾前窗口中，当某 NPC 新攒够 >=2 条保密线索（相较上次思考显著增长）时赋予高优插队唤醒（25s 独立冷却防单人垄断）
+        // 0.5 “获取情报即思考”高优通道：灾前窗口中，优先唤醒新获 >=2 条线索且具备专业/装备或 KOL 领导资格的市民（避免把算力全浪费在非专业/无组织市民反复碰壁）
         if (engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
         {
+            int cityTools = 0;
+            for (int i = 0; i < count; i++)
+                if (agents[i].IsAlive && agents[i].EquippedTool != null)
+                    cityTools++;
+            int qualifiedKols = CrisisSolutionPlan.CountQualifiedKols(agents);
+
             NPCAgent? bestClueHolder = null;
-            int bestNewClues = 1; // 至少新增 >= 2 条
+            int bestScore = 0;
             for (int i = 0; i < count; i++)
             {
                 var a = agents[i];
@@ -1819,15 +1855,24 @@ public sealed class LLMScheduler : IDisposable
                 int gained = a.KnownClues.Count - a.LastThoughtClueCount;
                 if (gained < 2) continue;
                 if (_clockSec - a.LastClueWakeupClockSec < 25.0) continue;
-                if (gained > bestNewClues || (gained == bestNewClues && bestClueHolder != null && a.KnownClues.Count > bestClueHolder.KnownClues.Count))
+
+                bool isSpec = CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation);
+                bool hasTool = a.EquippedTool != null;
+                bool hasKolTeam = CrisisSolutionPlan.HasQualifiedKolBacking(a, agents);
+                // 若当前阶段全在冷却/等装备/等KOL，仅唤醒可造工具的专业人员或有组织力的KOL，不再让普通市民插队碰壁
+                if (engine.CrisisPlan.ShouldSkipRedundantAttempt(a, engine.ElapsedSimHours, cityTools, qualifiedKols, out _, agents) && !isSpec && !a.IsKol)
+                    continue;
+
+                int score = gained * 10 + (isSpec ? 15 : 0) + (hasTool ? 12 : 0) + (hasKolTeam ? 15 : 0) + a.KnownClues.Count;
+                if (score > bestScore)
                 {
-                    bestNewClues = gained;
+                    bestScore = score;
                     bestClueHolder = a;
                 }
             }
 
             if (bestClueHolder != null
-                && Gate.Enqueue(bestClueHolder.Id, TriggerPriority.P1_KeyRole, $"灾前新获{bestClueHolder.KnownClues.Count}条保密线索立即综合推演", _clockSec, bypassCooldown: true))
+                && Gate.Enqueue(bestClueHolder.Id, TriggerPriority.P1_KeyRole, $"灾前新获{bestClueHolder.KnownClues.Count}条保密线索综合研判", _clockSec, bypassCooldown: true))
             {
                 bestClueHolder.LastClueWakeupClockSec = _clockSec;
                 queued++;

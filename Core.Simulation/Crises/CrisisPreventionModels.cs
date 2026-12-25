@@ -28,22 +28,22 @@ public sealed record CrisisDifficultySpec(
     float FinalDeploymentHours,
     int MinExecutionResponders,
     int MaxPublicClues,
-    float StepCooldownHours = 2.2f)
+    float StepCooldownHours = 1.2f)
 {
     public static CrisisDifficultySpec ForTier(CrisisComplexityTier tier) => tier switch
     {
         CrisisComplexityTier.Tier1_LocalAnomaly => new CrisisDifficultySpec(
             tier, "Ⅰ级·局部异常", StepCount: 3, InitialClueCount: 8, NoiseClueCount: 1,
-            SingleAttemptProgressCap: 35, FinalDeploymentHours: 2.0f, MinExecutionResponders: 2, MaxPublicClues: 10, StepCooldownHours: 2.2f),
+            SingleAttemptProgressCap: 35, FinalDeploymentHours: 2.0f, MinExecutionResponders: 2, MaxPublicClues: 10, StepCooldownHours: 1.2f),
         CrisisComplexityTier.Tier2_RegionalCrisis => new CrisisDifficultySpec(
             tier, "Ⅱ级·广域重灾", StepCount: 4, InitialClueCount: 12, NoiseClueCount: 2,
-            SingleAttemptProgressCap: 30, FinalDeploymentHours: 2.6f, MinExecutionResponders: 3, MaxPublicClues: 12, StepCooldownHours: 2.8f),
+            SingleAttemptProgressCap: 30, FinalDeploymentHours: 2.6f, MinExecutionResponders: 3, MaxPublicClues: 12, StepCooldownHours: 1.3f),
         CrisisComplexityTier.Tier3_CityExtinction => new CrisisDifficultySpec(
             tier, "Ⅲ级·灭城危局", StepCount: 5, InitialClueCount: 15, NoiseClueCount: 3,
-            SingleAttemptProgressCap: 25, FinalDeploymentHours: 3.2f, MinExecutionResponders: 4, MaxPublicClues: 15, StepCooldownHours: 3.4f),
+            SingleAttemptProgressCap: 25, FinalDeploymentHours: 3.2f, MinExecutionResponders: 4, MaxPublicClues: 15, StepCooldownHours: 1.4f),
         _ => new CrisisDifficultySpec(
             CrisisComplexityTier.Tier4_Apocalypse, "Ⅳ级·灭世天灾", StepCount: 6, InitialClueCount: 18, NoiseClueCount: 4,
-            SingleAttemptProgressCap: 22, FinalDeploymentHours: 3.8f, MinExecutionResponders: 5, MaxPublicClues: 18, StepCooldownHours: 4.0f)
+            SingleAttemptProgressCap: 22, FinalDeploymentHours: 3.8f, MinExecutionResponders: 5, MaxPublicClues: 18, StepCooldownHours: 1.5f)
     };
 }
 
@@ -568,15 +568,244 @@ public sealed class CrisisSolutionPlan
     }
 
     /// <summary>
-    /// 为 AI 生成绝不剧透的当前公开展板：只包含已公开线索、本局烈度档位、各阶段进度与最终物理部署状态
+    /// 判断某 NPC 是否属于具备专业研发/勘测/医疗/工程/应急协调背景的岗位（用于在缺特殊装备/专业核验时自然分工，避免非专业市民反复空手碰壁）
     /// </summary>
-    public object BuildNonSpoilerBoardForAi()
+    public static bool IsSpecialistOccupation(string? occupation)
+    {
+        if (string.IsNullOrWhiteSpace(occupation)) return false;
+        string[] specTokens =
+        {
+            "医", "药", "疾控", "护士", "工", "电", "通信", "建筑", "结构", "科研", "研究",
+            "教授", "物理", "化学", "生物", "技", "修", "警", "消防", "退伍", "救援", "主任", "程序"
+        };
+        for (int i = 0; i < specTokens.Length; i++)
+            if (occupation.Contains(specTokens[i], StringComparison.Ordinal))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 判断某一步骤是否物理上必须由具备号召力的正式 KOL 领导团队统一完成（外交协调步或最终全城同步执行步，绝不能靠单打独斗散客各自碰壁完成）
+    /// </summary>
+    public bool RequiresKolLeadership(CrisisStep step)
+    {
+        if (step.RequiresDiplomacy) return true;
+        return Steps.Count > 0 && step.StepIndex == Steps[^1].StepIndex;
+    }
+
+    /// <summary>
+    /// 判断某位 NPC 是否具备带队执行 KOL 统领级任务的有效资格（自身是率领 >=2 名追随者的正式 KOL，或已加入此类达标 KOL 阵营统一行动）
+    /// </summary>
+    public static bool HasQualifiedKolBacking(NPCAgent actor, IReadOnlyList<NPCAgent>? allAgents)
+    {
+        if (actor.IsKol && actor.FollowerCount >= 2) return true;
+        if (actor.FollowingKolId is int kid && allAgents != null && kid >= 0 && kid < allAgents.Count)
+        {
+            var leader = allAgents[kid];
+            if (leader.IsAlive && leader.IsKol && leader.FollowerCount >= 2)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 统计全城当前存活的达标 KOL 数量（正式 KOL 且已凝聚 >=2 名追随者，即至少 3 人以上统一行动集体）
+    /// </summary>
+    public static int CountQualifiedKols(IReadOnlyList<NPCAgent> agents)
+    {
+        int cnt = 0;
+        for (int i = 0; i < agents.Count; i++)
+            if (agents[i].IsAlive && agents[i].IsKol && agents[i].FollowerCount >= 2)
+                cnt++;
+        return cnt;
+    }
+
+    /// <summary>
+    /// 判断某一步骤当前是否正在硬核验冷却中，并返回剩余冷却小时数
+    /// </summary>
+    public float GetRemainingStepCooldownHours(CrisisStep step, float currentSimHour)
+    {
+        if (step.ProgressPercent <= 0 || step.IsSolved) return 0f;
+        float cd = MathF.Max(1.0f, DifficultySpec.StepCooldownHours);
+        return MathF.Max(0f, cd - (currentSimHour - step.LastProgressSimHour));
+    }
+
+    /// <summary>
+    /// 评估某一步骤当前是否正等待特殊实体装备/专业人员/达标 KOL 统一领导（基于全城已公开实测状态，绝不剧透秘密答案）
+    /// </summary>
+    public bool IsStepBlockedWaitingForAssets(CrisisStep step, int cityToolCount, int qualifiedKolCount, out string waitReason)
+    {
+        waitReason = string.Empty;
+        if (step.IsSolved) return false;
+
+        bool isFinal = Steps.Count > 0 && step.StepIndex == Steps[^1].StepIndex;
+        bool needsKol = RequiresKolLeadership(step);
+
+        // 1. 需 KOL 统一领导的步骤（外交协调 / 最终全城同步执行）：若尚无达标 KOL(率>=2追随者)，理论推进满 50% 后必须等待推举领袖统一带队！
+        if (needsKol && step.ProgressPercent >= 50 && qualifiedKolCount == 0)
+        {
+            waitReason = $"阶段{step.StepIndex}须由正式KOL(率>=2名追随者)统一领导全城完成，单打独斗无法突破(当前0达标KOL)：请先发起倡议(becomeKol)或响应/推举领袖(followKolId/endorseNpcId)凝聚队伍！";
+            return true;
+        }
+
+        // 2. 引擎级硬瓶颈：需要工具或最终执行步且已达 50%+，全城仍 0 件自制工具
+        if (step.ProgressPercent >= 50 && (step.RequiresToolOrResearch || isFinal) && cityToolCount == 0)
+        {
+            waitReason = $"阶段{step.StepIndex}卡在{step.ProgressPercent}%等待实体对症工具/设备(当前全城0件，请专业人员先craftTool造物，他人勿重复碰壁)";
+            return true;
+        }
+
+        // 3. 公开实测受挫瓶颈：该步进度已 >= 50% 且最近已有至少 2 次公开失败明确反馈缺工具/采样/监测设备，全城仍 0 工具
+        if (step.ProgressPercent >= 50 && cityToolCount == 0)
+        {
+            int toolLackHits = 0;
+            for (int i = 0; i < AttemptHistory.Count && i < 12; i++)
+            {
+                var r = AttemptHistory[i];
+                if (r.StepIndex == step.StepIndex && !r.Advanced
+                    && (r.Feedback.Contains("工具", StringComparison.Ordinal)
+                        || r.Feedback.Contains("设备", StringComparison.Ordinal)
+                        || r.Feedback.Contains("采样", StringComparison.Ordinal)
+                        || r.Feedback.Contains("监测", StringComparison.Ordinal)
+                        || r.Feedback.Contains("阻断剂", StringComparison.Ordinal)))
+                {
+                    toolLackHits++;
+                }
+            }
+            if (toolLackHits >= 2)
+            {
+                waitReason = $"阶段{step.StepIndex}已实测卡在{step.ProgressPercent}%：急需专业人员先自制监测/采样/阻断装备(craftTool)，装备未就位前请勿盲目碰壁";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 判断指定 NPC 当前是否适合尝试提交 crisisAction（若所有可推进步都在冷却，或等待达标 KOL 统一领导/特殊装备而本市民不具备资格，则拦截无意义碰壁）
+    /// </summary>
+    public bool ShouldSkipRedundantAttempt(
+        NPCAgent actor,
+        float currentSimHour,
+        int cityToolCount,
+        int qualifiedKolCount,
+        out string skipReason,
+        IReadOnlyList<NPCAgent>? allAgents = null)
+    {
+        skipReason = string.Empty;
+        var evalSteps = GetEvaluableSteps();
+        if (evalSteps.Count == 0)
+        {
+            skipReason = "当前无可推进阶段";
+            return true;
+        }
+
+        bool actorHasTool = actor.EquippedTool != null;
+        bool actorIsSpec = IsSpecialistOccupation(actor.Occupation);
+        bool actorHasKolTeam = HasQualifiedKolBacking(actor, allAgents);
+
+        int coolingCount = 0;
+        int actionableCount = 0;
+        string sampleReason = string.Empty;
+
+        for (int i = 0; i < evalSteps.Count; i++)
+        {
+            var s = evalSteps[i];
+            float remCool = GetRemainingStepCooldownHours(s, currentSimHour);
+            if (remCool > 0.05f)
+            {
+                coolingCount++;
+                if (string.IsNullOrEmpty(sampleReason))
+                    sampleReason = $"阶段{s.StepIndex}现场核验冷却中(余{remCool:F1}h)";
+                continue;
+            }
+
+            // 若该步需 KOL 统一领导且已达 50% 理论上限：无达标 KOL 或本市民属于单打独斗散客时，拦截碰壁，促使其去推举/加入 KOL！
+            if (RequiresKolLeadership(s) && s.ProgressPercent >= 50 && (qualifiedKolCount == 0 || !actorHasKolTeam))
+            {
+                if (string.IsNullOrEmpty(sampleReason))
+                {
+                    sampleReason = qualifiedKolCount == 0
+                        ? $"阶段{s.StepIndex}须由正式KOL(率>=2名追随者)带队统一完成，当前无达标KOL，请先推举/响应领袖"
+                        : $"阶段{s.StepIndex}须由达标KOL及其阵营统一推进，单打独斗无法独立完成";
+                }
+                continue;
+            }
+
+            if (IsStepBlockedWaitingForAssets(s, cityToolCount, qualifiedKolCount, out string waitR))
+            {
+                if (!actorHasTool)
+                {
+                    if (string.IsNullOrEmpty(sampleReason)) sampleReason = waitR;
+                    continue;
+                }
+            }
+
+            if (s.ProgressPercent >= 50 && s.RequiresToolOrResearch && !actorHasTool && !actorIsSpec)
+            {
+                if (string.IsNullOrEmpty(sampleReason))
+                    sampleReason = $"阶段{s.StepIndex}已过半进入专业实操期，等待持装备/专业人员突破";
+                continue;
+            }
+
+            actionableCount++;
+        }
+
+        if (actionableCount == 0)
+        {
+            skipReason = string.IsNullOrEmpty(sampleReason)
+                ? (coolingCount > 0 ? "所有可推进阶段均在物理核验冷却中" : "当前阶段正等待达标KOL或特殊装备就位")
+                : sampleReason;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 为 AI 生成绝不剧透的当前公开展板：包含已公开线索、各阶段进度、冷却倒计时、缺装备与需 KOL 统一领导等真实公开瓶颈
+    /// </summary>
+    public object BuildNonSpoilerBoardForAi() => BuildNonSpoilerBoardForAi(currentSimHour: -1f, cityToolCount: 1, qualifiedKolCount: 1);
+
+    public object BuildNonSpoilerBoardForAi(float currentSimHour, int cityToolCount, int qualifiedKolCount)
     {
         var solvedNames = Steps.Where(s => s.IsSolved).Select(s => $"第{s.StepIndex}步:{s.GoalTitle}").ToList();
         var stageProgress = Steps.Select(s => $"阶段{s.StepIndex}:{(s.IsSolved ? "已破" : $"{s.ProgressPercent}%")}").ToArray();
         string? deployStatus = FinalDeploymentActive
             ? $"最终物理部署进行中({FinalDeploymentElapsedHours:F1}h/{FinalDeploymentRequiredHours:F1}h，需同伴与工具协作加速)"
             : null;
+
+        var waitingNotes = new List<string>(4);
+        int evalCount = 0;
+        int blockedOrCoolingCount = 0;
+        bool needsKolLeadershipNow = false;
+        if (currentSimHour >= 0f)
+        {
+            var evalSteps = GetEvaluableSteps();
+            evalCount = evalSteps.Count;
+            for (int i = 0; i < evalSteps.Count; i++)
+            {
+                var s = evalSteps[i];
+                if (RequiresKolLeadership(s) && qualifiedKolCount == 0)
+                    needsKolLeadershipNow = true;
+
+                float remCool = GetRemainingStepCooldownHours(s, currentSimHour);
+                if (remCool > 0.05f)
+                {
+                    waitingNotes.Add($"阶段{s.StepIndex}正在现场核验冷却(余{remCool:F1}h)，期间重复提交无效");
+                    blockedOrCoolingCount++;
+                }
+                else if (IsStepBlockedWaitingForAssets(s, cityToolCount, qualifiedKolCount, out string waitR))
+                {
+                    waitingNotes.Add(waitR);
+                    blockedOrCoolingCount++;
+                }
+            }
+        }
+
+        bool pauseCrisisAttempts = evalCount > 0 && blockedOrCoolingCount >= evalCount;
+
         return new
         {
             canPreventBeforeIgnite = !IsFullySolved,
@@ -584,7 +813,10 @@ public sealed class CrisisSolutionPlan
             solvedSteps = $"{SolvedStepCount}/{TotalStepCount}",
             stageProgress,
             finalDeployment = deployStatus,
-            parallelHint = "前序独立维度可并行推进，单次推演需多方接力验证，最终步需真实物理部署耗时",
+            pauseCrisisAttempts,
+            needsKolLeadership = needsKolLeadershipNow,
+            currentBottlenecks = waitingNotes.Count > 0 ? waitingNotes.ToArray() : null,
+            cityPreparedness = currentSimHour >= 0f ? $"全城自制工具:{cityToolCount}件, 达标KOL团队(>=3人):{qualifiedKolCount}支" : null,
             completedMilestones = solvedNames.Count > 0 ? solvedNames : null,
             publicClues = DiscoveredClues.Count > 0 ? DiscoveredClues.TakeLast(6).ToArray() : null
         };

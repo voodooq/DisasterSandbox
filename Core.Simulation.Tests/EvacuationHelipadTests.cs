@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using Core.LLMBridge;
 using Core.Simulation;
 using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
@@ -225,5 +229,111 @@ public sealed class EvacuationHelipadTests
         Assert.False(pax.HasEscapedRegion);
         Assert.True(pax.Health < 0.90f, $"毁机迫降应造成真实物理伤害，当前血量={pax.Health:F2}");
         Assert.Empty(engine.Helipad.BoardedNpcIds);
+    }
+
+    [Fact]
+    public async Task HelipadSeatVoting_ActivatesLateWhenUnresolved_ReservesTop8Seats_AndAllowsLastCallFallback()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 6105, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+
+        // 1. 开局倒计时 > 8h 时不自动开启船票投票
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
+        Assert.True(engine.RemainingCountdownHours > EvacuationHelipad.SeatVotingCountdownThresholdHours);
+        Assert.False(engine.Helipad.SeatVotingActive);
+
+        // 2. 推进至倒计时 <= 8h 且危机未化解：自动激活 8 座直升机全民投票！
+        while (engine.RemainingCountdownHours > 7.5f)
+            engine.Step(1.0f, simHoursPerSec: 4.0f);
+        Assert.True(engine.Helipad.SeatVotingActive);
+        Assert.Contains("🗳️", engine.Helipad.GetShortHudLabel());
+
+        // 3. 验证 DualTrackLLMClient 可正确解析 voteHeliSeatNpcId（并把 votingActive 透传进 user 载荷）
+        var mockHandler = new VoteSeatMockHandler(nomineeNpcId: 3);
+        var client = new DualTrackLLMClient(
+            new LLMTrackEndpoint { BaseUrl = "http://mock.local/v1", Model = "mock-local", Timeout = TimeSpan.FromSeconds(5) },
+            new LLMTrackEndpoint(),
+            mockHandler);
+        var spatialBrief = new { evacHub = engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, engine.Agents, 0) };
+        var dir = await client.DecideSingleStreamingAsync(
+            engine.Agents[0], "测试天灾", engine.ElapsedSimHours, LLMTrack.LocalHighFreq,
+            spatialBrief, null, null, null, null, null, engine.RemainingCountdownHours, 16, 3, null);
+        Assert.NotNull(dir);
+        Assert.Equal(3, dir!.VoteHeliSeatNpcId);
+        Assert.Contains("voteHeliSeatNpcId", mockHandler.LastRequestBody);
+
+        // 4. 模拟多位市民民主投票选出 8 位公选席位（ID 0 获得 2 票稳居榜首，ID 1..7 各获 1 票，ID 8..15 为 0 票未当选）
+        Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[0], 0, "自荐并愿带队撤离"));
+        Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[8], 0, "推举年轻学生坐直升机"));
+        for (int i = 1; i < 8; i++)
+            Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[8 + i], i, $"推举 #{i} 上机"));
+
+        Assert.True(engine.Helipad.HasActiveElectionOrder);
+        Assert.Equal(8, engine.Helipad.ElectedSeatNpcIds.Count);
+        Assert.Equal(0, engine.Helipad.ElectedSeatNpcIds[0]); // 2 票稳居榜首
+        Assert.Equal(2, engine.Helipad.GetVotesFor(0));
+        for (int i = 0; i < 8; i++)
+            Assert.True(engine.Helipad.IsElectedForSeat(i));
+        Assert.False(engine.Helipad.IsElectedForSeat(10));
+
+        // 5. 常规登机期（非最后 0.45h 紧迫起飞窗口）：油满检毕但 8 位当选者都还在赶来途中，
+        //    未当选市民 #10 抢先冲到停机坪时应遵守公选预留秩序（无法侵占留给 Top-8 的全部 8 个席位）
+        engine.Helipad.FuelPercent = 100f;
+        engine.Helipad.IsInspected = true;
+        engine.Helipad.State = EvacAircraftState.ReadyBoarding;
+
+        var unelected = engine.Agents[10];
+        unelected.VehicleId = null;
+        unelected.X = engine.Helipad.X;
+        unelected.Z = engine.Helipad.Z;
+        engine.ApplyAiActionDecision(unelected, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+        {
+            Mode = MoveMode.GotoLandmark, Landmark = "helipad"
+        });
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
+        Assert.False(unelected.IsBoardedEvacAircraft, "常规登机期应为尚未到场的公选 Top-8 预留席位");
+
+        // 公选当选者 #0 抵达停机坪 -> 立即优先登机！
+        var elected0 = engine.Agents[0];
+        elected0.VehicleId = null;
+        elected0.X = engine.Helipad.X + 2f;
+        elected0.Z = engine.Helipad.Z;
+        engine.ApplyAiActionDecision(elected0, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+        {
+            Mode = MoveMode.GotoLandmark, Landmark = "helipad"
+        });
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
+        Assert.True(elected0.IsBoardedEvacAircraft);
+        Assert.False(unelected.IsBoardedEvacAircraft);
+
+        // 6. 进入起飞预热最后 <= 0.45h 紧迫时刻：剩余当选者仍未赶到 -> 在坪现场市民 #10 允许递补防空飞！
+        engine.Helipad.State = EvacAircraftState.WarmingUp;
+        engine.Helipad.WarmupElapsedHours = engine.Helipad.WarmupRequiredHours - 0.30f;
+        engine.Step(0.1f, simHoursPerSec: 0.02f);
+        Assert.True(unelected.IsBoardedEvacAircraft, "起飞预热最后 0.45h 应允许停机坪现场市民递补空座，避免浪费运力空飞");
+    }
+
+    private sealed class VoteSeatMockHandler : HttpMessageHandler
+    {
+        private readonly int _nomineeNpcId;
+        public string LastRequestBody { get; private set; } = string.Empty;
+
+        public VoteSeatMockHandler(int nomineeNpcId) => _nomineeNpcId = nomineeNpcId;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content != null)
+                LastRequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
+
+            string sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"id\\\":0,\\\"monologue\\\":\\\"危机暂无解，投票推举年轻专家上直升机\\\",\\\"speech\\\":\\\"我把船票投给3号！\\\",\\\"chosenAction\\\":\\\"HelpOthers\\\",\\\"followKolId\\\":-1,\\\"voteHeliSeatNpcId\\\":" +
+                _nomineeNpcId +
+                ",\\\"sticker\\\":\\\"rally_speech\\\",\\\"movePlan\\\":{\\\"mode\\\":\\\"hold\\\",\\\"style\\\":\\\"road_orderly\\\",\\\"reason\\\":\\\"参与船票公决\\\"}}\"}}]}\n\n" +
+                "data: [DONE]\n\n";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            };
+        }
     }
 }
