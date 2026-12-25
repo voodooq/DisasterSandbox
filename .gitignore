@@ -31,8 +31,7 @@ Engine.Presentation/nuget.config
 # ================================
 DisasterArchiveLibrary.json
 SurvivorLineage.json
-DisasterArchiveLibrary.json
-SurvivorLineage.json
+CivilizationRelicBank.json
 .env
 .env.*
 !.env.example

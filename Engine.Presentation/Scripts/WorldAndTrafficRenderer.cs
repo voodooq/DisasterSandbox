@@ -46,6 +46,8 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private MultiMeshInstance3D _shelterDomeMmi = null!;
 	private MultiMeshInstance3D _shelterRingMmi = null!;
 	private MultiMeshInstance3D _shelterBeaconMmi = null!;
+	private MultiMeshInstance3D _relicBeaconMmi = null!;
+	private MultiMeshInstance3D _relicRingMmi = null!;
 	private DisasterVfxManager _vfxManager = null!;
 	private MeshInstance3D _selectionRing = null!;
 
@@ -92,6 +94,15 @@ public partial class WorldAndTrafficRenderer : Node3D
 		var shLightMesh = new SphereMesh { Radius = 0.65f, Height = 1.3f, RadialSegments = 8, Rings = 6 };
 		_shelterBeaconMmi = CreatePool(this, "BuiltShelterBeacons", shLightMesh, 16, useInstanceColor: true, unshaded: true);
 		_shelterBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+
+		// 4.6 跨世代物理遗物废墟信标池（未发掘显示暗淡微光，本轮 NPC 实地发掘后点亮）
+		var relicMesh = new CylinderMesh { TopRadius = 0.25f, BottomRadius = 0.72f, Height = 3.6f, RadialSegments = 6 };
+		_relicBeaconMmi = CreatePool(this, "CivilizationRelicBeacons", relicMesh, 24, useInstanceColor: true, unshaded: true, transparentAlpha: 0.78f);
+		_relicBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+
+		var relicRingMesh = new TorusMesh { InnerRadius = 1.6f, OuterRadius = 2.0f, Rings = 20, RingSegments = 6 };
+		_relicRingMmi = CreatePool(this, "CivilizationRelicRings", relicRingMesh, 24, useInstanceColor: true, unshaded: true, transparentAlpha: 0.48f);
+		_relicRingMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
 		// 5. 选中 NPC 的高亮光环（关闭阴影）
 		_selectionRing = new MeshInstance3D
@@ -543,36 +554,66 @@ public partial class WorldAndTrafficRenderer : Node3D
 		return MathF.Max(surfaceY, localTerrainY + 0.04f);
 	}
 
+	private static readonly float[] _smoothedNpcFootY = new float[4096];
+	private static readonly bool[] _smoothedNpcFootInit = new bool[4096];
+
 	/// <summary>
-	/// 统一计算任意 NPC 脚底精准贴地/贴路高度（同时供人群渲染、选中光环、KOL 信标共用）
+	/// 切换新局时重置 NPC 视觉脚底平滑缓存，避免跨局残留旧高度
+	/// </summary>
+	public static void ResetNpcFootSmoothing()
+	{
+		Array.Clear(_smoothedNpcFootInit, 0, _smoothedNpcFootInit.Length);
+	}
+
+	/// <summary>
+	/// 统一计算任意 NPC 脚底精准贴地/贴路高度（内置轻量视觉平滑阻尼，同时供人群渲染、选中光环、KOL 信标与镜头跟拍共用，彻底杜绝上下跳变闪烁！）
 	/// </summary>
 	public static float SampleNpcFootY(NPCAgent npc, CityLayout? layout, Core.Simulation.Spatial.NavigationGrid? navGrid)
 	{
 		if (layout == null) return 0f;
 
+		float targetY;
 		if (!npc.InSafeZone && npc.WalkEdgeId >= 0 && npc.WalkEdgeId < layout.Roads.Edges.Count)
 		{
-			return SampleRoadEdgeSurfaceY(layout, npc.WalkEdgeId, npc.WalkProgress, onSidewalk: true, npc.X, npc.Z);
+			targetY = SampleRoadEdgeSurfaceY(layout, npc.WalkEdgeId, npc.WalkProgress, onSidewalk: true, npc.X, npc.Z);
 		}
-
-		float gy = layout.SampleTerrainHeight(npc.X, npc.Z);
-		if (navGrid != null)
+		else
 		{
-			byte cost = navGrid.BaseCost[navGrid.ToCellIndex(npc.X, npc.Z)];
-			if (cost is Core.Simulation.Spatial.NavigationGrid.CostSidewalk or Core.Simulation.Spatial.NavigationGrid.CostRoadway or Core.Simulation.Spatial.NavigationGrid.CostCrosswalk)
+			float gy = layout.SampleTerrainHeight(npc.X, npc.Z);
+			targetY = gy + 0.03f;
+			if (navGrid != null)
 			{
-				// 脱边横穿斜坡路口时取周围局部横截面最高点兜底，防止脚陷进路口圆盘下
-				float maxAround = gy;
-				const float r = 5.5f;
-				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X + r, npc.Z));
-				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X - r, npc.Z));
-				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z + r));
-				maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z - r));
-				return maxAround + (cost == Core.Simulation.Spatial.NavigationGrid.CostSidewalk ? 0.28f : 0.21f);
+				byte cost = navGrid.BaseCost[navGrid.ToCellIndex(npc.X, npc.Z)];
+				if (cost is Core.Simulation.Spatial.NavigationGrid.CostSidewalk or Core.Simulation.Spatial.NavigationGrid.CostRoadway or Core.Simulation.Spatial.NavigationGrid.CostCrosswalk)
+				{
+					// 脱边横穿斜坡路口时取周围局部横截面最高点兜底，防止脚陷进路口圆盘下
+					float maxAround = gy;
+					const float r = 5.5f;
+					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X + r, npc.Z));
+					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X - r, npc.Z));
+					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z + r));
+					maxAround = MathF.Max(maxAround, layout.SampleTerrainHeight(npc.X, npc.Z - r));
+					targetY = maxAround + (cost == Core.Simulation.Spatial.NavigationGrid.CostSidewalk ? 0.28f : 0.21f);
+				}
 			}
 		}
 
-		return gy + 0.03f;
+		int id = npc.Id;
+		if (id >= 0 && id < _smoothedNpcFootY.Length)
+		{
+			if (!_smoothedNpcFootInit[id] || MathF.Abs(targetY - _smoothedNpcFootY[id]) > 18f)
+			{
+				_smoothedNpcFootY[id] = targetY;
+				_smoothedNpcFootInit[id] = true;
+			}
+			else
+			{
+				_smoothedNpcFootY[id] += (targetY - _smoothedNpcFootY[id]) * 0.28f;
+			}
+			return _smoothedNpcFootY[id];
+		}
+
+		return targetY;
 	}
 
 	private static void AppendRibbonQuad(
@@ -874,6 +915,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 		SyncVehicles(engine.Vehicles, engine.Layout);
 		SyncKolMarkers(engine);
 		SyncBuiltShelters(engine);
+		SyncCivilizationRelics(engine);
 		_vfxManager.Sync(engine, deltaSec);
 
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
@@ -1112,5 +1154,53 @@ public partial class WorldAndTrafficRenderer : Node3D
 		domeMm.VisibleInstanceCount = idx;
 		ringMm.VisibleInstanceCount = idx;
 		lightMm.VisibleInstanceCount = idx;
+	}
+
+	private void SyncCivilizationRelics(SimulationEngine engine)
+	{
+		var beaconMm = _relicBeaconMmi.Multimesh;
+		var ringMm = _relicRingMmi.Multimesh;
+		var relics = engine.ActiveWorldRelics;
+		var layout = engine.Layout;
+		int idx = 0;
+
+		for (int i = 0; i < relics.Count && idx < beaconMm.InstanceCount; i++)
+		{
+			var r = relics[i];
+			if (r.IsCatalogedInArchive) continue;
+
+			float gy = layout.SampleTerrainHeight(r.X, r.Z);
+			bool lit = r.DiscoveredByCurrentGen || r.CreatedInCurrentRun;
+			float pulse = lit
+				? (1.0f + 0.14f * Mathf.Sin(_clock * 3.8f + i))
+				: (0.75f + 0.08f * Mathf.Sin(_clock * 1.6f + i));
+
+			Color col = !lit
+				? new Color(0.55f, 0.44f, 0.28f) // 未发掘：暗淡青铜微光残迹
+				: (!r.IsReadable
+					? new Color(0.58f, 0.36f, 0.32f) // 已发掘但彻底损毁的无字残骸：暗红灰
+					: r.CarrierType switch
+					{
+						Core.Simulation.Analytics.RelicCarrierType.RadioBeacon    => new Color(0.26f, 0.88f, 1.00f), // 电台信标：电波天青
+						Core.Simulation.Analytics.RelicCarrierType.ShelterCapsule => new Color(1.00f, 0.84f, 0.30f), // 密封盒：鎏金
+						Core.Simulation.Analytics.RelicCarrierType.EntrustedNote  => new Color(0.45f, 0.96f, 0.68f), // 托付手记：翡翠绿
+						_                                                         => new Color(0.98f, 0.68f, 0.34f)  // 原址刻字：暖琥珀
+					});
+
+			float hScale = lit ? 1.15f * pulse : 0.62f;
+			var beaconBasis = Basis.Identity.Scaled(new Vector3(lit ? 1.0f : 0.72f, hScale, lit ? 1.0f : 0.72f));
+			beaconMm.SetInstanceTransform(idx, new Transform3D(beaconBasis, new Vector3(r.X, gy + 1.8f * hScale, r.Z)));
+			beaconMm.SetInstanceColor(idx, col);
+
+			float ringScale = lit ? (1.25f * pulse) : 0.80f;
+			var ringBasis = Basis.Identity.Scaled(new Vector3(ringScale, 1.0f, ringScale));
+			ringMm.SetInstanceTransform(idx, new Transform3D(ringBasis, new Vector3(r.X, gy + 0.28f, r.Z)));
+			ringMm.SetInstanceColor(idx, col);
+
+			idx++;
+		}
+
+		beaconMm.VisibleInstanceCount = idx;
+		ringMm.VisibleInstanceCount = idx;
 	}
 }

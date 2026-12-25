@@ -163,13 +163,17 @@ public sealed class CityLayout
             float t = Math.Clamp((WildernessStartZ - z) / MathF.Max(1f, WildernessStartZ - SafeZoneZ), 0f, 1f);
             float smooth = t * t * (3f - 2f * t);
             float baseSlope = smooth * 9.0f;
-            float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.14f) / 0.55f, 0f, 1f);
+            float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.44f) / 0.56f, 0f, 1f);
             float ridge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 7.5f * smooth * corridorMask;
             return baseSlope + ridge;
         }
 
-        // 北部山脉与避难高地 (z <= SafeZoneZ)
+        // 北部山脉与避难高地 (z <= SafeZoneZ)：在 z == SafeZoneZ 边界处与旷野带左右极限严格相等（零垂直断崖！）
         float mT = Math.Clamp((SafeZoneZ - z) / MathF.Max(1f, HalfSize + SafeZoneZ), 0f, 1f);
+        float mBlend = mT * mT * (3f - 2f * mT);
+        float borderMask = Math.Clamp((MathF.Abs(xn) - 0.44f) / 0.56f, 0f, 1f);
+        float borderRidge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 7.5f * borderMask * (1f - mBlend);
+
         float valleyDist = MathF.Max(0f, MathF.Abs(xn) - 0.44f) * 1.75f + MathF.Max(0f, mT - 0.50f) * 1.65f;
         float mountainFactor = Math.Clamp(valleyDist, 0f, 1.35f);
 
@@ -177,7 +181,7 @@ public sealed class CityLayout
             (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 30f +
             (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 13f;
 
-        return 9.0f + mT * 5.0f + mountainFactor * mountainFactor * (14f + peakNoise);
+        return 9.0f + borderRidge + mT * 5.0f + mBlend * mountainFactor * mountainFactor * (14f + peakNoise);
     }
 
     /// <summary>

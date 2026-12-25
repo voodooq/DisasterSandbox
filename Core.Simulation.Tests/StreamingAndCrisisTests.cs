@@ -207,12 +207,22 @@ public sealed class StreamingAndCrisisTests
         var hero = engine.Agents[0];
         for (int s = 0; s < plan.Steps.Count; s++)
         {
+            // 受单次进度上限约束，每步经 2 轮接力验证推至 100%
+            engine.ApplyCrisisAttemptEvaluation(
+                hero,
+                $"推进第{s + 1}步关键协作",
+                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步阶段推进", null, MatchedStepIndex: s + 1));
             bool done = engine.ApplyCrisisAttemptEvaluation(
                 hero,
                 $"完成第{s + 1}步关键协作",
-                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步突破成功", null));
+                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步突破成功", null, MatchedStepIndex: s + 1));
             Assert.True(done);
         }
+
+        // 最终步启动物理部署倒计时，推进模拟时间完成部署后宣告灾前化解大捷
+        Assert.True(plan.FinalDeploymentActive);
+        for (int i = 0; i < 40 && !engine.IsCompleted; i++)
+            engine.Step(0.5f, simHoursPerSec: 0.25f);
 
         Assert.True(plan.IsFullySolved);
         Assert.Equal(SimulationEndState.DisasterAvertedVictory, engine.EndState);

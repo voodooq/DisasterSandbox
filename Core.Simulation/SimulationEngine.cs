@@ -54,9 +54,23 @@ public sealed class SimulationEngine
     public bool IsCompleted => EndState != SimulationEndState.Running;
 
     /// <summary>
-    /// 可选挂载的跨局持久化「城市抗灾资料馆」，用于 AI 自主入馆学习与终局高存活典范归档
+    /// 纯观察者上帝战报库（DisasterArchiveLibrary.json）：仅用于玩家 UI 复盘面板，彻底切断 NPC 世界内读取通道！
     /// </summary>
     public DisasterArchiveLibrary? ArchiveLibrary { get; set; }
+    /// <summary>
+    /// 世界内跨世代物理遗物仓库（CivilizationRelicBank.json）：城市资料馆仅读取其中 IsCatalogedInArchive == true 的真实传世记录
+    /// </summary>
+    public CivilizationRelicBank? RelicBank { get; set; }
+    /// <summary>
+    /// 本世代地图上存世的物理遗物（含前世遗留未入库废墟遗物 + 本世新创建遗物，供考古发掘与 3D 信标呈现）
+    /// </summary>
+    public List<CivilizationRelic> ActiveWorldRelics { get; } = new(24);
+    /// <summary>
+    /// 本世代由 NPC 自主新创建的物理留痕列表（终局参与物理抗毁与熵增结算）
+    /// </summary>
+    public List<CivilizationRelic> CurrentRunCreatedRelics { get; } = new(16);
+    public RelicSettlementSummary? LastRelicSettlement { get; private set; }
+    private float _relicStepTimerSec;
     /// <summary>
     /// 可选挂载的跨轮次「幸存者代际传承仓库」，用于老兵保留记忆复生、新人补满人口与多轮存活趋势分析
     /// </summary>
@@ -352,24 +366,56 @@ public sealed class SimulationEngine
         step ??= CrisisPlan.GetCurrentActiveStep();
         if (step == null) return false;
 
-        int delta = Math.Clamp(eval.ProgressDelta, 0, 100);
+        int rawDelta = Math.Clamp(eval.ProgressDelta, 0, 100);
+        if (eval.StepCompleted && rawDelta < 60) rawDelta = 100;
+
+        // 物理执行摩擦 1：单次有效推演对单一调查/机理步骤的进度增量设合理上限（按烈度 35%~50%），强制多视角/多轮接力验证，杜绝单句瞬秒！
+        int singleCap = Math.Clamp(CrisisPlan.DifficultySpec.SingleAttemptProgressCap, 30, 60);
+        int delta = (eval.Advanced || eval.StepCompleted || rawDelta > 0)
+            ? Math.Min(Math.Max(rawDelta, eval.StepCompleted ? singleCap : 0), singleCap)
+            : 0;
+
+        bool isFinalExecStep = CrisisPlan.Steps.Count > 0 && step.StepIndex == CrisisPlan.Steps[^1].StepIndex;
         bool completedNow = false;
-        if (eval.Advanced || eval.StepCompleted || delta > 0)
+        bool startedDeploymentNow = false;
+
+        if (delta > 0)
         {
-            step.ProgressPercent = Math.Min(100, step.ProgressPercent + Math.Max(delta, eval.StepCompleted ? 100 : 0));
+            step.ProgressPercent = Math.Min(100, step.ProgressPercent + delta);
             actor.CrisisContributionsCount++;
-            if (eval.StepCompleted || step.ProgressPercent >= 100)
+
+            if (step.ProgressPercent >= 100)
             {
-                step.ProgressPercent = 100;
-                step.IsSolved = true;
-                step.SolvedBySummary = $"{actor.Occupation}{actor.Name}";
-                step.SolvedAtSimHour = ElapsedSimHours;
-                completedNow = true;
+                if (isFinalExecStep && CrisisPlan.DifficultySpec.FinalDeploymentHours > 0.01f)
+                {
+                    // 物理执行摩擦 2：最终全城执行步不再 0 秒瞬间胜利，而是进入真实的物理部署倒计时（1.5~3.5 模拟小时）！
+                    if (!CrisisPlan.FinalDeploymentActive)
+                    {
+                        CrisisPlan.FinalDeploymentActive = true;
+                        CrisisPlan.FinalDeploymentRequiredHours = CrisisPlan.DifficultySpec.FinalDeploymentHours;
+                        CrisisPlan.FinalDeploymentElapsedHours = 0f;
+                        CrisisPlan.FinalDeploymentLeadSummary = $"{actor.Occupation}{actor.Name}";
+                        startedDeploymentNow = true;
+                    }
+                    else
+                    {
+                        // 已在部署中时，额外有效协同尝试提供一次真实物理加速（+0.45h）
+                        CrisisPlan.FinalDeploymentElapsedHours += 0.45f;
+                    }
+                }
+                else
+                {
+                    step.ProgressPercent = 100;
+                    step.IsSolved = true;
+                    step.SolvedBySummary = $"{actor.Occupation}{actor.Name}";
+                    step.SolvedAtSimHour = ElapsedSimHours;
+                    completedNow = true;
+                }
             }
         }
 
         // 彻底切断裁判元评语反向污染公共线索池：仅当真正取得显著进展或攻克步骤时，且通过洁净度校验才允许入池！
-        if (completedNow || (eval.Advanced && delta >= 25))
+        if (completedNow || startedDeploymentNow || (eval.Advanced && delta >= 25))
         {
             string unlocked = !string.IsNullOrWhiteSpace(eval.UnlockedClue)
                 ? eval.UnlockedClue.Trim()
@@ -392,25 +438,34 @@ public sealed class SimulationEngine
             $"{actor.Occupation}{actor.Name}",
             step.StepIndex,
             approach.Length > 48 ? approach[..48] : approach,
-            eval.Advanced || completedNow,
+            delta > 0,
             completedNow,
             step.ProgressPercent,
-            eval.Feedback);
+            startedDeploymentNow
+                ? $"方案通过！全城启动【{step.GoalTitle}】物理部署（预计耗时 {CrisisPlan.FinalDeploymentRequiredHours:F1}h）"
+                : eval.Feedback);
 
         CrisisPlan.AttemptHistory.Insert(0, record);
-        if (CrisisPlan.AttemptHistory.Count > 24)
+        if (CrisisPlan.AttemptHistory.Count > 32)
             CrisisPlan.AttemptHistory.RemoveAt(CrisisPlan.AttemptHistory.Count - 1);
 
-        actor.PushMemory(ElapsedSimHours, $"[化解尝试] {approach} → {eval.Feedback}", completedNow ? 0.96f : 0.80f);
+        actor.PushMemory(ElapsedSimHours, $"[化解尝试] {approach} → {record.Feedback}", (completedNow || startedDeploymentNow) ? 0.96f : 0.80f);
 
-        if (completedNow)
+        if (startedDeploymentNow)
+        {
+            string depHeadline = $"🔧 最终物理部署启动：{actor.Occupation}{actor.Name} 敲定【{step.GoalTitle}】，全城需耗时 {CrisisPlan.FinalDeploymentRequiredHours:F1}h 完成现场部署（同伴协作与自制工具可加速）！";
+            RecordTimelineStep("启动部署", depHeadline);
+            PushWorldFeedEvent(WorldFeedKind.Milestone, "salute_rally", depHeadline, actor.Id, actor.X, actor.Z);
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, depHeadline, actor.X, actor.Z));
+        }
+        else if (completedNow)
         {
             string headline = $"💡 关键难题突破({CrisisPlan.SolvedStepCount}/{CrisisPlan.TotalStepCount})：{actor.Occupation}{actor.Name} 攻克【{step.GoalTitle}】！{eval.Feedback}";
             RecordTimelineStep("危机突破", headline);
             PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", headline, actor.Id, actor.X, actor.Z);
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, actor.X, actor.Z));
         }
-        else if (eval.Advanced && delta >= 15)
+        else if (delta >= 15)
         {
             string progLine = $"🧩 摸索进展({step.ProgressPercent}%)：{actor.Occupation}{actor.Name} 推进难题探索 — {eval.Feedback}";
             PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", progLine, actor.Id, actor.X, actor.Z);
@@ -427,18 +482,88 @@ public sealed class SimulationEngine
         // 若全部破解步骤已完成且灾难尚未摧毁人类，立刻中和灾害并宣告灾前化解大捷！
         if (CrisisPlan.IsFullySolved && AliveCount > 0)
         {
-            Array.Clear(Grid.FireIntensity, 0, Grid.FireIntensity.Length);
-            Array.Clear(Grid.PathogenDensity, 0, Grid.PathogenDensity.Length);
-            Array.Clear(Grid.AnomalyHazard, 0, Grid.AnomalyHazard.Length);
-            EndState = SimulationEndState.DisasterAvertedVictory;
-            string winHeadline = $"🌟 奇迹！全城齐心协力破解《{CrisisPlan.Title}》，成功在灾难失控前化解危机（{AliveCount}/{Agents.Count} 生还）！";
-            RecordTimelineStep("化解成功", winHeadline);
-            PushWorldFeedEvent(WorldFeedKind.Alliance, "salute_rally", winHeadline, actor.Id, actor.X, actor.Z);
-            TryFinalizeArchive();
-            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, winHeadline, actor.X, actor.Z));
+            CompleteDisasterAvertedVictory(actor);
         }
 
-        return completedNow;
+        return completedNow || startedDeploymentNow;
+    }
+
+    private void CompleteDisasterAvertedVictory(NPCAgent? leadActor)
+    {
+        if (CrisisPlan == null || IsCompleted || AliveCount <= 0) return;
+        Array.Clear(Grid.FireIntensity, 0, Grid.FireIntensity.Length);
+        Array.Clear(Grid.PathogenDensity, 0, Grid.PathogenDensity.Length);
+        Array.Clear(Grid.AnomalyHazard, 0, Grid.AnomalyHazard.Length);
+        EndState = SimulationEndState.DisasterAvertedVictory;
+        string winHeadline = $"🌟 奇迹！全城齐心协力破解《{CrisisPlan.Title}》({CrisisPlan.DifficultySpec.TierLabel})，成功在灾难失控前化解危机（{AliveCount}/{Agents.Count} 生还）！";
+        RecordTimelineStep("化解成功", winHeadline);
+        PushWorldFeedEvent(WorldFeedKind.Alliance, "salute_rally", winHeadline, leadActor?.Id ?? -1, leadActor?.X ?? 0f, leadActor?.Z ?? 0f);
+        TryFinalizeArchive();
+        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, winHeadline, leadActor?.X ?? 0f, leadActor?.Z ?? 0f));
+    }
+
+    /// <summary>
+    /// 推进最终执行步的真实物理部署倒计时；若倒计时归零前未完工，则按已完成前序步骤比例对初始灾场施加真实物理削弱（最多 35%）
+    /// </summary>
+    private void StepCrisisDeploymentAndMitigation(float dtHours)
+    {
+        if (CrisisPlan == null || CrisisPlan.IsFullySolved || IsCompleted) return;
+
+        if (RemainingCountdownHours > 0f)
+        {
+            if (!CrisisPlan.FinalDeploymentActive) return;
+
+            // 响应协作人数（参与过化解 / 持有自制工具 / 活跃 KOL 阵营成员）真实决定物理部署效率（0.65x ~ 1.35x）
+            int responders = 0;
+            for (int i = 0; i < Agents.Count; i++)
+            {
+                var a = Agents[i];
+                if (!a.IsAlive || a.HasEscapedRegion) continue;
+                if (a.CrisisContributionsCount > 0 || a.EquippedTool != null || a.IsKol || a.FollowingKolId != null)
+                    responders++;
+            }
+            int minReq = Math.Max(1, CrisisPlan.DifficultySpec.MinExecutionResponders);
+            float eff = Math.Clamp(0.65f + 0.35f * (responders / (float)(minReq * 2)), 0.65f, 1.35f);
+            CrisisPlan.FinalDeploymentElapsedHours += dtHours * eff;
+
+            if (CrisisPlan.FinalDeploymentElapsedHours >= CrisisPlan.FinalDeploymentRequiredHours)
+            {
+                var finalStep = CrisisPlan.GetFinalExecutionStep();
+                if (finalStep != null)
+                {
+                    finalStep.ProgressPercent = 100;
+                    finalStep.IsSolved = true;
+                    finalStep.SolvedBySummary = string.IsNullOrWhiteSpace(CrisisPlan.FinalDeploymentLeadSummary)
+                        ? "全城协同队伍"
+                        : CrisisPlan.FinalDeploymentLeadSummary;
+                    finalStep.SolvedAtSimHour = ElapsedSimHours;
+                }
+                CrisisPlan.FinalDeploymentActive = false;
+                CompleteDisasterAvertedVictory(leadActor: null);
+            }
+        }
+        else if (!CrisisPlan.IsPartialMitigationApplied)
+        {
+            // 倒计时归零仍未完成最终部署：灾难照常爆发，但前期已完成破解步骤对初始灾场产生真实物理削弱（最多 35%）
+            CrisisPlan.IsPartialMitigationApplied = true;
+            CrisisPlan.FinalDeploymentActive = false;
+            float mitigation = CrisisPlan.ComputePreIgniteMitigationRatio();
+            if (mitigation >= 0.05f)
+            {
+                CrisisPlan.AppliedMitigationPercent = MathF.Round(mitigation * 100f, 1);
+                float keepFactor = 1.0f - mitigation;
+                for (int i = 0; i < Grid.FireIntensity.Length; i++)
+                {
+                    Grid.FireIntensity[i] *= keepFactor;
+                    Grid.PathogenDensity[i] *= keepFactor;
+                    Grid.AnomalyHazard[i] *= keepFactor;
+                }
+                string mitMsg = $"⚡ 前期阻断虽未在灾爆前彻底完工，但已完成进度成功物理削弱初始灾场 {CrisisPlan.AppliedMitigationPercent:F0}%！";
+                RecordTimelineStep("部分削弱", mitMsg);
+                PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", mitMsg, -1, 0f, 0f);
+                Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, mitMsg, 0f, 0f));
+            }
+        }
     }
 
     private void SeedInitialKols()
@@ -788,6 +913,16 @@ public sealed class SimulationEngine
             d.OnGridTick(Grid, dtSec);
         }
 
+        // 1.5 推进最终物理部署倒计时；若灾爆时未完工则按已完成前序步骤比例对初始灾场施加真实物理削弱
+        StepCrisisDeploymentAndMitigation(dtHours);
+        if (IsCompleted)
+        {
+            _tickSw.Stop();
+            _totalTickMs += _tickSw.Elapsed.TotalMilliseconds;
+            _tickCount++;
+            return;
+        }
+
         // 限频重算 128×128 避险流场（每 3 秒且任意物理高危格数变化时重算，涵盖火焰、原创异变场与病原体）
         _flowFieldTimerSec += dtSec;
         if (RemainingCountdownHours <= 0f && _flowFieldTimerSec >= 3.0f)
@@ -894,6 +1029,7 @@ public sealed class SimulationEngine
             d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
 
         StepAfflictionsAndAccidents(dtSec);
+        StepRelicExposureAndDiscovery(dtSec);
         StepFaceToFaceExchanges(dtSec);
         StepLootConflicts(dtSec);
         DetectAndBroadcastDeaths();
@@ -1402,6 +1538,11 @@ public sealed class SimulationEngine
                     _                         => 1.45f
                 };
                 speedMps *= npc.MoveSpeedMultiplier;
+                if (npc.LegacyActionLockTimer > 0f)
+                {
+                    npc.LegacyActionLockTimer = MathF.Max(0f, npc.LegacyActionLockTimer - dtSec);
+                    speedMps = 0f;
+                }
                 if (npc.IsTrapped || npc.IsShockFrozen)
                     speedMps = 0f;
                 else if (npc.IsBleeding)
@@ -1418,9 +1559,9 @@ public sealed class SimulationEngine
                 bool immediateDanger = localHazard > 0.20f || aheadHazard > 0.28f || zombieClose;
 
                 bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
-                if (npc.IsTrapped || npc.IsShockFrozen)
+                if (npc.LegacyActionLockTimer > 0f || npc.IsTrapped || npc.IsShockFrozen)
                 {
-                    // 被废墟压困或急性惊恐僵直，无法自行走脱，迫切等待同伴拉出或安抚！
+                    // 正在刻录/封存文明遗物（真实承担暂停移动逃生的机会成本），或被废墟压困/急性惊恐僵直
                     desiredVx = 0f;
                     desiredVz = 0f;
                 }
@@ -1614,8 +1755,8 @@ public sealed class SimulationEngine
                 RecordTimelineStep("安全区", $"{npc.Occupation}{npc.Name}率先抵达北山避难高地");
             }
 
-            // 城市抗灾资料馆自主研读：尚未入馆的市民途经/前往资料馆，或 AI 主动选了新卷号前往资料馆时按索引借阅
-            if (npc.VehicleId == null && ArchiveLibrary != null && ArchiveLibrary.Count > 0 &&
+            // 城市抗灾资料馆自主研读：严格只读世界内 CivilizationRelicBank 已入库的真实传世遗物（彻底切断上帝战报通道！）
+            if (npc.VehicleId == null && RelicBank != null && RelicBank.CatalogedCount > 0 &&
                 (!npc.HasStudiedArchive ||
                  (!string.IsNullOrWhiteSpace(npc.RequestedStudyCaseCode) &&
                   !string.Equals(npc.RequestedStudyCaseCode, npc.StudiedArchiveCode, StringComparison.OrdinalIgnoreCase))))
@@ -3006,11 +3147,366 @@ public sealed class SimulationEngine
     }
 
     /// <summary>
-    /// 按 AI 自选索引码（或最佳匹配）在抗灾资料馆借阅一卷案例，放入一次性待消化槽位 PendingArchiveDigestText
+    /// 开局挂载 CivilizationRelicBank 后，将前世未入库的最多 12 件物理遗物实体化到地图废墟原坐标，供新世代考古发掘
+    /// </summary>
+    public void LoadWorldRelicsFromBank()
+    {
+        ActiveWorldRelics.Clear();
+        if (RelicBank == null) return;
+        var worldRelics = RelicBank.PrepareWorldRelicsForNewGeneration();
+        ActiveWorldRelics.AddRange(worldRelics);
+    }
+
+    /// <summary>
+    /// 检查某 NPC 当前在物理世界中所能使用的合法留痕载体列表（严格物理前置条件校验）
+    /// </summary>
+    public List<RelicCarrierType> GetAvailableLegacyCarriers(NPCAgent npc)
+    {
+        var list = new List<RelicCarrierType>(4);
+        if (!npc.IsAlive || npc.HasEscapedRegion || npc.HasCreatedRelicThisRun) return list;
+
+        // 1. 原址刻字 / 随身遗物：零门槛，任何地点、重伤濒死均可立即刻录
+        list.Add(RelicCarrierType.SiteInscription);
+
+        // 2. 掩体密封盒 / 深层刻石：需身处自建防空洞/地下掩体或加固建筑（FortifyShelter）内
+        bool inShelter = (npc.ShelteredInId is int shId && shId >= 0 && shId < BuiltShelters.Count && BuiltShelters[shId].IsOperational)
+                         || npc.CurrentAction == ActionType.FortifyShelter;
+        if (inShelter)
+            list.Add(RelicCarrierType.ShelterCapsule);
+
+        // 3. 循环无线电信标：需位于北山高地、通讯/资料馆枢纽附近，或持有电子/工程类工具或相关职业
+        float dxLib = npc.X - Layout.LibraryPoint.X;
+        float dzLib = npc.Z - Layout.LibraryPoint.Z;
+        bool nearHighlandOrStation = npc.InSafeZone || npc.Z <= Layout.SafeZoneZ + 40f || (dxLib * dxLib + dzLib * dzLib <= 55f * 55f);
+        bool hasRadioSkillOrTool = npc.Role == AgentRole.Engineer
+            || npc.Occupation.Contains("通信", StringComparison.Ordinal)
+            || npc.Occupation.Contains("电", StringComparison.Ordinal)
+            || npc.Occupation.Contains("工程", StringComparison.Ordinal)
+            || (npc.EquippedTool != null && (npc.EquippedTool.Name.Contains("电", StringComparison.Ordinal)
+                                             || npc.EquippedTool.Name.Contains("信标", StringComparison.Ordinal)
+                                             || npc.EquippedTool.Name.Contains("干扰", StringComparison.Ordinal)
+                                             || npc.EquippedTool.MobilityUtility >= 0.45f));
+        if (nearHighlandOrStation || hasRadioSkillOrTool)
+            list.Add(RelicCarrierType.RadioBeacon);
+
+        // 4. 托付手记 / 遗言：需身边 15m 内有其他存活 NPC
+        if (FindBestEntrustTarget(npc, preferredTargetId: null) != null)
+            list.Add(RelicCarrierType.EntrustedNote);
+
+        return list;
+    }
+
+    private NPCAgent? FindBestEntrustTarget(NPCAgent npc, int? preferredTargetId)
+    {
+        const float maxR2 = 15f * 15f;
+        if (preferredTargetId is int pid && pid >= 0 && pid < Agents.Count && pid != npc.Id)
+        {
+            var pref = Agents[pid];
+            if (pref.IsAlive && !pref.HasEscapedRegion)
+            {
+                float dx = pref.X - npc.X;
+                float dz = pref.Z - npc.Z;
+                if (dx * dx + dz * dz <= maxR2) return pref;
+            }
+        }
+
+        NPCAgent? best = null;
+        float bestScore = float.MinValue;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var other = Agents[i];
+            if (!other.IsAlive || other.HasEscapedRegion || other.Id == npc.Id) continue;
+            float dx = other.X - npc.X;
+            float dz = other.Z - npc.Z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 > maxR2) continue;
+
+            // 优先倾向正在逃离、驾车或血量更健康的同伴
+            float score = other.Health * 100f
+                        + (other.VehicleId != null ? 60f : 0f)
+                        + (other.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger ? 40f : 0f)
+                        - MathF.Sqrt(d2);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = other;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// 执行 NPC 自主发起的物理留痕行动：严格校验 4 类载体前置条件并施加真实机会成本（暂停移动 + 消耗体力/口粮）
+    /// </summary>
+    public bool ApplyNpcLegacyAction(NPCAgent npc, LegacyActionOrder order)
+    {
+        if (!npc.IsAlive || npc.HasEscapedRegion || npc.HasCreatedRelicThisRun) return false;
+        if (string.IsNullOrWhiteSpace(order.Message)) return false;
+
+        var available = GetAvailableLegacyCarriers(npc);
+        if (!available.Contains(order.CarrierType)) return false;
+
+        NPCAgent? trustee = null;
+        if (order.CarrierType == RelicCarrierType.EntrustedNote)
+        {
+            trustee = FindBestEntrustTarget(npc, order.EntrustTargetNpcId);
+            if (trustee == null) return false;
+        }
+
+        string msg = order.Message.Trim();
+        if (msg.Length > 120) msg = msg[..120];
+
+        // 真实机会成本：执行留痕期间暂停移动逃生 + 消耗体力/健康与口粮（密封盒耗时最长，原址刻字最短）
+        float lockSec = order.CarrierType switch
+        {
+            RelicCarrierType.ShelterCapsule => 10.0f,
+            RelicCarrierType.RadioBeacon => 7.0f,
+            RelicCarrierType.EntrustedNote => 4.0f,
+            _ => 3.0f
+        };
+        float healthCost = order.CarrierType switch
+        {
+            RelicCarrierType.ShelterCapsule => 0.08f,
+            RelicCarrierType.RadioBeacon => 0.06f,
+            RelicCarrierType.EntrustedNote => 0.03f,
+            _ => 0.04f
+        };
+        float foodCost = lockSec * 0.015f;
+
+        npc.LegacyActionLockTimer = MathF.Max(npc.LegacyActionLockTimer, lockSec);
+        npc.Health = MathF.Max(0.05f, npc.Health - healthCost);
+        npc.SuppliesDays = MathF.Max(0f, npc.SuppliesDays - foodCost);
+        npc.HasCreatedRelicThisRun = true;
+
+        string relicId = $"R{GenerationNumber}_{CurrentRunCreatedRelics.Count + 1}";
+        var relic = new CivilizationRelic
+        {
+            Id = relicId,
+            OriginGeneration = GenerationNumber,
+            OriginDisasterTitle = GetDisasterSummary(),
+            AuthorName = npc.Name,
+            AuthorRole = npc.Occupation,
+            CarrierType = order.CarrierType,
+            X = trustee != null ? trustee.X : npc.X,
+            Z = trustee != null ? trustee.Z : npc.Z,
+            RawMessage = msg,
+            RenderedMessage = msg,
+            Integrity = 1.0f,
+            CreatedAtSimHour = ElapsedSimHours,
+            AgeGenerations = 0,
+            IsCatalogedInArchive = false,
+            DiscoveredByCurrentGen = true,
+            EntrustedNpcId = trustee?.Id,
+            CreatedInCurrentRun = true
+        };
+
+        CurrentRunCreatedRelics.Add(relic);
+        ActiveWorldRelics.Add(relic);
+
+        string carrierLabel = relic.GetCarrierLabel();
+        if (trustee != null)
+        {
+            npc.PushMemory(ElapsedSimHours, $"将亲笔遗言托付给 {trustee.Occupation}{trustee.Name} 带出灾区", 0.96f);
+            trustee.PushMemory(ElapsedSimHours, $"郑重接过 {npc.Occupation}{npc.Name} 托付的手记：「{(msg.Length > 36 ? msg[..36] + "…" : msg)}」", 0.96f);
+            RecordTimelineStep("文明火种", $"{npc.Occupation}{npc.Name}将手记托付给{trustee.Occupation}{trustee.Name}");
+            PushWorldFeedEvent(
+                WorldFeedKind.Milestone,
+                "medic_heart",
+                $"🕯️ 托付火种：{npc.Occupation}{npc.Name} 将遗言手记郑重托付给 {trustee.Occupation}{trustee.Name}！",
+                npc.Id, npc.X, npc.Z);
+        }
+        else
+        {
+            npc.PushMemory(ElapsedSimHours, $"在绝境中以【{carrierLabel}】封存人类记录（暂停移动{lockSec:F0}s）", 0.96f);
+            RecordTimelineStep("文明火种", $"{npc.Occupation}{npc.Name}以【{carrierLabel}】封存末日留痕");
+            PushWorldFeedEvent(
+                WorldFeedKind.Milestone,
+                "craft_idea",
+                $"🕯️ 末日留痕：{npc.Occupation}{npc.Name} 停下脚步以【{carrierLabel}】刻录存在与警示！",
+                npc.Id, npc.X, npc.Z);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 采样物理遗物所处网格的四维灾场峰值（火热、毒蚀、电磁、动能/塌陷） + 新世代 NPC 实地考古发掘与送馆归档
+    /// </summary>
+    private void StepRelicExposureAndDiscovery(float dtSec)
+    {
+        if (ActiveWorldRelics.Count == 0 && CurrentRunCreatedRelics.Count == 0) return;
+        _relicStepTimerSec += dtSec;
+        if (_relicStepTimerSec < 1.0f) return;
+        _relicStepTimerSec = 0f;
+
+        // 1. 识别本局活跃灾难的物理维度特征（用于将 AnomalyHazard 精准映射到热/毒/EMP/动能塌陷）
+        string disSummary = GetDisasterSummary();
+        bool hasEmpFeature = disSummary.Contains("EMP", StringComparison.OrdinalIgnoreCase)
+                          || disSummary.Contains("雷暴", StringComparison.Ordinal)
+                          || disSummary.Contains("电磁", StringComparison.Ordinal)
+                          || disSummary.Contains("外星", StringComparison.Ordinal)
+                          || disSummary.Contains("轨道", StringComparison.Ordinal)
+                          || disSummary.Contains("磁", StringComparison.Ordinal);
+        bool hasKineticFeature = disSummary.Contains("塌陷", StringComparison.Ordinal)
+                              || disSummary.Contains("地裂", StringComparison.Ordinal)
+                              || disSummary.Contains("地震", StringComparison.Ordinal)
+                              || disSummary.Contains("轰炸", StringComparison.Ordinal)
+                              || disSummary.Contains("战争", StringComparison.Ordinal)
+                              || disSummary.Contains("熔岩", StringComparison.Ordinal)
+                              || disSummary.Contains("陨石", StringComparison.Ordinal)
+                              || disSummary.Contains("裂渊", StringComparison.Ordinal)
+                              || disSummary.Contains("陷城", StringComparison.Ordinal);
+        bool hasHeatFeature = disSummary.Contains("火", StringComparison.Ordinal)
+                           || disSummary.Contains("熔", StringComparison.Ordinal)
+                           || disSummary.Contains("热", StringComparison.Ordinal)
+                           || disSummary.Contains("焚", StringComparison.Ordinal);
+
+        // 2. 持续追踪本世新创建遗物的四维物理受灾峰值 & 托付手记受托人位置
+        for (int i = 0; i < CurrentRunCreatedRelics.Count; i++)
+        {
+            var r = CurrentRunCreatedRelics[i];
+            if (r.CarrierType == RelicCarrierType.EntrustedNote && r.EntrustedNpcId is int eid && eid >= 0 && eid < Agents.Count)
+            {
+                var trustee = Agents[eid];
+                if (trustee.IsAlive || trustee.HasEscapedRegion)
+                {
+                    r.X = trustee.X;
+                    r.Z = trustee.Z;
+                    continue; // 受托人仍存活并随身护送，尚未掉落受灾
+                }
+                if (!r.EntrustedCarrierDropped)
+                {
+                    r.EntrustedCarrierDropped = true;
+                    r.X = trustee.X;
+                    r.Z = trustee.Z;
+                }
+            }
+
+            int idx = Grid.ToCellIndex(r.X, r.Z);
+            float fire = Grid.FireIntensity[idx];
+            float pathogen = Grid.PathogenDensity[idx];
+            float anomaly = Grid.AnomalyHazard[idx];
+
+            float heat = MathF.Max(fire, hasHeatFeature ? anomaly : anomaly * 0.25f);
+            float tox = MathF.Max(pathogen, (!hasEmpFeature && !hasKineticFeature && !hasHeatFeature) ? anomaly : anomaly * 0.45f);
+            float emp = hasEmpFeature ? anomaly : 0f;
+            float kin = hasKineticFeature ? MathF.Max(anomaly, fire * 0.45f) : (fire > 0.75f ? fire * 0.35f : 0f);
+
+            r.Exposure.RecordSample(heat, tox, emp, kin);
+        }
+
+        // 3. 跨世代实地考古发掘：新世代存活 NPC 经过前世遗留的未发掘物理遗物 18m 内（或电台信标 55m 内）触发发掘
+        for (int rIdx = 0; rIdx < ActiveWorldRelics.Count; rIdx++)
+        {
+            var relic = ActiveWorldRelics[rIdx];
+            if (relic.CreatedInCurrentRun || relic.IsCatalogedInArchive) continue;
+
+            float detectR = relic.CarrierType == RelicCarrierType.RadioBeacon && relic.IsReadable ? 55f : 18f;
+            float detectR2 = detectR * detectR;
+
+            for (int aIdx = 0; aIdx < Agents.Count; aIdx++)
+            {
+                var npc = Agents[aIdx];
+                if (!npc.IsAlive || npc.HasEscapedRegion || npc.VehicleId != null) continue;
+                if (npc.DiscoveredRelicIds.Contains(relic.Id)) continue;
+
+                float dx = npc.X - relic.X;
+                float dz = npc.Z - relic.Z;
+                if (dx * dx + dz * dz > detectR2) continue;
+
+                // 无线电信标远距截获（>18m）需位于高地或具备电子/工程工具/专业
+                if (relic.CarrierType == RelicCarrierType.RadioBeacon && dx * dx + dz * dz > 18f * 18f)
+                {
+                    bool canReceiveRadio = npc.InSafeZone
+                        || npc.Role == AgentRole.Engineer
+                        || npc.Occupation.Contains("通信", StringComparison.Ordinal)
+                        || npc.Occupation.Contains("电", StringComparison.Ordinal)
+                        || (npc.EquippedTool != null && (npc.EquippedTool.Name.Contains("电", StringComparison.Ordinal) || npc.EquippedTool.MobilityUtility >= 0.4f));
+                    if (!canReceiveRadio) continue;
+                }
+
+                npc.DiscoveredRelicIds.Add(relic.Id);
+                bool firstTimeThisGen = !relic.DiscoveredByCurrentGen;
+                relic.DiscoveredByCurrentGen = true;
+
+                // 严格隔离：前世考古遗物只写入个人记忆（绝不写入 CrisisPlan.DiscoveredClues 或 KnownClues！）
+                if (relic.IsReadable)
+                {
+                    string excerpt = relic.RenderedMessage.Length > 52 ? relic.RenderedMessage[..52] + "…" : relic.RenderedMessage;
+                    npc.PushMemory(
+                        ElapsedSimHours,
+                        $"[考古发掘·第{relic.OriginGeneration}世{relic.GetCarrierLabel()}] 发现{relic.AuthorRole}{relic.AuthorName}遗言({relic.Integrity * 100f:F0}%)：「{excerpt}」",
+                        0.95f);
+                    if (!npc.CarriedRelicIdsForArchive.Contains(relic.Id))
+                        npc.CarriedRelicIdsForArchive.Add(relic.Id);
+
+                    if (firstTimeThisGen)
+                    {
+                        RecordTimelineStep("考古发掘", $"{npc.Occupation}{npc.Name}发掘出第{relic.OriginGeneration}世【{relic.GetCarrierLabel()}】({relic.Integrity * 100f:F0}%)");
+                        PushWorldFeedEvent(
+                            WorldFeedKind.Milestone,
+                            "craft_idea",
+                            $"🏺 跨世考古：{npc.Occupation}{npc.Name} 发现第{relic.OriginGeneration}世 {relic.AuthorName} 留下的【{relic.GetCarrierLabel()}】({relic.Integrity * 100f:F0}%)！",
+                            npc.Id, relic.X, relic.Z);
+                    }
+                }
+                else
+                {
+                    string remnant = string.IsNullOrWhiteSpace(relic.DestructionNote)
+                        ? "一处已被灾难彻底抹平的无字残骸，读不出任何信息"
+                        : relic.DestructionNote;
+                    npc.PushMemory(
+                        ElapsedSimHours,
+                        $"[考古残骸·第{relic.OriginGeneration}世] 发现{remnant}",
+                        0.82f);
+
+                    if (firstTimeThisGen)
+                    {
+                        PushWorldFeedEvent(
+                            WorldFeedKind.Milestone,
+                            "skeptic_eye",
+                            $"🪦 无字残骸：{npc.Occupation}{npc.Name} 在废墟中发现第{relic.OriginGeneration}世彻底损毁的遗物残骸（{remnant}）",
+                            npc.Id, relic.X, relic.Z);
+                    }
+                }
+            }
+        }
+
+        // 4. 若携带了实地发掘出的可读前世遗物的 NPC 亲自走进城市资料馆（28m 内），将其正式归档入库供后续世代查阅！
+        if (RelicBank != null)
+        {
+            for (int aIdx = 0; aIdx < Agents.Count; aIdx++)
+            {
+                var npc = Agents[aIdx];
+                if (!npc.IsAlive || npc.CarriedRelicIdsForArchive.Count == 0) continue;
+                float dx = npc.X - Layout.LibraryPoint.X;
+                float dz = npc.Z - Layout.LibraryPoint.Z;
+                if (dx * dx + dz * dz > 28f * 28f) continue;
+
+                for (int c = npc.CarriedRelicIdsForArchive.Count - 1; c >= 0; c--)
+                {
+                    string rid = npc.CarriedRelicIdsForArchive[c];
+                    if (RelicBank.TryCatalogDiscoveredRelic(rid))
+                    {
+                        npc.PushMemory(ElapsedSimHours, $"将发掘到的前世遗物[{rid}]正式送入城市资料馆归档留存", 0.94f);
+                        PushWorldFeedEvent(
+                            WorldFeedKind.Milestone,
+                            "salute_rally",
+                            $"📜 遗物入馆：{npc.Occupation}{npc.Name} 将发掘到的前世遗物[{rid}]正式归档入城市资料馆！",
+                            npc.Id, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
+                    }
+                    npc.CarriedRelicIdsForArchive.RemoveAt(c);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 按 AI 自选遗物编号（或最新入库遗物）在城市资料馆借阅世界内真实传世记录（彻底切断上帝战报通道！）
     /// </summary>
     public bool TryStudyAtArchiveLibrary(NPCAgent npc, bool bypassDistanceCheck = false)
     {
-        if (ArchiveLibrary == null || !npc.IsAlive) return false;
+        if (RelicBank == null || RelicBank.CatalogedCount == 0 || !npc.IsAlive) return false;
         if (!bypassDistanceCheck)
         {
             float dx = npc.X - Layout.LibraryPoint.X;
@@ -3022,7 +3518,7 @@ public sealed class SimulationEngine
         }
 
         string requestedCode = npc.RequestedStudyCaseCode;
-        if (!ArchiveLibrary.TryBorrowCaseByCode(requestedCode, GetDisasterSummary(), out string code, out string title, out string brief))
+        if (!RelicBank.TryBorrowCatalogedRelic(requestedCode, out string code, out string title, out string brief))
             return false;
 
         npc.HasStudiedArchive = true;
@@ -3036,19 +3532,19 @@ public sealed class SimulationEngine
         ArchiveStudiesThisRun++;
 
         // 仅在记忆栏写极简借阅记录，绝不把整卷原文复制进 Memories 防止二次撑大上下文！
-        npc.PushMemory(ElapsedSimHours, $"在抗灾资料馆借阅[{code}]《{title}》准备消化心得", 0.92f);
-        RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}借阅[{code}]《{title}》汲取历史抗灾流程");
+        npc.PushMemory(ElapsedSimHours, $"在城市资料馆翻阅前世传世遗物[{code}]《{title}》准备消化心得", 0.92f);
+        RecordTimelineStep("资料馆学习", $"{npc.Occupation}{npc.Name}借阅前世遗物[{code}]《{title}》");
         PushWorldFeedEvent(
             WorldFeedKind.Milestone,
             "craft_idea",
-            $"📚 进馆选读：{npc.Occupation}{npc.Name} 借阅[{code}]《{title}》研读前代经验",
+            $"📚 进馆研读：{npc.Occupation}{npc.Name} 查阅前世真实遗物[{code}]《{title}》",
             npc.Id, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
 
         if (ArchiveStudiesThisRun <= 6)
         {
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
                 NewsAlertSeverity.Info,
-                $"📚 自主选学：{npc.Occupation} {npc.Name} 前往抗灾资料馆调阅 [{code}]《{title}》，准备提炼个人心得！",
+                $"📚 资料馆研读：{npc.Occupation} {npc.Name} 正在研读前世传世记录 [{code}]《{title}》！",
                 Layout.LibraryPoint.X, Layout.LibraryPoint.Z));
         }
         return true;
@@ -3139,12 +3635,19 @@ public sealed class SimulationEngine
 
     private void TryFinalizeArchive()
     {
-        if (LastArchiveOutcome != null || LastGenerationMetric != null) return;
+        if (LastArchiveOutcome != null || LastGenerationMetric != null || LastRelicSettlement != null) return;
         var report = GenerateReport();
         if (ArchiveLibrary != null)
             LastArchiveOutcome = ArchiveLibrary.TryArchiveRun(report, TimelineLog);
         if (LineageStore != null)
             LastGenerationMetric = LineageStore.RecordCompletedRun(this, report);
+        if (RelicBank != null)
+            LastRelicSettlement = RelicBank.SettleCompletedRun(
+                GenerationNumber,
+                GetDisasterSummary(),
+                Agents,
+                CurrentRunCreatedRelics,
+                Config.Seed);
     }
 
     /// <summary>

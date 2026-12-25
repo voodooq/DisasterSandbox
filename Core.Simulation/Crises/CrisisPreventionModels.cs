@@ -1,7 +1,94 @@
 using System.Text;
 using Core.Simulation.Agents;
+using Core.Simulation.Disasters;
 
 namespace Core.Simulation.Crises;
+
+/// <summary>
+/// 按灾难物理覆盖率、伤害维度与是否双灾复合自动映射的 4 档危机复杂度等级
+/// </summary>
+public enum CrisisComplexityTier : byte
+{
+    Tier1_LocalAnomaly = 1,   // Ⅰ 级 · 局部异常（单灾，<55% 覆盖，3步 / 8线索含1噪点）
+    Tier2_RegionalCrisis = 2, // Ⅱ 级 · 广域重灾（单灾，55%~75% 或高多维伤害，4步 / 12线索含2噪点）
+    Tier3_CityExtinction = 3, // Ⅲ 级 · 灭城危局（>75% 或双灾复合，5步 / 15线索含3噪点）
+    Tier4_Apocalypse = 4      // Ⅳ 级 · 灭世天灾（>85% 极高杀伤双灾复合，6步 / 18线索含4噪点）
+}
+
+/// <summary>
+/// 灾难物理烈度对应的动态解谜规模与执行摩擦参数
+/// </summary>
+public sealed record CrisisDifficultySpec(
+    CrisisComplexityTier Tier,
+    string TierLabel,
+    int StepCount,
+    int InitialClueCount,
+    int NoiseClueCount,
+    int SingleAttemptProgressCap,
+    float FinalDeploymentHours,
+    int MinExecutionResponders,
+    int MaxPublicClues)
+{
+    public static CrisisDifficultySpec ForTier(CrisisComplexityTier tier) => tier switch
+    {
+        CrisisComplexityTier.Tier1_LocalAnomaly => new CrisisDifficultySpec(
+            tier, "Ⅰ级·局部异常", StepCount: 3, InitialClueCount: 8, NoiseClueCount: 1,
+            SingleAttemptProgressCap: 50, FinalDeploymentHours: 1.5f, MinExecutionResponders: 2, MaxPublicClues: 10),
+        CrisisComplexityTier.Tier2_RegionalCrisis => new CrisisDifficultySpec(
+            tier, "Ⅱ级·广域重灾", StepCount: 4, InitialClueCount: 12, NoiseClueCount: 2,
+            SingleAttemptProgressCap: 45, FinalDeploymentHours: 2.2f, MinExecutionResponders: 3, MaxPublicClues: 12),
+        CrisisComplexityTier.Tier3_CityExtinction => new CrisisDifficultySpec(
+            tier, "Ⅲ级·灭城危局", StepCount: 5, InitialClueCount: 15, NoiseClueCount: 3,
+            SingleAttemptProgressCap: 40, FinalDeploymentHours: 2.8f, MinExecutionResponders: 4, MaxPublicClues: 15),
+        _ => new CrisisDifficultySpec(
+            CrisisComplexityTier.Tier4_Apocalypse, "Ⅳ级·灭世天灾", StepCount: 6, InitialClueCount: 18, NoiseClueCount: 4,
+            SingleAttemptProgressCap: 35, FinalDeploymentHours: 3.5f, MinExecutionResponders: 5, MaxPublicClues: 18)
+    };
+}
+
+/// <summary>
+/// 依据本局真实物理灾难参数自动计算危机烈度档位（零人工干预，灾难体量直接决定解谜复杂度）
+/// </summary>
+public static class CrisisComplexityCalculator
+{
+    public static CrisisDifficultySpec Evaluate(IReadOnlyList<IDisasterModule> disasters)
+    {
+        if (disasters == null || disasters.Count == 0)
+            return CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier1_LocalAnomaly);
+
+        bool isCompound = disasters.Count >= 2;
+        float maxCoverage = 0.50f;
+        float maxDamageWeightSum = 0f;
+
+        for (int i = 0; i < disasters.Count; i++)
+        {
+            if (disasters[i] is ProceduralDisasterModule pm)
+            {
+                maxCoverage = MathF.Max(maxCoverage, pm.Profile.CoverageRatio);
+                float dmgSum = pm.Profile.FireHeat + pm.Profile.ToxicBio + pm.Profile.KineticShock
+                             + pm.Profile.ThermalExtreme + pm.Profile.EmpDisrupt + pm.Profile.BioMutation;
+                maxDamageWeightSum = MathF.Max(maxDamageWeightSum, dmgSum);
+            }
+            else
+            {
+                // 经典灾难（战争/外星/丧尸/瘟疫/火灾）按中等覆盖 0.62 估测
+                maxCoverage = MathF.Max(maxCoverage, 0.62f);
+                maxDamageWeightSum = MathF.Max(maxDamageWeightSum, 1.8f);
+            }
+        }
+
+        if (isCompound && (maxCoverage > 0.85f || (maxCoverage >= 0.78f && maxDamageWeightSum >= 2.6f)))
+            return CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier4_Apocalypse);
+
+        if (isCompound || maxCoverage > 0.75f)
+            return CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier3_CityExtinction);
+
+        if (maxCoverage >= 0.55f || maxDamageWeightSum >= 2.2f)
+            return CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier2_RegionalCrisis);
+
+        return CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier1_LocalAnomaly);
+    }
+}
 
 /// <summary>
 /// AI 自主决策的行走目标模式（彻底打破固定地标束缚，支持找特定人物、自由坐标、地标、避险与驻守）
@@ -108,11 +195,12 @@ public sealed class CrisisStep
 }
 
 /// <summary>
-/// 单条初始碎片线索（开局时随机秘密分发给不同专业/身份的 NPC，无人知晓全貌）
+/// 单条初始碎片线索（开局时随机秘密分发给不同专业/身份的 NPC，无人知晓全貌；高烈度灾难含少量待证伪噪点观察）
 /// </summary>
 public sealed record InitialCrisisClue(
     string PreferredOccupationKeyword,
-    string ClueText);
+    string ClueText,
+    bool IsNoise = false);
 
 /// <summary>
 /// NPC 尝试破解危机难题的历史日志条目
@@ -151,18 +239,50 @@ public sealed class CrisisSolutionPlan
     public string SecretRootCause { get; init; } = string.Empty;
     public string DisasterType { get; init; } = string.Empty;
     public bool GeneratedByLlm { get; init; }
-    public List<CrisisStep> Steps { get; init; } = new(4);
-    public List<InitialCrisisClue> InitialClues { get; init; } = new(4);
+    public CrisisComplexityTier ComplexityTier { get; set; } = CrisisComplexityTier.Tier1_LocalAnomaly;
+    public CrisisDifficultySpec DifficultySpec { get; set; } = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier1_LocalAnomaly);
+    public List<CrisisStep> Steps { get; init; } = new(6);
+    public List<InitialCrisisClue> InitialClues { get; init; } = new(18);
 
     /// <summary>
-    /// 通过 NPC 公开喊话、面对面碰头或阶段突破已经浮出水面的线索池（硬上限 8 条）
+    /// 通过 NPC 公开喊话、面对面碰头或阶段突破已经浮出水面的线索池（按烈度档位动态扩容 10~18 条）
     /// </summary>
-    public List<string> DiscoveredClues { get; } = new(8);
-    public List<CrisisAttemptRecord> AttemptHistory { get; } = new(24);
+    public List<string> DiscoveredClues { get; } = new(18);
+    public List<CrisisAttemptRecord> AttemptHistory { get; } = new(32);
+
+    // 最终执行步骤的真实物理部署摩擦状态（方案通过后不再 0 秒瞬间获胜，需经历真实物理部署耗时）
+    public bool FinalDeploymentActive { get; set; }
+    public float FinalDeploymentRequiredHours { get; set; }
+    public float FinalDeploymentElapsedHours { get; set; }
+    public string FinalDeploymentLeadSummary { get; set; } = string.Empty;
+    public bool IsPartialMitigationApplied { get; set; }
+    public float AppliedMitigationPercent { get; set; }
 
     public int SolvedStepCount => Steps.Count(s => s.IsSolved);
     public int TotalStepCount => Steps.Count;
     public bool IsFullySolved => Steps.Count > 0 && Steps.All(s => s.IsSolved);
+    public float FinalDeploymentProgressRatio =>
+        FinalDeploymentRequiredHours > 0.01f
+            ? Math.Clamp(FinalDeploymentElapsedHours / FinalDeploymentRequiredHours, 0f, 1f)
+            : 0f;
+
+    /// <summary>
+    /// 灾前未能在倒计时归零前彻底完工时，按已完成的前序步骤与部署进度计算合理的物理削弱比例（0.0 ~ 0.35）
+    /// </summary>
+    public float ComputePreIgniteMitigationRatio()
+    {
+        if (Steps.Count == 0 || IsFullySolved) return 0f;
+        float stepScore = 0f;
+        for (int i = 0; i < Steps.Count; i++)
+        {
+            if (Steps[i].IsSolved) stepScore += 1.0f;
+            else stepScore += Steps[i].ProgressPercent / 100f * 0.5f;
+        }
+        float ratio = stepScore / Steps.Count;
+        if (FinalDeploymentActive)
+            ratio = MathF.Min(1f, ratio + FinalDeploymentProgressRatio * 0.25f);
+        return Math.Clamp(ratio * 0.35f, 0f, 0.35f);
+    }
 
     public CrisisStep? GetCurrentActiveStep()
     {
@@ -171,35 +291,37 @@ public sealed class CrisisSolutionPlan
         return null;
     }
 
+    public CrisisStep? GetFinalExecutionStep() => Steps.Count > 0 ? Steps[^1] : null;
+
     /// <summary>
-    /// 返回当前逻辑上允许推进的所有未解步骤（解除强制线性死锁）：
-    /// - 前两个独立维度（StepIndex <= 2，如溯源定位 vs 机理/频段破解）可并行/乱序推进；
-    /// - 最终汇总执行步骤（StepIndex >= 3）在前序至少已突破 1 步或前序均已完成时开放评估。
+    /// 返回当前逻辑上允许推进的所有未解步骤（适配 3~6 步动态规模，解除强制线性死锁）：
+    /// - 所有前序溯源/机理/研发/协调维度（StepIndex < TotalStepCount）均可自由并行/乱序推进；
+    /// - 最终汇总落地执行步骤（StepIndex == TotalStepCount）物理上需等所有前序步骤全部攻克后才开放评估。
     /// </summary>
     public List<CrisisStep> GetEvaluableSteps()
     {
         var result = new List<CrisisStep>(Steps.Count);
         if (Steps.Count == 0) return result;
 
-        int unsolvedEarly = 0;
-        int solvedEarly = 0;
+        int finalStepIdx = Steps[^1].StepIndex;
+        int unsolvedPrereq = 0;
         for (int i = 0; i < Steps.Count; i++)
         {
             var s = Steps[i];
-            if (s.StepIndex <= 2)
+            if (s.StepIndex < finalStepIdx)
             {
-                if (s.IsSolved) solvedEarly++;
-                else { unsolvedEarly++; result.Add(s); }
+                if (!s.IsSolved)
+                {
+                    unsolvedPrereq++;
+                    result.Add(s);
+                }
             }
         }
 
-        // 若前序已有至少 1 步突破，或前序全部解开（或本方案不足 3 步），则后续汇总步骤也可进入评估
-        for (int i = 0; i < Steps.Count; i++)
-        {
-            var s = Steps[i];
-            if (s.StepIndex > 2 && !s.IsSolved && (unsolvedEarly == 0 || solvedEarly >= 1))
-                result.Add(s);
-        }
+        // 仅当全部前序维度均已查明攻克，且最终步尚未进入部署或未完全解决时，才开放最终执行步骤
+        var finalStep = Steps[^1];
+        if (!finalStep.IsSolved && unsolvedPrereq == 0)
+            result.Add(finalStep);
 
         if (result.Count == 0)
         {
@@ -207,6 +329,112 @@ public sealed class CrisisSolutionPlan
             if (first != null) result.Add(first);
         }
         return result;
+    }
+
+    /// <summary>
+    /// 确保蓝图严格匹配本局灾难物理烈度档位（补齐 3~6 步与 8~18 条线索，高烈度自动掺入少量现实感待证伪噪点观察）
+    /// </summary>
+    public void EnsureSpecCompliance(CrisisDifficultySpec spec, IReadOnlyList<NPCAgent> agents, int seed)
+    {
+        ComplexityTier = spec.Tier;
+        DifficultySpec = spec;
+
+        var rng = new Random(seed ^ 0x51A7B9);
+        string[] extraStepTemplates =
+        {
+            "交叉核验次生源头与异常读数|由相关人员核对第二受灾方位与地下管网/监测站异常读数，排除错误假说|工程师、技术员|center",
+            "研制针对性物理缓冲/中和耗材|结合已查明的物理机理，制备足量可供全城多点投放的中和剂或屏蔽元件|药剂师、工程师|hospital",
+            "打通多点协同调度与防线共识|联合社区代表与各派协调人确认多点同步执行分工，消除猜忌与资源挤兑|业委会主任、协调代表|center"
+        };
+
+        // 若 LLM 生成的步骤少于本档位要求（例如 Ⅲ/Ⅳ 级需要 5~6 步），在最终执行步之前自然插入独立调查/制备维度
+        while (Steps.Count < spec.StepCount)
+        {
+            var tpl = extraStepTemplates[(Steps.Count - 1 + rng.Next(extraStepTemplates.Length)) % extraStepTemplates.Length].Split('|');
+            int insertPos = Math.Max(0, Steps.Count - 1); // 插在最终执行步之前
+            Steps.Insert(insertPos, new CrisisStep
+            {
+                StepIndex = insertPos + 1,
+                GoalTitle = tpl[0],
+                SecretMethodSummary = tpl[1],
+                SuggestedProfessions = tpl[2],
+                VenueHint = tpl[3],
+                RequiresCollaboration = true,
+                RequiresToolOrResearch = tpl[0].Contains("研制"),
+                RequiresDiplomacy = tpl[0].Contains("共识"),
+                UnlockClueOnComplete = $"核实确认【{tpl[0]}】物理参数达标，可汇入最终全城阻断部署"
+            });
+        }
+
+        // 若超出档位上限则裁剪中间冗余步并保持最后一步为终局执行步
+        while (Steps.Count > spec.StepCount && Steps.Count > 3)
+            Steps.RemoveAt(Steps.Count - 2);
+
+        // 重排连续 StepIndex (1..N)
+        for (int i = 0; i < Steps.Count; i++)
+        {
+            var s = Steps[i];
+            if (s.StepIndex != i + 1)
+            {
+                Steps[i] = new CrisisStep
+                {
+                    StepIndex = i + 1,
+                    GoalTitle = s.GoalTitle,
+                    SecretMethodSummary = s.SecretMethodSummary,
+                    SuggestedProfessions = s.SuggestedProfessions,
+                    VenueHint = s.VenueHint,
+                    RequiresCollaboration = s.RequiresCollaboration,
+                    RequiresToolOrResearch = s.RequiresToolOrResearch,
+                    RequiresDiplomacy = s.RequiresDiplomacy,
+                    UnlockClueOnComplete = s.UnlockClueOnComplete,
+                    ProgressPercent = s.ProgressPercent,
+                    IsSolved = s.IsSolved,
+                    SolvedBySummary = s.SolvedBySummary,
+                    SolvedAtSimHour = s.SolvedAtSimHour
+                };
+            }
+        }
+
+        // 1. 补齐有效线索，确保每一步的核心物理实体/地标/特征均有真实线索支撑（绝不考核未投放暗箱）
+        string[] occKeywords = { "工", "医", "警", "主", "记", "教", "退", "车", "店", "修" };
+        string[] clueAngles = { "现场监测碎片", "专业交叉核查", "值守记录异常", "一线目击比对" };
+        int targetTrueClues = Math.Max(3, spec.InitialClueCount - spec.NoiseClueCount);
+        int stepCursor = 0;
+        int guard = 0;
+        while (InitialClues.Count(c => !c.IsNoise) < targetTrueClues && Steps.Count > 0 && guard++ < 48)
+        {
+            var st = Steps[stepCursor % Steps.Count];
+            string angle = clueAngles[(stepCursor / Steps.Count) % clueAngles.Length];
+            stepCursor++;
+            string rawHint = st.SecretMethodSummary.Length > 30 ? st.SecretMethodSummary[..30] : st.SecretMethodSummary;
+            string clueText = $"{angle}：{st.GoalTitle}方向异常（{rawHint}）";
+            if (clueText.Length > 52) clueText = clueText[..52];
+            if (!InitialClues.Any(c => string.Equals(c.ClueText, clueText, StringComparison.Ordinal)))
+            {
+                string kw = occKeywords[(InitialClues.Count + rng.Next(occKeywords.Length)) % occKeywords.Length];
+                InitialClues.Add(new InitialCrisisClue(kw, clueText, IsNoise: false));
+            }
+        }
+
+        // 2. 按烈度档位补足现实感待证伪噪点观察（仅作局部误判干扰，迫使 AI 多方交叉印证，裁判绝不拿噪点卡人）
+        string[] noisePool =
+        {
+            "未核实传闻：有路人怀疑只是老城区地下燃气管网轻微泄漏，未必与高空异象有关",
+            "局部错觉观察：东郊变电站跳闸时曾出现短暂绿光，有人猜测单靠断电就能完全停住灾变",
+            "未经交叉印证的目击：南城口水井出现浑浊，但暂无法确认是否与本次核心污染源同源",
+            "过时检测读数：清晨旧气象站传感器一度报错归零，有人据此以为异象已自行消退"
+        };
+        int noiseAdded = InitialClues.Count(c => c.IsNoise);
+        int noiseOffset = rng.Next(noisePool.Length);
+        for (int n = 0; n < noisePool.Length && noiseAdded < spec.NoiseClueCount && InitialClues.Count < spec.InitialClueCount; n++)
+        {
+            string nTxt = noisePool[(n + noiseOffset) % noisePool.Length];
+            if (!InitialClues.Any(c => string.Equals(c.ClueText, nTxt, StringComparison.Ordinal)))
+            {
+                InitialClues.Add(new InitialCrisisClue(occKeywords[(n * 3) % occKeywords.Length], nTxt, IsNoise: true));
+                noiseAdded++;
+            }
+        }
     }
 
     /// <summary>
@@ -316,24 +544,30 @@ public sealed class CrisisSolutionPlan
         if (trimmed.Length > 56) trimmed = trimmed[..56];
         if (DiscoveredClues.Any(c => string.Equals(c, trimmed, StringComparison.Ordinal))) return false;
         DiscoveredClues.Add(trimmed);
-        if (DiscoveredClues.Count > 8)
+        int maxClues = Math.Max(8, DifficultySpec.MaxPublicClues);
+        if (DiscoveredClues.Count > maxClues)
             DiscoveredClues.RemoveAt(0);
         return true;
     }
 
     /// <summary>
-    /// 为 AI 生成绝不剧透的当前公开展板：只包含已公开线索、已攻克阶段与各阶段匿名进度（支持并行推进），绝不泄露未解内容
+    /// 为 AI 生成绝不剧透的当前公开展板：只包含已公开线索、本局烈度档位、各阶段进度与最终物理部署状态
     /// </summary>
     public object BuildNonSpoilerBoardForAi()
     {
         var solvedNames = Steps.Where(s => s.IsSolved).Select(s => $"第{s.StepIndex}步:{s.GoalTitle}").ToList();
         var stageProgress = Steps.Select(s => $"阶段{s.StepIndex}:{(s.IsSolved ? "已破" : $"{s.ProgressPercent}%")}").ToArray();
+        string? deployStatus = FinalDeploymentActive
+            ? $"最终物理部署进行中({FinalDeploymentElapsedHours:F1}h/{FinalDeploymentRequiredHours:F1}h，需同伴与工具协作加速)"
+            : null;
         return new
         {
             canPreventBeforeIgnite = !IsFullySolved,
+            complexityTier = DifficultySpec.TierLabel,
             solvedSteps = $"{SolvedStepCount}/{TotalStepCount}",
             stageProgress,
-            parallelHint = "前序独立维度可并行突破，无需死等单一顺序",
+            finalDeployment = deployStatus,
+            parallelHint = "前序独立维度可并行推进，单次推演需多方接力验证，最终步需真实物理部署耗时",
             completedMilestones = solvedNames.Count > 0 ? solvedNames : null,
             publicClues = DiscoveredClues.Count > 0 ? DiscoveredClues.TakeLast(6).ToArray() : null
         };
@@ -368,7 +602,13 @@ public sealed class CrisisSolutionPlan
         string leadJob = PickExistingJob(agents, new[] { "主任", "记者", "教授", "教师", "警察", "刑警", "交警", "退伍" }, "协调代表");
 
         int variant = rng.Next(0, 3);
-        if (disasterName.Contains("瘟疫", StringComparison.Ordinal))
+        if (disasterName.Contains("瘟疫", StringComparison.Ordinal)
+            || disasterName.Contains("病毒", StringComparison.Ordinal)
+            || disasterName.Contains("孢子", StringComparison.Ordinal)
+            || disasterName.Contains("毒", StringComparison.Ordinal)
+            || disasterName.Contains("酸雨", StringComparison.Ordinal)
+            || disasterName.Contains("菌", StringComparison.Ordinal)
+            || disasterName.Contains("核", StringComparison.Ordinal))
         {
             return new CrisisSolutionPlan
             {

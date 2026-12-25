@@ -34,7 +34,9 @@ public partial class MainSandboxController : Node3D
 	private SimulationEngine _engine = null!;
 	private LLMScheduler _llmScheduler = null!;
 	private DisasterArchiveLibrary _archiveLibrary = null!;
+	private CivilizationRelicBank _relicBank = null!;
 	private SurvivorLineageStore _lineageStore = null!;
+	private CivilizationRelic? _inspectedRelic;
 	private AppearanceGene[] _genes = Array.Empty<AppearanceGene>();
 	private string _activeDisasterTitle = "城市特大火灾";
 
@@ -159,10 +161,11 @@ public partial class MainSandboxController : Node3D
 			? (OS.HasFeature("macos") ? OS.GetUserDataDir() : OS.GetExecutablePath().GetBaseDir())
 			: ProjectSettings.GlobalizePath("res://..");
 		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
+		_relicBank = CivilizationRelicBank.LoadOrCreate(System.IO.Path.Combine(dataDir, "CivilizationRelicBank.json"));
 		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
 
-		// 可配置本地并发推理（读取环境变量 LLM_MAX_PARALLEL，范围 1~4，默认 2 适配本地 Ollama OLLAMA_NUM_PARALLEL=2）
-		int maxParallel = 2;
+		// 可配置本地并发推理（读取环境变量 LLM_MAX_PARALLEL，范围 1~4；本地 8GB 显存 Strata/Ollama 默认 1 并发 + 静态前缀缓存吞吐最优且零排队延迟）
+		int maxParallel = 1;
 		string? envParallel = System.Environment.GetEnvironmentVariable("LLM_MAX_PARALLEL");
 		if (!string.IsNullOrWhiteSpace(envParallel) && int.TryParse(envParallel.Trim(), out int parsedPar))
 			maxParallel = Mathf.Clamp(parsedPar, 1, 4);
@@ -435,8 +438,12 @@ public partial class MainSandboxController : Node3D
 
 		_engine = new SimulationEngine(cfg, _lineageStore, modules)
 		{
-			ArchiveLibrary = _archiveLibrary
+			ArchiveLibrary = _archiveLibrary,
+			RelicBank = _relicBank
 		};
+		_engine.LoadWorldRelicsFromBank();
+		_inspectedRelic = null;
+		WorldAndTrafficRenderer.ResetNpcFootSmoothing();
 		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
 		_selectedNpcId = 0;
 		_followSelectedNpc = false;
@@ -507,6 +514,24 @@ public partial class MainSandboxController : Node3D
 
 	private void HandleGroundClick(Vector3 worldPos)
 	{
+		// 1. 优先检测是否点击了 3D 地图上的存世文明遗物废墟信标（14m 内）
+		CivilizationRelic? bestRelic = null;
+		float bestRelicD2 = 14f * 14f;
+		var relics = _engine.ActiveWorldRelics;
+		for (int i = 0; i < relics.Count; i++)
+		{
+			var r = relics[i];
+			if (r.IsCatalogedInArchive) continue;
+			float dx = r.X - worldPos.X;
+			float dz = r.Z - worldPos.Z;
+			float d2 = dx * dx + dz * dz;
+			if (d2 < bestRelicD2)
+			{
+				bestRelicD2 = d2;
+				bestRelic = r;
+			}
+		}
+
 		int bestId = -1;
 		float bestD2 = 400f; // 20m 拾取半径
 		var agents = _engine.Agents;
@@ -522,8 +547,22 @@ public partial class MainSandboxController : Node3D
 			}
 		}
 
+		if (bestRelic != null && bestRelicD2 <= bestD2)
+		{
+			_inspectedRelic = bestRelic;
+			string body = bestRelic.IsReadable
+				? $"「{bestRelic.RenderedMessage}」"
+				: $"【无字残骸】{bestRelic.DestructionNote}";
+			string banner = $"🏺 第{bestRelic.OriginGeneration}世遗物 [{bestRelic.GetCarrierLabel()}·完整度{bestRelic.Integrity * 100f:F0}%] 作者:{bestRelic.AuthorRole}{bestRelic.AuthorName} — {body}";
+			if (_lblStreamThinkingBar != null) _lblStreamThinkingBar.Text = banner;
+			_newsQueue.Enqueue(new NewsAlertEvent(NewsAlertSeverity.Info, banner, bestRelic.X, bestRelic.Z));
+			RefreshHudText();
+			return;
+		}
+
 		if (bestId >= 0)
 		{
+			_inspectedRelic = null;
 			FocusNpcById(bestId, zoomDistance: Mathf.Min(_camera.Distance, 68f));
 		}
 	}
@@ -1820,7 +1859,9 @@ public partial class MainSandboxController : Node3D
 		rankSb.AppendLine("【🏆 哪种自救方式活下来的人最多？（跨全部已完成轮次实测聚合）】");
 		if (analysis.StrategyRankings.Count == 0)
 		{
-			rankSb.AppendLine("  尚未完成第 1 轮实验。每局结束后，幸存者会自动封存记忆进入下一轮，此处将实时汇总各路线的存活率高低！");
+			rankSb.AppendLine(analysis.CompletedRounds > 0
+				? $"  当前已完成 {analysis.CompletedRounds} 轮均在灾前成功化解，暂无灾爆期单干/抱团存活样本。"
+				: "  尚未完成第 1 轮实验。每局结束后，幸存者会自动封存记忆进入下一轮，此处将实时汇总各路线的存活率高低！");
 		}
 		else
 		{
@@ -2014,9 +2055,13 @@ public partial class MainSandboxController : Node3D
 
 		bool revealedAll = _engine.IsCompleted || plan.IsFullySolved;
 		string sourceTag = plan.GeneratedByLlm ? "本地大模型本局动态随机原创" : "随机蓝图";
+		string tierTag = plan.DifficultySpec.TierLabel;
+		string deployTag = plan.FinalDeploymentActive
+			? $" | 🔧 最终物理部署中 ({plan.FinalDeploymentElapsedHours:F1}h/{plan.FinalDeploymentRequiredHours:F1}h)"
+			: string.Empty;
 		_lblCrisisSubtitle.Text = revealedAll
-			? $"真相已揭晓：《{plan.Title}》（{sourceTag}） | 总进度：{plan.SolvedStepCount}/{plan.TotalStepCount}"
-			: $"本局隐藏危机方案已就绪（{sourceTag} · 对观察者与 NPC 全程保密） | 攻克进度：{plan.SolvedStepCount}/{plan.TotalStepCount}";
+			? $"真相已揭晓：《{plan.Title}》[{tierTag}]（{sourceTag}） | 总进度：{plan.SolvedStepCount}/{plan.TotalStepCount}"
+			: $"本局隐藏危机方案 [{tierTag}]（{sourceTag} · 对观察者与 NPC 全程保密） | 攻克进度：{plan.SolvedStepCount}/{plan.TotalStepCount}{deployTag}";
 
 		void AddCard(string text, Color border)
 		{
@@ -2125,8 +2170,8 @@ public partial class MainSandboxController : Node3D
 		if (_engine.LastArchiveOutcome is ArchiveSaveOutcome archOutcome)
 		{
 			string archBadge = archOutcome.Archived
-				? $"\n📚 抗灾资料馆已归档：{archOutcome.Reason}（当前共 {_archiveLibrary.Count} 卷，供后续 AI 自主研读进化！）"
-				: $"\n📚 资料馆评估：{archOutcome.Reason}（当前馆藏 {_archiveLibrary.Count} 卷）";
+				? $"\n📊 观察者上帝战报已记录：{archOutcome.Reason}（仅限玩家复盘，NPC 不可见；世界内资料馆现存 {_relicBank.CatalogedCount} 件真实传世遗物）"
+				: $"\n📊 观察者战报：{archOutcome.Reason}（世界内资料馆现存 {_relicBank.CatalogedCount} 件真实传世遗物）";
 			_lblEndgameSubtitle.Text += archBadge;
 		}
 		if (_engine.LastGenerationMetric is GenerationRunMetric gm)
@@ -2191,8 +2236,38 @@ public partial class MainSandboxController : Node3D
 		}
 		_lblEndgameStatsLeft.Text = leftSb.ToString().TrimEnd();
 
-		// 右侧：KOL 势力最终胜负排行
+		// 右侧：本世代文明火种留存 + KOL 势力最终胜负排行
 		var rightSb = new StringBuilder();
+		rightSb.AppendLine("【🕯️ 本世代文明火种留存（跨世代考古实体）】");
+		if (_engine.LastRelicSettlement is RelicSettlementSummary relSum)
+		{
+			if (relSum.IsCivilizationGap)
+			{
+				rightSb.AppendLine("  ⚠️ 本世代未留下任何可读记录，文明出现断代！");
+				if (relSum.DestroyedRemnantCount > 0)
+					rightSb.AppendLine($"  （仅余 {relSum.DestroyedRemnantCount} 处彻底损毁的无字残骸，后世将无法读出真相）");
+			}
+			else if (relSum.TotalCreatedThisRun == 0)
+			{
+				rightSb.AppendLine("  本轮未有 NPC 停下逃生脚步进行物理留痕（幸存老兵口耳相传记忆仍将延续）。");
+			}
+			else
+			{
+				rightSb.AppendLine($"  共留痕 {relSum.TotalCreatedThisRun} 件：完整/入馆 {relSum.IntactOrCatalogedCount} · 半残缺 {relSum.PartialReadableCount} · 毁灭残骸 {relSum.DestroyedRemnantCount}");
+				foreach (var rel in relSum.SettledRelics.Take(6))
+				{
+					string contentPreview = rel.IsReadable
+						? $"「{(rel.RenderedMessage.Length > 42 ? rel.RenderedMessage[..42] + "…" : rel.RenderedMessage)}」"
+						: $"（{rel.DestructionNote}）";
+					rightSb.AppendLine($"  • [{rel.GetCarrierLabel()}·{rel.GetShortStatusTag()}] {rel.AuthorRole}{rel.AuthorName}: {contentPreview}");
+				}
+			}
+		}
+		else
+		{
+			rightSb.AppendLine("  未挂载遗物仓库。");
+		}
+		rightSb.AppendLine("");
 		rightSb.AppendLine("【最终 KOL 势力胜负榜（以存活人数与余粮排序）】");
 		if (report.TopFactions.Count == 0)
 		{
@@ -2670,7 +2745,9 @@ public partial class MainSandboxController : Node3D
 
 			string personaTxt = !string.IsNullOrWhiteSpace(n.PersonaBio)
 				? EscapeBbcode(n.PersonaBio)
-				: "等待 AI 大脑首次流式唤醒...";
+				: (n.AiDecisionCount > 0
+					? "已独立觉醒（按自身性格与实时灾情自主推演决策）"
+					: "等待 AI 大脑首次流式唤醒...");
 			bb.AppendLine($"[color=#7DD3FC]🧠 独立人格[/color] [color=#94A3B8](思考{n.AiDecisionCount}次 · 确信{n.DisasterConfidence * 100:F0}%)[/color]");
 			bb.AppendLine($"{personaTxt}");
 

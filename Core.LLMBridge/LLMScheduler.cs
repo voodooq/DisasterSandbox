@@ -335,11 +335,27 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 0.4 消费危机破解尝试的客观裁决结果
+        // 0.4 消费危机破解尝试的客观裁决结果；一旦攻克任意阶段且尚未全破，立刻高优唤醒 2 位持有线索的存活同伴接力推进下一阶段！
         while (_completedCrisisEvals.TryDequeue(out var evalItem))
         {
             if (evalItem.ActorId >= 0 && evalItem.ActorId < engine.Agents.Count)
-                engine.ApplyCrisisAttemptEvaluation(engine.Agents[evalItem.ActorId], evalItem.Approach, evalItem.Eval);
+            {
+                bool advancedStage = engine.ApplyCrisisAttemptEvaluation(engine.Agents[evalItem.ActorId], evalItem.Approach, evalItem.Eval);
+                if (advancedStage && engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+                {
+                    int woke = 0;
+                    for (int i = 0; i < engine.Agents.Count && woke < 2; i++)
+                    {
+                        var peer = engine.Agents[i];
+                        if (!peer.IsAlive || peer.HasEscapedRegion || peer.Id == evalItem.ActorId || peer.KnownClues.Count == 0) continue;
+                        if (Gate.Enqueue(peer.Id, TriggerPriority.P1_KeyRole, "前序难题已突破，立即接力推演下一阶段", _clockSec, bypassCooldown: true))
+                        {
+                            peer.PushMemory(engine.ElapsedSimHours, $"获悉前序危机难题已突破（当前进度 {engine.CrisisPlan.SolvedStepCount}/{engine.CrisisPlan.TotalStepCount}），需立即结合已有线索推进剩余未解阶段！", 0.92f);
+                            woke++;
+                        }
+                    }
+                }
+            }
         }
 
         // 等待开局 AI 原创动态灾难确立后再生成契合该灾难的危机蓝图，避免单卡并发竞争
@@ -600,9 +616,10 @@ public sealed class LLMScheduler : IDisposable
         float remainingHours = engine.RemainingCountdownHours;
         float simHour = engine.ElapsedSimHours;
         int maxKols = engine.Kols.MaxKols;
-        string? archiveCatalogHint = engine.ArchiveLibrary?.GetCatalogHintForDisaster(disasterName);
+        // 彻底切断上帝战报通道：城市资料馆仅向 AI 展示 CivilizationRelicBank 中已入库的真实传世遗物（若无则文明断代）
+        string? archiveCatalogHint = null;
         IReadOnlyList<ArchiveIndexEntry>? archiveIndex = singleStreaming
-            ? engine.ArchiveLibrary?.BuildCompactIndexForAi(disasterName, maxEntries: 6)
+            ? engine.RelicBank?.BuildCatalogIndexForAi(maxEntries: 6)
             : null;
         string disasterDetail = engine.GetDisasterMechanismBrief();
         // 仅在灾前倒计时窗口（remainingHours > 0）注入危机展板；灾爆后立即卸载，既瘦身 Prompt 提速，又杜绝灾后误触灾前裁判！
@@ -611,6 +628,9 @@ public sealed class LLMScheduler : IDisposable
             : null;
         object? singleSpatialContext = singleStreaming
             ? BuildSpatialContextForNpc(engine, batchSnapshots[0].Snapshot)
+            : null;
+        string? legacyActionHint = singleStreaming
+            ? BuildLegacyHintForNpc(engine, engine.Agents[batchSnapshots[0].Snapshot.Id])
             : null;
         LLMRunMode modeSnapshot = Mode;
 
@@ -663,7 +683,8 @@ public sealed class LLMScheduler : IDisposable
                         visionCaption: visionCaption,
                         archiveIndex: archiveIndex,
                         disasterDetail: disasterDetail,
-                        leaderCandidates: leaderCandidatesPayload.Count > 0 ? leaderCandidatesPayload : null);
+                        leaderCandidates: leaderCandidatesPayload.Count > 0 ? leaderCandidatesPayload : null,
+                        legacyActionHint: legacyActionHint);
 
                     if (dir != null)
                     {
@@ -795,9 +816,12 @@ public sealed class LLMScheduler : IDisposable
 
     private void RequestDynamicCrisisPlanGeneration(SimulationEngine engine, string disasterName)
     {
+        var spec = CrisisComplexityCalculator.Evaluate(engine.Disasters);
         if (Mode == LLMRunMode.DemoMock)
         {
-            engine.InstallCrisisPlan(CrisisSolutionPlan.CreateRandomizedFallback(disasterName, engine.Agents, engine.Config.Seed));
+            var mockPlan = CrisisSolutionPlan.CreateRandomizedFallback(disasterName, engine.Agents, engine.Config.Seed);
+            mockPlan.EnsureSpecCompliance(spec, engine.Agents, engine.Config.Seed);
+            engine.InstallCrisisPlan(mockPlan);
             return;
         }
 
@@ -806,14 +830,24 @@ public sealed class LLMScheduler : IDisposable
         int seed = engine.Config.Seed;
         string disasterDetail = engine.GetDisasterMechanismBrief();
         var track = Mode == LLMRunMode.LocalOllama ? LLMTrack.LocalHighFreq : LLMTrack.CloudHighQuality;
-        var fallbackPlan = CrisisSolutionPlan.CreateRandomizedFallback(disasterName, engine.Agents, seed);
+        var agentsSnap = engine.Agents.ToList();
+        var fallbackPlan = CrisisSolutionPlan.CreateRandomizedFallback(disasterName, agentsSnap, seed);
+        fallbackPlan.EnsureSpecCompliance(spec, agentsSnap, seed);
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var llmPlan = await Client.GenerateCrisisPlanAsync(disasterName, occupations, seed, track, _lifetimeCts.Token, disasterDetail);
-                _generatedCrisisPlans.Enqueue(llmPlan ?? fallbackPlan);
+                var llmPlan = await Client.GenerateCrisisPlanAsync(disasterName, occupations, seed, track, _lifetimeCts.Token, disasterDetail, spec);
+                if (llmPlan != null)
+                {
+                    llmPlan.EnsureSpecCompliance(spec, agentsSnap, seed);
+                    _generatedCrisisPlans.Enqueue(llmPlan);
+                }
+                else
+                {
+                    _generatedCrisisPlans.Enqueue(fallbackPlan);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -825,6 +859,40 @@ public sealed class LLMScheduler : IDisposable
     /// <summary>
     /// 为单个 AI 构建极简空间地图认知（自身位置、城市关键方位坐标与 5 位附近/不同专业同行坐标），赋能自主自由寻路！
     /// </summary>
+    /// <summary>
+    /// 严格条件化生成物理留痕提示（仅通过 user JSON activeHints 注入，绝不改动静态 System Prompt）：
+    /// 仅在灾难已爆发（RemainingCountdownHours <= 0）且 NPC 处于真实绝境或高伤亡载体条件时提供客观可用载体说明；
+    /// 绝不诱导或催促健康市民写遗言！
+    /// </summary>
+    private static string? BuildLegacyHintForNpc(SimulationEngine engine, NPCAgent npc)
+    {
+        if (engine.RemainingCountdownHours > 0f || !npc.IsAlive || npc.HasEscapedRegion || npc.HasCreatedRelicThisRun)
+            return null;
+
+        float localHazard = engine.Grid.SampleHazardAt(npc.X, npc.Z);
+        float aliveRatio = engine.Agents.Count > 0 ? engine.AliveCount / (float)engine.Agents.Count : 1f;
+        bool inDespair = npc.Health < 0.50f || npc.SuppliesDays < 0.80f || localHazard > 0.25f || npc.IsBleeding || npc.IsTrapped;
+        bool heavyCasualtiesAtNode = aliveRatio <= 0.45f && (npc.ShelteredInId.HasValue || npc.InSafeZone);
+        if (!inDespair && !heavyCasualtiesAtNode)
+            return null;
+
+        var carriers = engine.GetAvailableLegacyCarriers(npc);
+        if (carriers.Count == 0) return null;
+
+        var parts = new List<string>(carriers.Count);
+        for (int i = 0; i < carriers.Count; i++)
+        {
+            parts.Add(carriers[i] switch
+            {
+                RelicCarrierType.ShelterCapsule => "shelter_capsule(密封盒,停10s,抗火毒EMP怕塌陷)",
+                RelicCarrierType.RadioBeacon => "radio_beacon(电台信标,停7s,远距可截获怕EMP)",
+                RelicCarrierType.EntrustedNote => "entrusted_note(托付15m内同伴,停4s,随其生还入馆)",
+                _ => "site_inscription(原址刻字,停3s,易损)"
+            });
+        }
+        return $" 绝境可选legacyAction(非必选,执行将暂停逃生耗体力):可用[{string.Join("/", parts)}]。";
+    }
+
     private static object BuildSpatialContextForNpc(SimulationEngine engine, NPCAgent me)
     {
         var layout = engine.Layout;
@@ -1005,7 +1073,7 @@ public sealed class LLMScheduler : IDisposable
             {
                 npc.RequestedStudyCaseCode = item.Directive.RequestedStudyCaseCode;
                 // 若 AI 指定了想学的卷号且正身处资料馆附近，立刻借阅对应卷宗
-                if (engine.ArchiveLibrary != null && engine.ArchiveLibrary.Count > 0)
+                if (engine.RelicBank != null && engine.RelicBank.CatalogedCount > 0)
                     engine.TryStudyAtArchiveLibrary(npc, bypassDistanceCheck: false);
             }
 
@@ -1066,6 +1134,12 @@ public sealed class LLMScheduler : IDisposable
             if (item.Directive.ShelterOrder is ShelterActionOrder shOrder)
             {
                 engine.ApplyShelterAction(npc, shOrder);
+            }
+
+            // 0.17 绝境 NPC 自主物理留痕（暂停移动逃生并消耗体力，封存存在与警示留给下一世代）
+            if (item.Directive.LegacyOrder is LegacyActionOrder legOrder)
+            {
+                engine.ApplyNpcLegacyAction(npc, legOrder);
             }
 
             // 0.2 仅在灾前窗口（RemainingCountdownHours > 0）处理线索分享与危机化解尝试；拦截纯求生发言误入裁判

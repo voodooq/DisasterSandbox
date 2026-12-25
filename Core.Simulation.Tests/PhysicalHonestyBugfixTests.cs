@@ -252,6 +252,24 @@ public sealed class PhysicalHonestyBugfixTests
         }
     }
 
+    [Fact]
+    public void SafeZoneBorder_TerrainHeight_ShouldBeStrictlyContinuousWithNoVerticalCliff()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 4299, maxKols: 3);
+        var layout = Core.Simulation.World.CityLayout.Build(cfg);
+
+        float sz = layout.SafeZoneZ;
+        float half = layout.HalfSize;
+        for (int i = -20; i <= 20; i++)
+        {
+            float x = half * (i / 21f);
+            float ySouth = layout.SampleTerrainHeight(x, sz + 0.05f);
+            float yNorth = layout.SampleTerrainHeight(x, sz - 0.05f);
+            float diff = MathF.Abs(ySouth - yNorth);
+            Assert.True(diff < 0.15f, $"北山安全区边界 x={x:F1} 处存在垂直高度断崖！南侧={ySouth:F2}m, 北侧={yNorth:F2}m, 差值={diff:F2}m");
+        }
+    }
+
     private sealed class StaticJsonHandler : HttpMessageHandler
     {
         private readonly string _json;

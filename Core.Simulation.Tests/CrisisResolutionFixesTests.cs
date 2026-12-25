@@ -88,7 +88,7 @@ public sealed class CrisisResolutionFixesTests
         Assert.Contains(evalSteps, s => s.StepIndex == 2);
         Assert.DoesNotContain(evalSteps, s => s.StepIndex == 3);
 
-        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索直接攻克第 2 步
+        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索接力攻克第 2 步（单次受物理上限封顶，需多轮接力验证！）
         var actor = new NPCAgent { Id = engine.Agents[0].Id, Name = "朱思远", Occupation = "退伍工兵" };
         actor.KnownClues.Add("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
         actor.KnownClues.Add("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
@@ -102,23 +102,147 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(2, detEval.MatchedStepIndex);
         Assert.True(detEval.Advanced);
 
-        bool completed = engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz电子干扰阻断装置", detEval);
-        Assert.True(completed || plan.Steps[1].ProgressPercent >= 40);
+        // 第 1 次接力：受单次物理上限（Ⅰ级 50%）封顶，不能 1 句话瞬秒 100%
+        engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz电子干扰阻断装置", detEval);
+        Assert.Equal(50, plan.Steps[1].ProgressPercent);
+        Assert.False(plan.Steps[1].IsSolved);
         Assert.Equal(0, plan.Steps[0].ProgressPercent); // 未错误累加到第 1 步
 
-        // 若第 2 步攻克，第 3 步也应进入可评估列表
-        if (!plan.Steps[1].IsSolved)
-        {
-            engine.ApplyCrisisAttemptEvaluation(
-                actor,
-                "完成0.3MHz电子干扰阻断装置验证",
-                new CrisisEvaluationResult(true, true, 100, "成功攻克干扰装置", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
-        }
+        // 第 2 次接力验证推至 100% 攻克第 2 步
+        engine.ApplyCrisisAttemptEvaluation(
+            actor,
+            "完成0.3MHz电子干扰阻断装置验证",
+            new CrisisEvaluationResult(true, true, 100, "成功攻克干扰装置", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
 
         Assert.True(plan.Steps[1].IsSolved);
         Assert.False(plan.Steps[0].IsSolved);
         Assert.Equal(1, plan.SolvedStepCount);
+        // 第 3 步为汇总最终落地执行步骤，物理上需等第 1、2 步均查明后才开放，防止未定位源头就提前封堵
+        Assert.DoesNotContain(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
+
+        // 2 轮接力补齐第 1 步后，第 3 步立即开放
+        engine.ApplyCrisisAttemptEvaluation(
+            actor,
+            "勘查城郊废弃信号塔灼蚀铁门定位载波发射器",
+            new CrisisEvaluationResult(true, true, 100, "初步定位信号源", null, MatchedStepIndex: 1));
+        engine.ApplyCrisisAttemptEvaluation(
+            actor,
+            "核实城郊废弃信号塔地下机房载波坐标",
+            new CrisisEvaluationResult(true, true, 100, "已精准定位信号源", plan.Steps[0].UnlockClueOnComplete, MatchedStepIndex: 1));
         Assert.Contains(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
+    }
+
+    [Fact]
+    public void JudgeNegationGuard_AndDisasterAvertedLineageStats_WorkCorrectly()
+    {
+        // 1. 裁判评语自相矛盾护栏：含“尚未/未能/未比对”等否定词不得放水判 stepCompleted=true
+        Assert.True(DualTrackLLMClient.ContainsUnfinishedNegation("碳酸锂阻断膜封住孢子通道，但尚未比对排水图锁定渗水主巢"));
+        Assert.False(DualTrackLLMClient.ContainsUnfinishedNegation("成功比对排水图并精准锁定B7防空段渗水主巢！"));
+
+        // 2. 灾前化解局（DisasterAvertedVictory）应单独归因“协作破局”，老兵文案不再误写“撑过灾期”，且老兵传承上限 70%
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 20, seed: 4105, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+        var plan = BuildThreeStepNanoPlan();
+        engine.InstallCrisisPlan(plan);
+
+        var actor = engine.Agents[0];
+        // 每步经 2 轮接力攻克
+        engine.ApplyCrisisAttemptEvaluation(actor, "勘查信号塔定位源头1", new CrisisEvaluationResult(true, true, 100, "推进1", null, 1));
+        engine.ApplyCrisisAttemptEvaluation(actor, "勘查信号塔定位源头2", new CrisisEvaluationResult(true, true, 100, "攻克1", null, 1));
+        engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz干扰装置1", new CrisisEvaluationResult(true, true, 100, "推进2", null, 2));
+        engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz干扰装置2", new CrisisEvaluationResult(true, true, 100, "攻克2", null, 2));
+        // 第 3 步推满 100% 后启动最终物理部署倒计时（不再 0 秒瞬间获胜！）
+        engine.ApplyCrisisAttemptEvaluation(actor, "全城同步部署干扰覆盖1", new CrisisEvaluationResult(true, true, 100, "推进3", null, 3));
+        engine.ApplyCrisisAttemptEvaluation(actor, "全城同步部署干扰覆盖2", new CrisisEvaluationResult(true, true, 100, "启动部署", null, 3));
+        Assert.True(plan.FinalDeploymentActive);
+        Assert.Equal(SimulationEndState.Running, engine.EndState);
+
+        // 推进模拟时间完成物理部署倒计时 -> 触发灾前化解大捷
+        for (int i = 0; i < 40 && !engine.IsCompleted; i++)
+            engine.Step(0.5f, simHoursPerSec: 0.25f);
+
+        Assert.Equal(SimulationEndState.DisasterAvertedVictory, engine.EndState);
+
+        string tempPath = Path.Combine(Path.GetTempPath(), $"lineage_averted_{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = Core.Simulation.Analytics.SurvivorLineageStore.LoadOrCreate(tempPath);
+            var report = engine.GenerateReport();
+            var metric = store.RecordCompletedRun(engine, report);
+
+            Assert.True(metric.WasDisasterAverted);
+            Assert.Contains("协作破局", metric.WinningMethodNote);
+            Assert.DoesNotContain("单打独斗", metric.WinningMethodNote);
+            Assert.True(store.ActiveVeteranCount <= 14, $"20人局老兵上限应<=14(70%)以保留新人，实际={store.ActiveVeteranCount}");
+            var vet = store.GetActiveVeteransSnapshot()[0];
+            Assert.Contains("灾前协作破局", vet.CarryoverMemories[0]);
+            Assert.DoesNotContain("撑过灾期", vet.CarryoverMemories[0]);
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void CrisisComplexityTiers_ScaleStepsCluesAndNoise_AndPartialProgressMitigatesInitialHazard()
+    {
+        // 1. 验证 4 档灾难物理烈度自动映射
+        var t1Mod = new ProceduralDisasterModule(new DynamicDisasterProfile { Name = "局部毒雾", CoverageRatio = 0.45f, ToxicBio = 0.7f }, 1);
+        var t2Mod = new ProceduralDisasterModule(new DynamicDisasterProfile { Name = "广域风暴", CoverageRatio = 0.65f, KineticShock = 0.9f }, 2);
+        var t3Mod = new ProceduralDisasterModule(new DynamicDisasterProfile { Name = "全城烈焰", CoverageRatio = 0.80f, FireHeat = 1.0f }, 3);
+        var t4ModA = new ProceduralDisasterModule(new DynamicDisasterProfile { Name = "灭世熔岩", CoverageRatio = 0.90f, FireHeat = 1.0f, KineticShock = 0.9f }, 4);
+        var t4ModB = new ProceduralDisasterModule(new DynamicDisasterProfile { Name = "灭世毒渊", CoverageRatio = 0.88f, ToxicBio = 1.0f, EmpDisrupt = 0.9f }, 5);
+
+        var s1 = CrisisComplexityCalculator.Evaluate(new IDisasterModule[] { t1Mod });
+        var s2 = CrisisComplexityCalculator.Evaluate(new IDisasterModule[] { t2Mod });
+        var s3 = CrisisComplexityCalculator.Evaluate(new IDisasterModule[] { t3Mod });
+        var s3Comp = CrisisComplexityCalculator.Evaluate(new IDisasterModule[] { t1Mod, t2Mod });
+        var s4 = CrisisComplexityCalculator.Evaluate(new IDisasterModule[] { t4ModA, t4ModB });
+
+        Assert.Equal(CrisisComplexityTier.Tier1_LocalAnomaly, s1.Tier);
+        Assert.Equal(3, s1.StepCount);
+        Assert.Equal(8, s1.InitialClueCount);
+
+        Assert.Equal(CrisisComplexityTier.Tier2_RegionalCrisis, s2.Tier);
+        Assert.Equal(4, s2.StepCount);
+        Assert.Equal(12, s2.InitialClueCount);
+
+        Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3.Tier);
+        Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3Comp.Tier);
+        Assert.Equal(5, s3.StepCount);
+        Assert.Equal(15, s3.InitialClueCount);
+
+        Assert.Equal(CrisisComplexityTier.Tier4_Apocalypse, s4.Tier);
+        Assert.Equal(6, s4.StepCount);
+        Assert.Equal(18, s4.InitialClueCount);
+
+        // 2. 验证 EnsureSpecCompliance 自动对齐步骤数与含噪点线索数
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4106, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { t4ModA, t4ModB });
+        var plan = CrisisSolutionPlan.CreateRandomizedFallback("灭世双灾", engine.Agents, 4106);
+        plan.EnsureSpecCompliance(s4, engine.Agents, 4106);
+        Assert.Equal(6, plan.Steps.Count);
+        Assert.Equal(18, plan.InitialClues.Count);
+        Assert.True(plan.InitialClues.Count(c => c.IsNoise) >= 3);
+
+        // 3. 验证灾爆前攻克了部分步骤但未完工 -> 灾爆时按比例物理削弱初始灾场（最高 35%）
+        engine.InstallCrisisPlan(plan);
+        plan.Steps[0].IsSolved = true;
+        plan.Steps[0].ProgressPercent = 100;
+        plan.Steps[1].IsSolved = true;
+        plan.Steps[1].ProgressPercent = 100;
+        plan.Steps[2].IsSolved = true;
+        plan.Steps[2].ProgressPercent = 100;
+
+        float expectedMit = plan.ComputePreIgniteMitigationRatio();
+        Assert.True(expectedMit >= 0.15f && expectedMit <= 0.35f);
+
+        while (engine.RemainingCountdownHours > 0f)
+            engine.Step(1.0f, simHoursPerSec: 10f);
+
+        Assert.True(plan.IsPartialMitigationApplied);
+        Assert.True(plan.AppliedMitigationPercent >= 15f);
     }
 
     [Fact]

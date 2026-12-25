@@ -134,11 +134,20 @@ public sealed class ArchiveLibraryTests
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 505, maxKols: 5);
         var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
 
-        var lib = new DisasterArchiveLibrary();
-        lib.TryArchiveRun(
-            MakeReport("僵尸潮爆发", 7777, 40),
-            new[] { new ArchiveTimelineStep { SimHour = 3f, RemainingCountdownHours = 25f, Category = "总撤离", Summary = "提前造路障并组队北撤" } });
-        engine.ArchiveLibrary = lib;
+        var relicBank = new CivilizationRelicBank();
+        var trustee = engine.Agents[1];
+        trustee.HasEscapedRegion = true;
+        var relic = new CivilizationRelic
+        {
+            Id = "R1_1",
+            CarrierType = RelicCarrierType.EntrustedNote,
+            AuthorName = "周工",
+            AuthorRole = "工程师",
+            RawMessage = "提前造路障并组队北撤可有效抵御僵尸潮",
+            EntrustedNpcId = trustee.Id
+        };
+        relicBank.SettleCompletedRun(1, "僵尸潮爆发", engine.Agents, new[] { relic }, seed: 7777);
+        engine.RelicBank = relicBank;
 
         var scholar = engine.Agents[0];
         scholar.VehicleId = null;
@@ -151,7 +160,7 @@ public sealed class ArchiveLibraryTests
         Assert.True(scholar.HasStudiedArchive);
         Assert.True(scholar.ArchiveStudyPendingAiDigest);
         Assert.True(engine.ArchiveStudiesThisRun >= 1);
-        Assert.Contains("80%", scholar.StudiedArchiveBrief);
+        Assert.Contains("提前造路障", scholar.StudiedArchiveBrief);
         Assert.Contains(engine.TimelineLog, s => s.Category == "资料馆学习");
     }
 
@@ -425,10 +434,15 @@ public sealed class ArchiveLibraryTests
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 909, maxKols: 5);
         var engine = new SimulationEngine(cfg, new FireDisasterModule());
 
-        var lib = new DisasterArchiveLibrary();
-        lib.TryArchiveRun(MakeReport("城市特大火灾", 3101, 38), new[] { new ArchiveTimelineStep { SimHour = 4f, RemainingCountdownHours = 20f, Category = "工具发明", Summary = "自制干粉灭火器开路" } });
-        lib.TryArchiveRun(MakeReport("僵尸潮爆发", 3102, 42), new[] { new ArchiveTimelineStep { SimHour = 5f, RemainingCountdownHours = 19f, Category = "总撤离", Summary = "车队抱团北撤" } });
-        engine.ArchiveLibrary = lib;
+        var relicBank = new CivilizationRelicBank();
+        var carrier1 = engine.Agents[2];
+        carrier1.HasEscapedRegion = true;
+        relicBank.SettleCompletedRun(1, "城市特大火灾", engine.Agents, new[]
+        {
+            new CivilizationRelic { Id = "R1_1", CarrierType = RelicCarrierType.EntrustedNote, AuthorName = "陈工", AuthorRole = "消防员", RawMessage = "自制干粉灭火器开路", EntrustedNpcId = carrier1.Id },
+            new CivilizationRelic { Id = "R1_2", CarrierType = RelicCarrierType.EntrustedNote, AuthorName = "李队", AuthorRole = "救援队长", RawMessage = "车队抱团北撤", EntrustedNpcId = carrier1.Id }
+        }, seed: 3102);
+        engine.RelicBank = relicBank;
 
         var teacher = engine.Agents[0];
         var student = engine.Agents[1];
@@ -437,12 +451,12 @@ public sealed class ArchiveLibraryTests
         teacher.CurrentAction = ActionType.FortifyShelter;
         student.CurrentAction = ActionType.FortifyShelter;
 
-        // 1. AI 自主指定借阅 C2（僵尸潮爆发 84% 卷宗）
-        teacher.RequestedStudyCaseCode = "C2";
+        // 1. AI 自主指定借阅 R1_2（前世真实入库遗物）
+        teacher.RequestedStudyCaseCode = "R1_2";
         teacher.X = engine.Layout.LibraryPoint.X + 4f;
         teacher.Z = engine.Layout.LibraryPoint.Z + 4f;
         Assert.True(engine.TryStudyAtArchiveLibrary(teacher));
-        Assert.Equal("C2", teacher.StudiedArchiveCode);
+        Assert.Equal("R1_2", teacher.StudiedArchiveCode);
         Assert.False(string.IsNullOrWhiteSpace(teacher.PendingArchiveDigestText));
 
         // 2. 消化提炼出个人心得后，原卷 PendingArchiveDigestText 立即清空卸卷！

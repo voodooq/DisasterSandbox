@@ -83,6 +83,7 @@ public sealed class GenerationRunMetric
     public int ActiveKolCount { get; set; }
     public int AlliancesCount { get; set; }
     public int SabotagesCount { get; set; }
+    public bool WasDisasterAverted { get; set; }
     public string WinningMethodNote { get; set; } = string.Empty;
 }
 
@@ -264,23 +265,30 @@ public sealed class SurvivorLineageStore
                 if (a.IsKol) kols++;
 
                 if (a.IsAlive)
-                    nextVeterans.Add(BuildVeteranRecord(a, agents, genNum, disaster));
+                    nextVeterans.Add(BuildVeteranRecord(a, agents, genNum, disaster, engine.EndState == SimulationEndState.DisasterAvertedVictory));
             }
 
-            // 优先按存活世数与是否抵达安全区排序，保证高经验老兵始终保留在前列
+            // 优先按存活世数与是否抵达安全区排序，保证高经验老兵始终保留在前列；
+            // 同时自然保留至少 30% 新人更替名额（最多保留 70% 老兵），避免全员生还后下一轮变成“50老兵+0新人”失去新变量
             nextVeterans.Sort(static (a, b) =>
             {
                 int cmp = b.SurvivedRounds.CompareTo(a.SurvivedRounds);
                 return cmp != 0 ? cmp : b.TotalToolsCrafted.CompareTo(a.TotalToolsCrafted);
             });
+            int maxVeteransToCarry = Math.Max(1, (int)MathF.Floor(agents.Count * 0.70f));
+            if (nextVeterans.Count > maxVeteransToCarry)
+                nextVeterans.RemoveRange(maxVeteransToCarry, nextVeterans.Count - maxVeteransToCarry);
 
             _activeVeterans.Clear();
             _activeVeterans.AddRange(nextVeterans);
 
-            string winMethod = DetermineRoundWinningMethod(
-                vetStart, vetAlive, newStart, newAlive,
-                facTotal, facAlive, soloTotal, soloAlive,
-                scholarTotal, scholarAlive, toolTotal, toolAlive);
+            bool wasAverted = engine.EndState == SimulationEndState.DisasterAvertedVictory;
+            string winMethod = wasAverted
+                ? $"协作破局(灾前化解 100%, {report.Survivors}/{report.TotalPopulation})"
+                : DetermineRoundWinningMethod(
+                    vetStart, vetAlive, newStart, newAlive,
+                    facTotal, facAlive, soloTotal, soloAlive,
+                    scholarTotal, scholarAlive, toolTotal, toolAlive);
 
             var metric = new GenerationRunMetric
             {
@@ -307,6 +315,7 @@ public sealed class SurvivorLineageStore
                 ActiveKolCount = kols,
                 AlliancesCount = report.TotalAlliances,
                 SabotagesCount = report.TotalSabotages,
+                WasDisasterAverted = wasAverted,
                 WinningMethodNote = winMethod
             };
 
@@ -350,6 +359,8 @@ public sealed class SurvivorLineageStore
             for (int i = 0; i < _history.Count; i++)
             {
                 var h = _history[i];
+                // 灾前化解局属于全城共享的预防胜利，不混入灾中单干/抱团胜率对比，避免扭曲跨轮策略统计
+                if (h.WasDisasterAverted) continue;
                 vetS += h.VeteranSurvivors; vetT += h.VeteranStartCount;
                 newS += h.NewcomerSurvivors; newT += h.NewcomerStartCount;
                 facS += h.FactionSurvivors; facT += h.FactionTotal;
@@ -404,7 +415,8 @@ public sealed class SurvivorLineageStore
         NPCAgent agent,
         IReadOnlyList<NPCAgent> allAgents,
         int completedGenNumber,
-        string disaster)
+        string disaster,
+        bool wasDisasterAverted = false)
     {
         string style;
         if (agent.IsKol)
@@ -414,7 +426,9 @@ public sealed class SurvivorLineageStore
         else
             style = "独立求生";
 
-        string locPart = agent.InSafeZone ? "成功撤抵北山安全区" : "在城区/野外撑过灾期";
+        string locPart = wasDisasterAverted
+            ? "参与灾前协作破局，成功阻止灾变爆发"
+            : (agent.InSafeZone ? "成功撤抵北山安全区" : "在城区/野外撑过灾期");
         string toolPart = agent.EquippedTool != null ? $"并靠自制【{agent.EquippedTool.Name}】护身" : string.Empty;
         string studyPart = agent.HasStudiedArchive ? "且去资料馆查过案例" : string.Empty;
         string lesson = $"[第{completedGenNumber}轮·{disaster}幸存] {style}{studyPart}{toolPart}，{locPart}（余粮{agent.SuppliesDays:F1}天）";

@@ -229,6 +229,10 @@ public sealed class LLMDirective
     /// AI 自主发起的自建防空洞/庇护所建造、入住、加固或公共存粮动作
     /// </summary>
     public ShelterActionOrder? ShelterOrder { get; init; }
+    /// <summary>
+    /// 绝境 NPC 自主选择的物理留痕/文明火种封存指令（会暂停移动逃生并消耗体力与时间）
+    /// </summary>
+    public Analytics.LegacyActionOrder? LegacyOrder { get; init; }
 }
 
 public sealed class NPCAgent
@@ -579,6 +583,12 @@ public sealed class NPCAgent
     public float LastFaceTeachSimHour { get; set; } = -99f;
     public int ArchiveStudyCount { get; set; }
     public bool ArchiveStudyPendingAiDigest { get; set; }
+
+    // 物理留痕与跨世代考古状态
+    public float LegacyActionLockTimer { get; set; }
+    public bool HasCreatedRelicThisRun { get; set; }
+    public List<string> DiscoveredRelicIds { get; } = new(4);
+    public List<string> CarriedRelicIdsForArchive { get; } = new(4);
 
     // 跨轮次幸存者代际传承（0 = 本轮全新市民，>=1 = 上一轮生还并保留记忆回归的多世老兵）
     public int SurvivedGenerations { get; set; }
