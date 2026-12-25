@@ -443,11 +443,11 @@ public sealed class ProceduralDisasterModule : IDisasterModule
             float intensity = EvaluateSpatialIntensity(npc.X, npc.Z, grid.MapSize);
             if (intensity <= 0.14f) continue;
 
-            // 粮食腐败/高寒耗能（完好保温/密封掩体大幅保护储存口粮不腐败）
+            // 粮食腐败/极温耗能：按真实物理时间尺度结算（不再 3 小时把干粮蒸发殆尽），完好保温/密封掩体可有效保护储粮
             if (Profile.SupplySpoilage > 0.20f || Profile.ThermalExtreme > 0.35f)
             {
                 float spoilShield = MathF.Max(npc.ActiveShelterThermalMitigation, npc.ActiveShelterBioMitigation) * 0.72f;
-                float drain = (Profile.SupplySpoilage * 0.018f + Profile.ThermalExtreme * 0.010f) * MathF.Max(0.20f, 1f - spoilShield) * intensity * dtSec;
+                float drain = (Profile.SupplySpoilage * 0.0040f + Profile.ThermalExtreme * 0.0022f) * MathF.Max(0.20f, 1f - spoilShield) * intensity * dtSec;
                 npc.SuppliesDays = MathF.Max(0f, npc.SuppliesDays - drain);
             }
 
@@ -625,29 +625,34 @@ public sealed class ProceduralDisasterModule : IDisasterModule
 
     private void TriggerMidRunAnomalyShift(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, Random rng)
     {
-        float half = grid.MapSize * 0.42f;
-        // 优先挑选一名仍存活的密集人群周边，制造突发次生异变核心
-        NPCAgent? anchor = null;
-        for (int i = 0; i < npcs.Count; i++)
+        // 物理诚实原则：彻底移除“专挑 InSafeZone 幸存者定向空投毒核”的导演作弊逻辑！
+        // 次生异变严格按物理扩散（从已有活跃核心随机裂变偏移）或全图均匀随机地理演化——既不偏袒安全区，也不拿追踪导弹追杀幸存者。
+        float half = grid.MapSize * 0.44f;
+        float sx, sz;
+        if (_cores.Count > 0 && rng.NextDouble() < 0.65)
         {
-            if (npcs[i].IsAlive && (npcs[i].InSafeZone || rng.NextDouble() < 0.15))
-            {
-                anchor = npcs[i];
-                if (npcs[i].InSafeZone && rng.NextDouble() < 0.55) break;
-            }
+            var parent = _cores[rng.Next(_cores.Count)];
+            float ang = (float)(rng.NextDouble() * Math.PI * 2);
+            float offset = half * (0.25f + (float)rng.NextDouble() * 0.35f);
+            sx = Math.Clamp(parent.X + MathF.Cos(ang) * offset, -half, half);
+            sz = Math.Clamp(parent.Z + MathF.Sin(ang) * offset, -half, half);
+        }
+        else
+        {
+            sx = (float)(rng.NextDouble() * 2 - 1) * half;
+            sz = (float)(rng.NextDouble() * 2 - 1) * half;
         }
 
-        float sx = anchor != null ? anchor.X : (float)(rng.NextDouble() * 2 - 1) * half;
-        float sz = anchor != null ? anchor.Z : (float)(rng.NextDouble() * 2 - 1) * half;
         float rad = grid.MapSize * 0.18f;
         if (_cores.Count < 5)
             _cores.Add((sx, sz, rad, 0f, 0f));
 
         grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.ShockRing, sx, sz, rad * 0.55f, 0.95f));
-        string spot = (anchor != null && anchor.InSafeZone) ? "北山避难区附近" : "原以为安全的街区";
+        string spot = sz <= -half * 0.62f ? "北部山地边缘"
+            : (MathF.Abs(sx) <= half * 0.35f && MathF.Abs(sz) <= half * 0.35f ? "市中心附近" : "城郊街区");
         grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Critical,
-            $"⚠️ 覆盖范围突变：【{Profile.Name}】在{spot}突发次生异变核，避难人群被迫紧急变道！",
+            $"⚠️ 物理次生演变：【{Profile.Name}】在{spot}引发新的次生异变核心，灾区范围发生变化！",
             sx, sz));
     }
 

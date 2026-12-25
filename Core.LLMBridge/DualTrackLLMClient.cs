@@ -450,7 +450,10 @@ public sealed class DualTrackLLMClient : IDisposable
                     ? $"[{(string.IsNullOrWhiteSpace(npc.StudiedArchiveCode) ? "馆藏" : npc.StudiedArchiveCode)}] {npc.PendingArchiveDigestText}"
                     : null,
                 myInsights = npc.PersonalInsights.Count > 0 ? npc.PersonalInsights.Take(2).ToArray() : null,
-                myClues = npc.KnownClues.Count > 0 ? npc.KnownClues.TakeLast(3).ToArray() : null,
+                // 灾前窗口完整传入该 NPC 持有的全部保密线索（不再截断3条）；灾爆后直接置空瘦身 Prompt 避免耗时膨胀
+                myClues = (remainingCountdownHours > 0f && crisisBoard != null && npc.KnownClues.Count > 0)
+                    ? npc.KnownClues.ToArray()
+                    : null,
                 foodDays = MathF.Round(npc.SuppliesDays, 1),
                 hp = MathF.Round(npc.Health, 2),
                 inShelterId = npc.ShelteredInId,
@@ -508,15 +511,63 @@ public sealed class DualTrackLLMClient : IDisposable
                 me = npcPayload
             }, CompactJsonOptions);
 
-            const string singleSysPrompt =
-                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。【核心生存原则】：第一原则是先保护自己活下去；在确保自身安全与余粮有余力的前提下，你可以结合自身性格与职业，努力让更多同伴活下来！活下去的办法完全不限——绝不必死磕或非躲到北山某角落！你须结合job、me.body(性别/年龄/体型/移速抗灾体能)、traits、spatial.sectorHazard(五方位实时灾情)、spatial.shelters(已有防空洞/庇护所)、myAfflictions自身伤病、spatial.nearbyDistress周边遇险同伴、myClues私有线索、myInsights心得、crisisBoard公开线索、recentEvents死讯争斗，想尽一切办法自主求生！\n" +
-                "多元活路(完全自由组合)：①消耗物资/工具自建防空洞、密闭防毒舱、抗寒营或防火堡垒(shelterAction)并囤足粮食坚守(缺粮断供或无人维修依然会死/坍塌)；②看清sectorHazard从南/东/西/北任意无灾出口携≥1.2天粮或有油车直接逃离灾难地；③自造工具抗灾；④灾前拼凑线索合作破解危机彻底避灾；⑤单打独斗或交互推举KOL互助/争斗。严格仅输出单个纯JSON对象。\n" +
-                "1)必写字段:id,monologue(<=24字真实内心推理),speech(<=20字公开喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL自由决定:加入或续跟activeKols中某领袖填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId(找谁时填),targetPos([x,z]自由坐标时填),landmark(hospital/library/supermarket/north_camp/south_gate/east_suburb/west_suburb/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-                "2)自建防空洞/庇护所与储备(可选):shelterAction:{type(build/enter/reinforce/stock_food),name(自由创意名如地下防空洞/超市密封舱),kind(bunker防爆/bio防毒/thermal抗寒/firebreak防火防尸),shelterId(入驻/加固/存粮时填已有id),foodDays(存粮天数)}。建造需工具或充足余粮,别忘了给防空洞囤粮!\n" +
-                "3)互助施救、求助或抢夺(可选):当自身缺粮/流血/被困时,可按性格选aidAction:{type:\"beg_help\",note:\"<=16字求助\"}求援(流血可去hospital),极端利己绝望者也可选LootSupplies强抢;当你自身安全有余力且见spatial.nearbyDistress有人遇险时,可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}施以援手(或冷漠自保)!\n" +
-                "4)灾前解谜与资料馆选学传授(可选):shareClue;crisisAction:{approach(<=32字),partnerNpcId};若archiveIndex非空可挑1卷填studyCaseId(如\"C1\")去library借阅;若me.readingCase非空须写<=28字个人感悟studyInsight;若me.myInsights非空可填teachNpcId传授心得。\n" +
-                "5)交互共决KOL、造工具与外交(均可选):becomeKol:true+doctrineName+manifesto;endorseNpcId;stepDownKol:true;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote。\n" +
-                "输出格式示例:{\"id\":3,\"persona\":\"务实果断的工程派,绝不盲目跟风\",\"monologue\":\"北面已高危80%且我有工具和3天粮,就地修地下防空洞囤粮更稳\",\"speech\":\"北面已被封死了!我在这建了地下防空洞,有粮有工具的一起加固!\",\"chosenAction\":\"FortifyShelter\",\"followKolId\":-1,\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"hold\",\"style\":\"road_orderly\",\"reason\":\"就地筑防空洞\"},\"shelterAction\":{\"type\":\"build\",\"name\":\"广场加固防空洞\",\"kind\":\"bunker\"}}";
+            // 条件化精简 System Prompt：仅按当前真实上下文动态注入对应可选字段说明，大幅削减 35B 量化模型的认知噪音！
+            bool hasDistressCtx = npc.HasAnyDistress;
+            if (!hasDistressCtx && spatialContext != null)
+            {
+                var ndProp = spatialContext.GetType().GetProperty("nearbyDistress");
+                hasDistressCtx = ndProp?.GetValue(spatialContext) != null;
+            }
+            bool hasArchiveCtx = compactArchiveIndex != null
+                || !string.IsNullOrWhiteSpace(archiveCatalogHint)
+                || !string.IsNullOrWhiteSpace(npc.PendingArchiveDigestText)
+                || npc.PersonalInsights.Count > 0;
+            bool hasCrisisCtx = crisisBoard != null;
+            bool hasDiplomacyCtx = npc.IsKol && activeKolCount >= 2;
+            bool hasLeaderCandidateCtx = leaderCandidates != null && leaderCandidates.Count > 0;
+
+            var sysPromptSb = new StringBuilder(1400);
+            sysPromptSb.Append(
+                "你是灾难沙盒中一名完全独立的AI灵魂(零外部干预)。第一原则是先保护自己活下去；有余力时按自身性格与职业决定是否帮更多人活下来。请结合job、me.body(性别/年龄/体型/体能)、traits、spatial.sectorHazard(五方位实时灾情)、spatial.shelters(已有掩体)、recentEvents死讯争斗自主求生。\n" +
+                "多元活路(完全自由)：①自建防空洞/防毒舱/抗寒营/防火堡(shelterAction)并囤粮坚守；②看清sectorHazard从南/东/西/北无灾出口携≥1.2天粮或有油车逃离灾区；③自造对症工具(craftTool，防毒/口罩/呼吸器请填高medical)；④单打独斗或交互共决推举KOL抱团。\n" +
+                "严格仅输出单个纯JSON对象。\n" +
+                "1)必写:id,monologue(<=24字真实推理),speech(<=20字喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/south_gate/east_suburb/west_suburb/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
+                "2)掩体与造物(可选):shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};replyToId;visualNote。\n");
+
+            if (hasDistressCtx)
+            {
+                sysPromptSb.Append(
+                    "3)互助或求助(可选):缺粮/流血/被困可填aidAction:{type:\"beg_help\",note:\"<=16字\"}(流血可去hospital),绝望利己者可选LootSupplies;自身安全有余力且见nearbyDistress遇险可填aidAction:{type(heal/share_food/rescue/calm/share_tool),targetId,note}。\n");
+            }
+
+            if (hasCrisisCtx || hasArchiveCtx)
+            {
+                sysPromptSb.Append("4)解谜与资料馆(可选):");
+                if (hasCrisisCtx)
+                    sysPromptSb.Append("shareClue(仅分享与灾难根源/异常物理机理相关的客观线索,勿填分粮/走哪条路);crisisAction:{approach(<=32字,仅在提交针对灾难根源的溯源/实验/干扰/中和/停火方案时才填,日常躲掩体/撤离/造口罩/分粮勿填),partnerNpcId};");
+                if (hasArchiveCtx)
+                    sysPromptSb.Append("有archiveIndex可填studyCaseId(如\"C1\")去library借阅;有me.readingCase须写<=28字客观通用抗灾规律studyInsight(严禁写个人缺粮/行踪等私事);有me.myInsights可填teachNpcId传授。");
+                sysPromptSb.Append('\n');
+            }
+
+            sysPromptSb.Append("5)聚集互动与交互共决KOL(可选):");
+            if (!npc.IsKol)
+            {
+                sysPromptSb.Append("当spatial.coLocatedPeers(身边/同掩体同伴)或recentChats有人发言时,鼓励按性格用replyToId直接@回复(商量分工/存粮/质疑/辩论);若觉得应有人统筹队伍可填becomeKol:true+doctrineName+manifesto发起倡议,或填endorseNpcId推举身边可靠同伴(如掩体建造者/专业人士/leaderCandidates)带队成团,也可坚持单干。");
+            }
+            else
+            {
+                sysPromptSb.Append("可用replyToId回应同伴;想卸任单干填stepDownKol:true;");
+                if (hasDiplomacyCtx)
+                    sysPromptSb.Append("diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};");
+            }
+            sysPromptSb.Append('\n');
+
+            // 给出两条中性、不同路线的极简结构示例，避免模型千篇一律照抄“单干建防空洞”！
+            sysPromptSb.Append(
+                "格式参考(策略完全自决):{\"id\":5,\"monologue\":\"同掩体人多且缺统筹,推举建洞工程师带队分粮更稳\",\"speech\":\"@老周 你建的掩体最牢,我推举你牵头统筹存粮!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"replyToId\":3,\"endorseNpcId\":3,\"sticker\":\"salute_rally\",\"movePlan\":{\"mode\":\"hold\",\"style\":\"road_orderly\",\"reason\":\"同室商议分工\"}}");
+
+            string singleSysPrompt = sysPromptSb.ToString();
 
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
@@ -902,8 +953,10 @@ public sealed class DualTrackLLMClient : IDisposable
 
             const string sysPrompt =
                 "你是灾难题材社会演化沙盒的幕后世界构筑者。请结合本局灾难类型与城中真实存在的职业，随机原创一套『如果市民们齐心协力、在爆发前就能彻底避免灾难』的3步隐藏化解流程（禁止千篇一律，可侧重科研配药、工程装置、信号破译、外交和平谈判、停火协作等任意合理路径）。\n" +
-                "同时生成3条互不完整的初始碎片线索(initialClues)，分别秘密交给3种不同职业，单看任何1条都不知道全貌，必须交流拼凑！\n" +
-                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议职业\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"},{...step2...},{...step3...}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=36字零散线索\"}]}";
+                "硬性自洽要求：\n" +
+                "1) 生成3~4条初始碎片线索(initialClues)，分别秘密交给不同职业，单看任何1条不知全貌；但步骤1与步骤2破解所需的全部关键物理实体、地标、频率、物质或异常特征，必须100%真实出现在initialClues或前置步骤unlockClue中，严禁在步骤中考核未投放的暗箱物体！\n" +
+                "2) 步骤1与步骤2应设计为逻辑上可独立并行研究的两个维度（如源头/载体定位 vs 物理/化学/频段机理破解），步骤3为汇总落地的最终阻断/和谈执行。\n" +
+                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议参考能力\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"},{...step2...},{...step3...}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=36字零散线索\"}]}";
 
             string payload = JsonSerializer.Serialize(new
             {
@@ -939,9 +992,9 @@ public sealed class DualTrackLLMClient : IDisposable
     }
 
     /// <summary>
-    /// 本地大模型客观裁决某位 NPC 提交的危机破解尝试（是否切中隐藏步骤、是否具备协作/装备/外交条件）
+    /// 本地大模型客观裁决某位 NPC 提交的危机破解尝试（兼容旧单步重载，内部转调开放多步逻辑评审）
     /// </summary>
-    public async Task<CrisisEvaluationResult?> EvaluateCrisisAttemptAsync(
+    public Task<CrisisEvaluationResult?> EvaluateCrisisAttemptAsync(
         CrisisSolutionPlan plan,
         CrisisStep currentStep,
         NPCAgent actor,
@@ -949,7 +1002,24 @@ public sealed class DualTrackLLMClient : IDisposable
         string actorContextNote,
         LLMTrack track = LLMTrack.LocalHighFreq,
         CancellationToken externalCt = default)
+        => EvaluateCrisisAttemptAsync(plan, new[] { currentStep }, actor, approach, actorContextNote, track, externalCt);
+
+    /// <summary>
+    /// 本地大模型开放物理逻辑裁判：
+    /// - 解除强制线性顺序死锁：在所有当前可推进维度(evaluableSteps)中自动匹配最契合的一步并返回 matchedStepIndex；
+    /// - 解除僵化唯一职业绑定：按“真实线索依据 + 物理可执行性 + 合理的相关能力/工具/协作”客观评审；
+    /// - 严禁将元评语写入 unlockedClue（失败时必须 null）。
+    /// </summary>
+    public async Task<CrisisEvaluationResult?> EvaluateCrisisAttemptAsync(
+        CrisisSolutionPlan plan,
+        IReadOnlyList<CrisisStep> evaluableSteps,
+        NPCAgent actor,
+        string approach,
+        string actorContextNote,
+        LLMTrack track = LLMTrack.LocalHighFreq,
+        CancellationToken externalCt = default)
     {
+        if (evaluableSteps.Count == 0) return null;
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
         if (track == LLMTrack.CloudHighQuality && string.IsNullOrWhiteSpace(ep.ApiKey)) return null;
@@ -963,18 +1033,17 @@ public sealed class DualTrackLLMClient : IDisposable
             {
                 disaster = plan.DisasterType,
                 hiddenRootCause = plan.SecretRootCause,
-                currentStep = new
+                evaluableSteps = evaluableSteps.Select(s => new
                 {
-                    stepIndex = currentStep.StepIndex,
-                    goal = currentStep.GoalTitle,
-                    secretMethod = currentStep.SecretMethodSummary,
-                    suggestedJobs = currentStep.SuggestedProfessions,
-                    venue = currentStep.VenueHint,
-                    needCollab = currentStep.RequiresCollaboration,
-                    needTool = currentStep.RequiresToolOrResearch,
-                    needDiplomacy = currentStep.RequiresDiplomacy,
-                    existingProgress = currentStep.ProgressPercent
-                },
+                    stepIndex = s.StepIndex,
+                    goal = s.GoalTitle,
+                    referenceMethod = s.SecretMethodSummary,
+                    referenceSkills = s.SuggestedProfessions,
+                    needCollab = s.RequiresCollaboration,
+                    needTool = s.RequiresToolOrResearch,
+                    needDiplomacy = s.RequiresDiplomacy,
+                    existingProgress = s.ProgressPercent
+                }).ToArray(),
                 actor = new
                 {
                     name = actor.Name,
@@ -982,16 +1051,19 @@ public sealed class DualTrackLLMClient : IDisposable
                     hasTool = actor.EquippedTool?.Name,
                     isKol = actor.IsKol,
                     allied = actor.AlliedKolId.HasValue,
-                    cluesKnown = actor.KnownClues.TakeLast(3).ToArray(),
+                    cluesKnown = actor.KnownClues.ToArray(),
                     context = actorContextNote
                 },
                 attemptApproach = approach
             }, CompactJsonOptions);
 
             const string sysPrompt =
-                "你是灾难沙盒的客观物理与逻辑裁判。请严格评估actor提出的attemptApproach对当前隐藏步骤currentStep的实际推进效果，切忌无脑放水！\n" +
-                "标准：1)完全无关或空喊口号：advanced=false,progressDelta=0；2)方向部分正确但缺关键职业/缺同伴协作/缺工具研发/缺外交共识：advanced=true,stepCompleted=false,progressDelta=25~50，在feedback中隐晦指出缺什么但不要直接剧透完整答案；3)高度切中核心方法且具备合理职业/协作/工具或外交行动，或叠加existingProgress已达100%：advanced=true,stepCompleted=true,progressDelta=60~100。\n" +
-                "仅输出纯JSON:{\"advanced\":true,\"stepCompleted\":false,\"progressDelta\":40,\"feedback\":\"<=26字客观结果\",\"unlockedClue\":\"可选<=30字新发现\"}";
+                "你是灾难沙盒的开放物理逻辑裁判（绝非死板对剧本！）。请客观评估attemptApproach对evaluableSteps中任意一个可推进维度的实际物理/科研/外交推进效果：\n" +
+                "1)允许并行乱序：若方案命中第2步机理破解或第1步溯源定位，无论另一步是否已解，均在matchedStepIndex填入命中的stepIndex并按实推进。\n" +
+                "2)不搞唯职业名论：referenceSkills仅供参考，只要actor基于真实线索提出物理可执行方案，并具备合理相关经验/工具/同伴协作，即可推进或攻克。\n" +
+                "3)判定尺度：纯求生/空喊口号/无物理依据→advanced=false,progressDelta=0,unlockedClue=null；切中物理机理但缺工具或协作→advanced=true,stepCompleted=false,progressDelta=30~55；方案扎实可执行且叠加existingProgress达100%→advanced=true,stepCompleted=true,progressDelta=60~100。\n" +
+                "4)严禁元评语污染线索池：unlockedClue仅在stepCompleted=true或确有客观物理新发现时填写<=30字世界内客观事实；失败/未推进时必须为null，严禁出现'actor''未利用''当前步骤'等评审字眼！\n" +
+                "仅输出纯JSON:{\"matchedStepIndex\":1,\"advanced\":true,\"stepCompleted\":false,\"progressDelta\":40,\"feedback\":\"<=26字客观结果\",\"unlockedClue\":null}";
 
             string payload = JsonSerializer.Serialize(new
             {
@@ -1023,15 +1095,17 @@ public sealed class DualTrackLLMClient : IDisposable
             bool advanced = root.TryGetProperty("advanced", out var adv) && adv.ValueKind == JsonValueKind.True;
             bool completed = root.TryGetProperty("stepCompleted", out var cmp) && cmp.ValueKind == JsonValueKind.True;
             int delta = TryGetInt(root, "progressDelta", out int dv) ? Math.Clamp(dv, 0, 100) : (completed ? 100 : (advanced ? 35 : 0));
+            int? matchedStep = TryGetInt(root, "matchedStepIndex", out int ms) ? ms : (int?)evaluableSteps[0].StepIndex;
             string feedback = root.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.String
                 ? (fb.GetString() ?? string.Empty).Trim()
                 : (completed ? "关键突破达成！" : (advanced ? "方向正确，取得阶段性进展" : "未切中关键症结"));
-            string? unlocked = root.TryGetProperty("unlockedClue", out var uc) && uc.ValueKind == JsonValueKind.String
+            string? unlocked = (advanced || completed) && root.TryGetProperty("unlockedClue", out var uc) && uc.ValueKind == JsonValueKind.String
                 ? (uc.GetString() ?? string.Empty).Trim()
                 : null;
-            if (string.IsNullOrWhiteSpace(unlocked)) unlocked = null;
+            if (string.IsNullOrWhiteSpace(unlocked) || !CrisisSolutionPlan.IsCleanCrisisClue(unlocked))
+                unlocked = null;
 
-            return new CrisisEvaluationResult(advanced, completed, delta, feedback, unlocked);
+            return new CrisisEvaluationResult(advanced, completed, delta, feedback, unlocked, matchedStep);
         }
         catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException or InvalidOperationException)
         {
@@ -1342,13 +1416,15 @@ public sealed class DualTrackLLMClient : IDisposable
                     float shield = TryGetFloat(ct, "shield", out float sv) ? MathF.Max(0f, sv) : 0f;
                     float mob = TryGetFloat(ct, "mobility", out float mbv) ? MathF.Max(0f, mbv) : 0f;
 
-                    // 兼容大模型输出 1~5 分制打分：先按最大值等比缩放到 [0,1] 保留真实主次权重，再钳位总强度 <= 1.8
+                    // 兼容大模型输出 1~5 分制打分：先按最大值等比缩放到 [0,1] 保留真实主次权重，再做语义物理校验与总量钳位 <= 1.8
                     float peak = MathF.Max(fire, MathF.Max(med, MathF.Max(combat, MathF.Max(shield, mob))));
                     if (peak > 1.0f)
                     {
                         float invPeak = 1.0f / peak;
                         fire *= invPeak; med *= invPeak; combat *= invPeak; shield *= invPeak; mob *= invPeak;
                     }
+
+                    AlignCraftedToolPhysicsBySemantics(tName, tDesc, ref fire, ref med, ref combat, ref shield, ref mob);
 
                     float sum = fire + med + combat + shield + mob;
                     if (sum > 1.8f)
@@ -1596,6 +1672,55 @@ public sealed class DualTrackLLMClient : IDisposable
                 AidOrder = aidOrder,
                 ShelterOrder = shelterOrder
             };
+    }
+
+    /// <summary>
+    /// 修正大模型在 craftTool 打分中的常见物理维度误填（例如将“简易滤毒面罩/湿布口罩”主权重误填到防爆 shield 而 medical=0，
+    /// 导致毒雾/孢子/粉尘灾难中实战 0 次触发的分类 Bug），忠实还原工具本应具备的物理属性。
+    /// </summary>
+    public static void AlignCraftedToolPhysicsBySemantics(
+        string name,
+        string desc,
+        ref float fire,
+        ref float med,
+        ref float combat,
+        ref float shield,
+        ref float mob)
+    {
+        string combined = $"{name} {desc}";
+        if (string.IsNullOrWhiteSpace(combined)) return;
+
+        bool isBioMedTool = ContainsAny(combined,
+            "滤毒", "防毒", "防尘", "口罩", "面罩", "呼吸器", "滤芯", "急救", "药", "医疗", "血清", "解毒", "消毒", "抑菌", "止血", "防孢子");
+        if (isBioMedTool && med < 0.45f && shield > med)
+        {
+            // 防毒呼吸类装备误填到防爆盾：将主权重转正至医疗防毒，保留少量物理遮挡副属性
+            med = MathF.Max(med, MathF.Max(shield, 0.65f));
+            shield *= 0.25f;
+            return;
+        }
+
+        bool isFireTool = ContainsAny(combined, "灭火", "阻燃", "防火", "湿毯", "消防", "隔热");
+        if (isFireTool && fire < 0.45f && shield > fire)
+        {
+            fire = MathF.Max(fire, MathF.Max(shield, 0.65f));
+            shield *= 0.30f;
+            return;
+        }
+
+        bool isMobilityTool = ContainsAny(combined, "加油", "燃油", "油桶", "破门", "破障", "绳梯", "滑索", "充电", "撬棍", "开路");
+        if (isMobilityTool && mob < 0.35f && (combat > 0.45f || shield > 0.45f))
+        {
+            mob = MathF.Max(mob, 0.55f);
+        }
+    }
+
+    private static bool ContainsAny(string text, params string[] keywords)
+    {
+        for (int i = 0; i < keywords.Length; i++)
+            if (text.Contains(keywords[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
     }
 
     /// <summary>

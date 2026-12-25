@@ -108,12 +108,12 @@ public sealed class FlexibleSurvivalStrategiesTests
         Assert.True(engine.ApplyShelterAction(builder, new ShelterActionOrder("build", "无粮地下掩体", ShelterKind.Bunker, null, 0f)));
         var shelter = engine.BuiltShelters[0];
 
-        // 掏空个人粮与掩体公粮
+        // 掏空个人粮与掩体公粮，按真实昼夜断粮生理速率推进约 12 模拟小时验证无粮仍会饿死
         shelter.StoredFoodDays = 0f;
         builder.SuppliesDays = 0.0f;
         builder.Health = 0.25f;
 
-        for (int i = 0; i < 30; i++)
+        for (int i = 0; i < 60; i++)
             engine.Step(dtSec: 1.0f, simHoursPerSec: 0.2f);
 
         Assert.False(builder.IsAlive);

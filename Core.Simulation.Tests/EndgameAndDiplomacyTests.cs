@@ -84,21 +84,29 @@ public sealed class EndgameAndDiplomacyTests
         var kol = engine.Agents[0];
         kol.FactionSupplies = 0.2f; // 势力公粮已近乎见底
 
-        // 安排 30 名已濒临断粮的追随者依附该 KOL，并锁定为非囤货动作
+        // 安排 25 名依附该 KOL 的缺粮追随者观察断粮叛逃，另安排 5 名无补给断粮市民持续锁定不囤粮以验证最终饿死结算
         for (int i = 10; i < 40; i++)
         {
             var f = engine.Agents[i];
             f.IsKol = false;
-            f.FollowingKolId = kol.Id;
-            f.Allegiance = 0.20f;
-            f.SuppliesDays = 0.15f;
+            f.FollowingKolId = i < 35 ? kol.Id : null;
+            f.Allegiance = i < 35 ? 0.20f : 0f;
+            f.SuppliesDays = i < 35 ? 0.05f : 0f;
+            f.Health = i < 35 ? 0.70f : 0.45f;
             f.CurrentAction = ActionType.LiveNormally;
             f.ActionLockTimer = 999f;
         }
 
-        // 推进 95 秒（加速消耗），观察断粮叛逃与最终饿死
-        for (int s = 0; s < 95; s++)
+        // 按校准后的真实昼夜生理断粮速率推进 40 模拟小时（160 步 × 0.25h），观察断粮叛逃与最终饿死
+        for (int s = 0; s < 160; s++)
+        {
+            for (int i = 35; i < 40; i++)
+            {
+                engine.Agents[i].SuppliesDays = 0f;
+                engine.Agents[i].CurrentAction = ActionType.LiveNormally;
+            }
             engine.Step(dtSec: 1.0f, simHoursPerSec: 0.25f);
+        }
 
         int starvedDeaths = engine.Agents.Count(a => !a.IsAlive && a.CauseOfDeath == DeathCause.Starvation);
 

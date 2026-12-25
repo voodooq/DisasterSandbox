@@ -117,6 +117,10 @@ public sealed class CraftedTool
 
     public float Durability { get; set; } = 1.0f;
     public int UsesCount { get; set; }
+    /// <summary>
+    /// 有效防护秒数累计器（每累计满 1 秒真实抗灾工作计 1 次 UsesCount，避免 20Hz 物理步刷出失真的“效800次”）
+    /// </summary>
+    public float UseAccumSec { get; set; }
 
     public string GetPrimaryEffectTag()
     {
@@ -422,6 +426,14 @@ public sealed class NPCAgent
     /// 累计由真实 AI 大脑亲自做出的独立决策次数（纯 AI 模式下用于直观追踪每个灵魂的思考活跃度）
     /// </summary>
     public int AiDecisionCount { get; set; }
+    /// <summary>
+    /// 上次完成独立 AI 思考时持有的保密线索数（用于在灾前新攒够 ≥2 条线索时触发“获取情报即思考”高优唤醒）
+    /// </summary>
+    public int LastThoughtClueCount { get; set; }
+    /// <summary>
+    /// 上次通过“获取情报即思考”通道插队唤醒的调度器时钟（秒），用于冷却防单人垄断算力
+    /// </summary>
+    public double LastClueWakeupClockSec { get; set; } = -999.0;
     /// <summary>
     /// AI 亲定的目的地意图（north_camp / supermarket / hospital / home / follow_kol / stay / roam）
     /// </summary>

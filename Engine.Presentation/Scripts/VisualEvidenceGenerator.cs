@@ -1,13 +1,15 @@
 using System;
 using Core.LLMBridge;
+using Core.Simulation;
+using Core.Simulation.Disasters;
 using Godot;
 
 namespace Engine.Presentation.UI;
 
 /// <summary>
 /// 按需局部多模态图像引擎（224×224 极简特征图，彻底替代全屏大截图）：
-/// 1. 神秘视觉物证图生成器：按灾难类型与世界种子动态绘制纯文字无法完整描述的科学图像
-///    （异常频谱示波图 / 显微镜变异菌株切片图 / 地下高压管网热力图），交由视觉大模型自己“读图找规律”；
+/// 1. 神秘视觉物证图生成器：严格依据本局真实灾难的物理维度特征（生物/毒雾、电磁/动能、热力/管网）绘制局部样本或仪器特征图，
+///    严禁凭空捏造与真实地理冲突的假逃生方向图；
 /// 2. 无 UI 局部特写 ROI 裁剪器：按 NPC 3D 屏幕投影坐标只裁周边 224×224 纯净画面（严格剔除左右上下所有 HUD 按钮与文字）。
 /// </summary>
 public static class VisualEvidenceGenerator
@@ -15,28 +17,80 @@ public static class VisualEvidenceGenerator
 	public const int TargetSize = 224;
 
 	/// <summary>
-	/// 根据本局灾难与随机种子生成专属 224×224 神秘视觉物证图（同时返回 Image 供左侧观察预览窗展示）
+	/// 依据当前模拟世界的真实灾难物理特征生成 224×224 局部物证图（忠实映射本局真实物理维度与当前高危区，绝不误导撤离方位）
 	/// </summary>
-	public static (TargetedVisionPayload Payload, Image PreviewImage) CreateCrisisEvidenceArtifact(string disasterName, int worldSeed)
+	public static (TargetedVisionPayload Payload, Image PreviewImage) CreateCrisisEvidenceArtifact(
+		string disasterName,
+		int worldSeed,
+		SimulationEngine? engine = null)
 	{
 		var rng = new Random(worldSeed ^ 0x4E81C3);
 		var img = Image.CreateEmpty(TargetSize, TargetSize, false, Image.Format.Rgb8);
 		string caption;
 
-		if (disasterName.Contains("战争", StringComparison.Ordinal) || disasterName.Contains("外星", StringComparison.Ordinal))
+		// 优先读取当前真实灾难模块的物理机制维度，不再仅靠硬编码 4 个中文词匹配而对原创灾难全画假管网图
+		float bioScore = 0f, empKineticScore = 0f, thermalScore = 0f;
+		if (engine != null)
+		{
+			for (int i = 0; i < engine.Disasters.Count; i++)
+			{
+				var d = engine.Disasters[i];
+				if (d is ProceduralDisasterModule pdm)
+				{
+					bioScore = MathF.Max(bioScore, MathF.Max(pdm.Profile.ToxicBio, pdm.Profile.BioMutation));
+					empKineticScore = MathF.Max(empKineticScore, MathF.Max(pdm.Profile.EmpDisrupt, pdm.Profile.KineticShock));
+					thermalScore = MathF.Max(thermalScore, MathF.Max(pdm.Profile.FireHeat, pdm.Profile.ThermalExtreme));
+				}
+				else if (d is PlagueDisasterModule or ZombieDisasterModule)
+				{
+					bioScore = MathF.Max(bioScore, 0.9f);
+				}
+				else if (d is WarBombingModule or AlienInvasionModule)
+				{
+					empKineticScore = MathF.Max(empKineticScore, 0.9f);
+				}
+				else if (d is FireDisasterModule)
+				{
+					thermalScore = MathF.Max(thermalScore, 0.9f);
+				}
+			}
+		}
+
+		bool chooseBio = bioScore >= empKineticScore && bioScore >= thermalScore && bioScore > 0.25f;
+		bool chooseSpectrum = !chooseBio && empKineticScore >= thermalScore && empKineticScore > 0.25f;
+
+		if (!chooseBio && !chooseSpectrum && thermalScore <= 0.25f)
+		{
+			// 无引擎上下文时的兜底名称判断
+			if (disasterName.Contains("战争", StringComparison.Ordinal) || disasterName.Contains("外星", StringComparison.Ordinal)
+				|| disasterName.Contains("雷", StringComparison.Ordinal) || disasterName.Contains("电磁", StringComparison.Ordinal)
+				|| disasterName.Contains("震", StringComparison.Ordinal))
+			{
+				chooseSpectrum = true;
+			}
+			else if (disasterName.Contains("瘟疫", StringComparison.Ordinal) || disasterName.Contains("僵尸", StringComparison.Ordinal)
+				|| disasterName.Contains("孢子", StringComparison.Ordinal) || disasterName.Contains("毒", StringComparison.Ordinal)
+				|| disasterName.Contains("粉", StringComparison.Ordinal) || disasterName.Contains("尘", StringComparison.Ordinal)
+				|| disasterName.Contains("晶", StringComparison.Ordinal))
+			{
+				chooseBio = true;
+			}
+		}
+
+		if (chooseSpectrum)
 		{
 			DrawSpectrumOscilloscope(img, rng);
-			caption = "神秘物证图(224x224 异常脉冲频谱示波图): 文字无法描述波形规律，请观察图中青/金脉冲波峰数量、是否冲破红色警戒线及角落高亮方位，写入visualNote并用于推理！";
+			caption = "局部仪器物证(224x224 异常脉冲频谱示波图): 请观察青/金脉冲波峰规律与红色警戒线，写入visualNote用于分析成因或破解灾前装置。[重要:此为局部仪器波形，不代表城市撤离方向，真实全城灾情方位一律以spatial.sectorHazard为准!]";
 		}
-		else if (disasterName.Contains("瘟疫", StringComparison.Ordinal) || disasterName.Contains("僵尸", StringComparison.Ordinal))
+		else if (chooseBio)
 		{
 			DrawBioMicroscopeSlide(img, rng);
-			caption = "神秘物证图(224x224 显微镜异常样本切片图): 文字无法描述显微形态，请观察图中红色变异菌簇聚集区与青色抑制光圈的接触反应，写入visualNote并推导阻断方向！";
+			caption = "局部样本物证(224x224 显微镜异常微粒/菌株切片图): 请观察图中红色变异微粒簇与青色抑制环的接触反应，写入visualNote用于推导防护或解谜。[重要:此为显微切片，不代表城市方位，真实全城灾情方位一律以spatial.sectorHazard为准!]";
 		}
 		else
 		{
-			DrawUndergroundThermalMap(img, rng);
-			caption = "神秘物证图(224x224 地下管网与高压热力示意图): 文字无法描述空间分布，请观察图中橙红高压爆燃热点位于哪个象限、绿色安全泄压阀位于哪一侧，写入visualNote并制定方案！";
+			DrawRealFieldThermalMonitor(img, engine, rng);
+			caption = "城市传感器热力监测图(224x224·上北下南左西右东): 忠实采样当前真实物理场(暗蓝=正常、橙红=当前实测异常区；灾前平静则显示均匀基线与局部地层压力探针)，写入visualNote。[重要:撤离与避险须结合实时spatial.sectorHazard综合判断，勿臆造不存在的泄压安全阀!]";
 		}
 
 		byte[] jpg = img.SaveJpgToBuffer(0.76f);
@@ -183,33 +237,69 @@ public static class VisualEvidenceGenerator
 		FillCircle(img, ix, iy, 8, new Color(0.84f, 1.0f, 0.94f));
 	}
 
-	private static void DrawUndergroundThermalMap(Image img, Random rng)
+	/// <summary>
+	/// 忠实映射当前模拟网格真实物理热力/灾害场（上北下南左西右东），彻底杜绝随机捏造假热点/假安全阀误导全城 AI
+	/// </summary>
+	private static void DrawRealFieldThermalMonitor(Image img, SimulationEngine? engine, Random rng)
 	{
-		img.Fill(new Color(0.06f, 0.08f, 0.14f));
-		var pipeCol = new Color(0.28f, 0.44f, 0.62f);
+		img.Fill(new Color(0.05f, 0.08f, 0.14f));
+		var gridCol = new Color(0.16f, 0.28f, 0.42f);
 
-		// 绘制城市地下横纵高压管网干线
-		for (int p = 32; p < TargetSize; p += 40)
+		// 传感器经纬刻度线
+		for (int p = 28; p < TargetSize; p += 28)
 		{
-			DrawLine(img, 12, p, TargetSize - 12, p, pipeCol);
-			DrawLine(img, 12, p + 1, TargetSize - 12, p + 1, pipeCol);
-			DrawLine(img, p, 12, p, TargetSize - 12, pipeCol);
-			DrawLine(img, p + 1, 12, p + 1, TargetSize - 12, pipeCol);
+			DrawLine(img, 8, p, TargetSize - 9, p, gridCol);
+			DrawLine(img, p, 8, p, TargetSize - 9, gridCol);
 		}
 
-		// 随机选 2 个交叉节点作为红热高压过载爆燃点
-		int hotX = 32 + rng.Next(0, 4) * 40;
-		int hotY = 32 + rng.Next(0, 4) * 40;
-		FillCircle(img, hotX, hotY, 32, new Color(0.75f, 0.18f, 0.10f));
-		FillCircle(img, hotX, hotY, 19, new Color(0.98f, 0.46f, 0.12f));
-		FillCircle(img, hotX, hotY, 9, new Color(1.0f, 0.94f, 0.42f));
+		if (engine != null)
+		{
+			var grid = engine.Grid;
+			int res = grid.Resolution;
+			float cellPx = (TargetSize - 16f) / Math.Max(1, res);
+			bool anyActiveHazard = false;
 
-		// 对角安全侧绘制 2 个亮绿色泄压主阀节点
-		int safeX = hotX < TargetSize / 2 ? 152 : 32;
-		int safeY = hotY < TargetSize / 2 ? 152 : 32;
-		FillCircle(img, safeX, safeY, 15, new Color(0.16f, 0.86f, 0.46f));
-		DrawCircleRing(img, safeX, safeY, 22, 2, new Color(0.45f, 1.0f, 0.72f));
-		DrawLine(img, hotX, hotY, safeX, safeY, new Color(0.98f, 0.84f, 0.28f));
+			for (int gz = 0; gz < res; gz++)
+			{
+				for (int gx = 0; gx < res; gx++)
+				{
+					int idx = gz * res + gx;
+					float h = MathF.Max(
+						grid.FireIntensity[idx],
+						MathF.Max(grid.AnomalyHazard[idx], grid.PathogenDensity[idx] * 0.7f));
+					if (h <= 0.08f) continue;
+					anyActiveHazard = true;
+
+					int cx = 8 + (int)((gx + 0.5f) * cellPx);
+					int cy = 8 + (int)((gz + 0.5f) * cellPx);
+					int r = Math.Max(3, (int)(cellPx * 0.65f));
+					Color c = h >= 0.60f
+						? new Color(0.98f, 0.36f, 0.14f)
+						: new Color(0.88f, 0.66f, 0.16f);
+					FillCircle(img, cx, cy, r, c);
+				}
+			}
+
+			// 灾前尚未爆发时：忠实绘制平稳基线波形而非虚构假热点象限，避免 AI 把虚构坐标当成逃生方向
+			if (!anyActiveHazard)
+			{
+				int baseY = TargetSize / 2 + 12;
+				var baselineCol = new Color(0.28f, 0.78f, 0.90f);
+				int prevY = baseY;
+				for (int x = 12; x < TargetSize - 12; x++)
+				{
+					float jitter = MathF.Sin(x * 0.14f + (float)rng.NextDouble() * 0.5f) * 8f;
+					int cy = Math.Clamp((int)(baseY + jitter), 24, TargetSize - 24);
+					DrawLine(img, x - 1, prevY, x, cy, baselineCol);
+					prevY = cy;
+				}
+				DrawCircleRing(img, TargetSize / 2, TargetSize / 2, 34, 2, new Color(0.95f, 0.72f, 0.22f));
+			}
+		}
+		else
+		{
+			DrawCircleRing(img, TargetSize / 2, TargetSize / 2, 34, 2, new Color(0.95f, 0.72f, 0.22f));
+		}
 	}
 
 	private static void FillCircle(Image img, int cx, int cy, int r, Color col)

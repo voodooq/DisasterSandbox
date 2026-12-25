@@ -778,21 +778,21 @@ public sealed class KolSystem
         Random rng,
         bool pureAiMode = false)
     {
-        // 基础消耗率：每模拟小时消耗 0.115 天份物资（天生少粮或大势力拉人超载将在 14~28h 内爆发断粮叛逃与饿死）
-        float baseConsume = 0.115f * dtHours;
+        // 按真实生理昼夜单位校准：正常人 24 模拟小时消耗 1.0 天口粮（约 0.0417 天/小时），彻底消除 8.7 小时吃光一天粮的单位畸变
+        float baseConsume = (1f / 24f) * dtHours;
 
         for (int i = 0; i < agents.Count; i++)
         {
             var a = agents[i];
             if (!a.IsAlive || a.HasEscapedRegion) continue;
 
-            // 奔跑逃难消耗更多体力与口粮；完好自建掩体静守耗粮略省(0.78x)；叠加性别/年龄/体型代谢率
-            float localFire = grid.FireIntensity[grid.ToCellIndex(a.X, a.Z)];
-            float mul = a.InSafeZone && localFire < 0.10f
-                ? 0.55f
+            // 奔跑逃难耗能略高(1.20x)；安全区或完好掩体静守省能(0.85x)；叠加性别/年龄/体型代谢率
+            float localHazard = grid.SampleHazardAt(a.X, a.Z);
+            float mul = a.InSafeZone && localHazard < 0.12f
+                ? 0.85f
                 : a.ShelteredInId.HasValue
-                    ? 0.78f
-                    : (a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate ? 1.15f : 1.0f);
+                    ? 0.85f
+                    : (a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate ? 1.20f : 1.0f);
             a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - baseConsume * mul * a.FoodConsumptionMultiplier);
 
             // 囤货或掠夺动作可获取物资，余粮自动上缴所属 KOL 势力公共粮仓！
@@ -861,17 +861,17 @@ public sealed class KolSystem
                 }
             }
 
-            // 彻底断粮（SuppliesDays <= 0）：持续生理衰竭直至饿死（断粮前已通过 FoodConsumptionMultiplier 体现代谢差异，断粮后老幼略更脆弱）
+            // 彻底断粮（SuppliesDays <= 0）：先触发低体力移速衰减（StepAgents 中 0.62x），再按模拟小时缓慢生理衰竭（约 30 模拟小时致死，不再 4 小时凭空暴毙）
             if (a.SuppliesDays <= 0.001f)
             {
-                float starveMul = a.AgeGroup is AgeGroup.Senior or AgeGroup.Youth ? 1.12f : 1.00f;
-                a.Health -= 0.015f * starveMul * dtSec;
+                float starveMul = a.AgeGroup is AgeGroup.Senior or AgeGroup.Youth ? 1.15f : 1.00f;
+                a.Health -= 0.032f * starveMul * dtHours;
                 if (a.Health <= 0f)
                 {
                     a.Health = 0f;
                     a.CurrentAction = ActionType.Dead;
                     a.CauseOfDeath = DeathCause.Starvation;
-                    a.PushMemory(simHour, "耗尽所有口粮物资且无处补给，最终活活饿死", 1.0f);
+                    a.PushMemory(simHour, "长时间断水断粮且未能补给，最终体力耗竭身亡", 1.0f);
                 }
             }
         }

@@ -136,7 +136,8 @@ public sealed record CrisisEvaluationResult(
     bool StepCompleted,
     int ProgressDelta,
     string Feedback,
-    string? UnlockedClue);
+    string? UnlockedClue,
+    int? MatchedStepIndex = null);
 
 /// <summary>
 /// 本局动态随机生成的「灾前化解危机完整蓝图」：
@@ -170,9 +171,147 @@ public sealed class CrisisSolutionPlan
         return null;
     }
 
-    public bool TryAddPublicClue(string clue)
+    /// <summary>
+    /// 返回当前逻辑上允许推进的所有未解步骤（解除强制线性死锁）：
+    /// - 前两个独立维度（StepIndex <= 2，如溯源定位 vs 机理/频段破解）可并行/乱序推进；
+    /// - 最终汇总执行步骤（StepIndex >= 3）在前序至少已突破 1 步或前序均已完成时开放评估。
+    /// </summary>
+    public List<CrisisStep> GetEvaluableSteps()
+    {
+        var result = new List<CrisisStep>(Steps.Count);
+        if (Steps.Count == 0) return result;
+
+        int unsolvedEarly = 0;
+        int solvedEarly = 0;
+        for (int i = 0; i < Steps.Count; i++)
+        {
+            var s = Steps[i];
+            if (s.StepIndex <= 2)
+            {
+                if (s.IsSolved) solvedEarly++;
+                else { unsolvedEarly++; result.Add(s); }
+            }
+        }
+
+        // 若前序已有至少 1 步突破，或前序全部解开（或本方案不足 3 步），则后续汇总步骤也可进入评估
+        for (int i = 0; i < Steps.Count; i++)
+        {
+            var s = Steps[i];
+            if (s.StepIndex > 2 && !s.IsSolved && (unsolvedEarly == 0 || solvedEarly >= 1))
+                result.Add(s);
+        }
+
+        if (result.Count == 0)
+        {
+            var first = GetCurrentActiveStep();
+            if (first != null) result.Add(first);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 卫生校验：拦截裁判元评语（如“actor未利用”“当前步骤最佳切入点”）与纯日常生存独白污染公共危机线索池
+    /// </summary>
+    public static bool IsCleanCrisisClue(string? clue)
     {
         if (string.IsNullOrWhiteSpace(clue)) return false;
+        string t = clue.Trim();
+        if (t.Length < 6) return false;
+
+        // 1. 严禁任何裁判内部点评/元信息泄漏进公共线索池
+        string[] metaLeakTokens =
+        {
+            "actor", "Actor", "未利用", "切入点", "当前步骤", "本步骤", "已知线索中",
+            "progressDelta", "stepCompleted", "matchedStep", "裁判", "评估结果",
+            "未切中", "偏离步骤", "缺关键职业", "需跨专业", "第1步", "第2步", "第3步"
+        };
+        for (int i = 0; i < metaLeakTokens.Length; i++)
+            if (t.Contains(metaLeakTokens[i], StringComparison.OrdinalIgnoreCase))
+                return false;
+
+        // 2. 拦截不含任何危机机理/线索特征的纯日常生存流水账（例如“急救站张国强有粮，三人同行走西路”）
+        string[] survivalChatterTokens =
+        {
+            "有粮", "分粮", "抢粮", "抢盐", "囤粮", "缺粮", "三人同行", "结伴走",
+            "跟我走", "走西路", "走北路", "去北山", "进掩体", "躲掩体", "防空洞有位置",
+            "发口罩", "换口罩", "带三天存粮", "先保命", "快撤离"
+        };
+        string[] crisisDomainTokens =
+        {
+            "频", "MHz", "Hz", "信号", "载波", "干扰", "电台", "基站", "雷达", "管网",
+            "样本", "毒", "孢子", "纳米", "病原", "抗体", "药剂", "中和", "化学", "抑菌",
+            "金属离子", "盐水", "失活", "源头", "泄漏", "故障", "阀", "机房", "残骸",
+            "停火", "谈判", "外交", "加密", "密码", "热力", "裂隙", "地热", "磁场", "异常",
+            "特征", "机理", "阻断", "铁门", "灼蚀", "核心", "装置", "传感器", "实验室"
+        };
+
+        bool looksLikeChatter = false;
+        for (int i = 0; i < survivalChatterTokens.Length; i++)
+            if (t.Contains(survivalChatterTokens[i], StringComparison.Ordinal))
+            {
+                looksLikeChatter = true;
+                break;
+            }
+
+        if (looksLikeChatter)
+        {
+            bool hasDomainFact = false;
+            for (int i = 0; i < crisisDomainTokens.Length; i++)
+                if (t.Contains(crisisDomainTokens[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDomainFact = true;
+                    break;
+                }
+            if (!hasDomainFact) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 拦截纯日常求生动作误入灾前危机裁判（避免把“进掩体/分粮/发口罩/带人撤离”当成解谜提交既污染日志又白烧 LLM 耗时）
+    /// </summary>
+    public static bool IsPlausibleCrisisAttempt(string? approach, ActionType? chosenAction = null)
+    {
+        if (string.IsNullOrWhiteSpace(approach)) return false;
+        string t = approach.Trim();
+        if (t.Length < 4) return false;
+
+        // 只要包含明确针对灾难根源/机理/装置/溯源/中和/干扰/破译/外交停火的解谜动作词，即放行给裁判评审
+        string[] resolutionIntentTokens =
+        {
+            "溯源", "排查", "核查", "勘查", "查明", "提取", "分析", "化验", "检测", "实验", "研制",
+            "配制", "中和", "阻断", "失活", "干扰", "屏蔽", "破译", "破解", "解码", "调频", "发射",
+            "信号", "载波", "频段", "频率", "电台", "基站", "雷达", "管网", "阀门", "泄压", "封堵",
+            "拆解", "修复", "改装", "装置", "设备", "核心", "源头", "零号", "样本", "毒株", "药剂",
+            "解药", "疫苗", "谈判", "和谈", "停火", "外交", "联名", "协议", "热线", "中立", "信标",
+            "信号塔", "残骸", "图纸", "档案", "数据", "机理", "抑制", "消杀", "净化"
+        };
+        for (int i = 0; i < resolutionIntentTokens.Length; i++)
+            if (t.Contains(resolutionIntentTokens[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+
+        // 若完全没有解谜词，且属于典型的纯日常求生/避难/抢粮/发口罩/撤离话语，则直接拦截不送裁判
+        string[] pureSurvivalTokens =
+        {
+            "进掩体", "躲掩体", "建掩体", "建防空洞", "加固", "存粮", "分粮", "抢粮", "抢盐", "囤粮",
+            "找食物", "买粮", "去超市", "去北山", "撤离", "逃离", "跑路", "带人撤", "撤向", "急救站",
+            "发口罩", "做口罩", "湿布口罩", "滤毒面具", "包扎", "止血", "互助", "求救", "收留", "入驻"
+        };
+        for (int i = 0; i < pureSurvivalTokens.Length; i++)
+            if (t.Contains(pureSurvivalTokens[i], StringComparison.Ordinal))
+                return false;
+
+        // 纯逃跑/抢粮动作且无任何解谜词，拦截
+        if (chosenAction is ActionType.LootSupplies or ActionType.FleeDanger)
+            return false;
+
+        return false;
+    }
+
+    public bool TryAddPublicClue(string clue)
+    {
+        if (!IsCleanCrisisClue(clue)) return false;
         string trimmed = clue.Trim();
         if (trimmed.Length > 56) trimmed = trimmed[..56];
         if (DiscoveredClues.Any(c => string.Equals(c, trimmed, StringComparison.Ordinal))) return false;
@@ -183,19 +322,20 @@ public sealed class CrisisSolutionPlan
     }
 
     /// <summary>
-    /// 为 AI 生成绝不剧透的当前公开展板：只包含已公开线索与已攻克阶段，未破解步骤仅显示进度百分比
+    /// 为 AI 生成绝不剧透的当前公开展板：只包含已公开线索、已攻克阶段与各阶段匿名进度（支持并行推进），绝不泄露未解内容
     /// </summary>
     public object BuildNonSpoilerBoardForAi()
     {
-        var cur = GetCurrentActiveStep();
         var solvedNames = Steps.Where(s => s.IsSolved).Select(s => $"第{s.StepIndex}步:{s.GoalTitle}").ToList();
+        var stageProgress = Steps.Select(s => $"阶段{s.StepIndex}:{(s.IsSolved ? "已破" : $"{s.ProgressPercent}%")}").ToArray();
         return new
         {
             canPreventBeforeIgnite = !IsFullySolved,
             solvedSteps = $"{SolvedStepCount}/{TotalStepCount}",
-            currentStepProgress = cur != null ? $"{cur.ProgressPercent}%" : "100%",
+            stageProgress,
+            parallelHint = "前序独立维度可并行突破，无需死等单一顺序",
             completedMilestones = solvedNames.Count > 0 ? solvedNames : null,
-            publicClues = DiscoveredClues.Count > 0 ? DiscoveredClues.TakeLast(5).ToArray() : null
+            publicClues = DiscoveredClues.Count > 0 ? DiscoveredClues.TakeLast(6).ToArray() : null
         };
     }
 

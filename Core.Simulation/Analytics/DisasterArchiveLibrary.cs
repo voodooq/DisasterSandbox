@@ -551,8 +551,9 @@ public sealed class DisasterArchiveLibrary
         if (report.PeakRoadDeadlockPercent >= 12f)
             deathWarn += $"，道路死锁峰值{report.PeakRoadDeadlockPercent:F0}%";
 
-        // 提取代表性自制武器/工具（按实战生效次数降序）
+        // 提取代表性自制武器/工具：严格仅收录真实在模拟中发挥过物理作用的装备（UsesCount > 0），杜绝把“效0次”标为实测有效
         var tools = report.NotableInventions
+            .Where(t => t.UsesCount > 0)
             .OrderByDescending(t => t.UsesCount)
             .Take(4)
             .Select(t => $"{t.Name}({t.GetPrimaryEffectTag()},效{t.UsesCount}次)")

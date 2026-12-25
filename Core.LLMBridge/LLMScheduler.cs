@@ -94,9 +94,9 @@ public sealed class LLMScheduler : IDisposable
     public DualTrackLLMClient Client { get; }
     public LLMRunMode Mode { get; set; } = LLMRunMode.LocalOllama;
     /// <summary>
-    /// 是否开启按需局部多模态看图（仅在遇到文字难述的神秘物证图或局部险境/物品特写时附带 224×224 小图，日常 0 图片极速流式！）
+    /// 是否开启多模态看图（默认关闭：彻底省去无意义的视口截图视觉 Token，将 100% 本地显存与算力投入纯文本高速流式 AI 思考！）
     /// </summary>
-    public bool EnableVision { get; set; } = true;
+    public bool EnableVision { get; set; } = false;
     /// <summary>
     /// 是否启用严格单人真 SSE 流式思考模式（告别批量调用与批量涌现！）
     /// </summary>
@@ -468,7 +468,7 @@ public sealed class LLMScheduler : IDisposable
                 snap.Memories.Add(src.Memories[m]);
             for (int v = 0; v < Math.Min(2, src.VeteranLessons.Count); v++)
                 snap.VeteranLessons.Add(src.VeteranLessons[v]);
-            for (int c = 0; c < Math.Min(3, src.KnownClues.Count); c++)
+            for (int c = 0; c < src.KnownClues.Count; c++)
                 snap.KnownClues.Add(src.KnownClues[c]);
             for (int ins = 0; ins < Math.Min(2, src.PersonalInsights.Count); ins++)
                 snap.PersonalInsights.Add(src.PersonalInsights[ins]);
@@ -605,7 +605,10 @@ public sealed class LLMScheduler : IDisposable
             ? engine.ArchiveLibrary?.BuildCompactIndexForAi(disasterName, maxEntries: 6)
             : null;
         string disasterDetail = engine.GetDisasterMechanismBrief();
-        object? crisisBoard = engine.CrisisPlan?.BuildNonSpoilerBoardForAi();
+        // 仅在灾前倒计时窗口（remainingHours > 0）注入危机展板；灾爆后立即卸载，既瘦身 Prompt 提速，又杜绝灾后误触灾前裁判！
+        object? crisisBoard = (remainingHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+            ? engine.CrisisPlan.BuildNonSpoilerBoardForAi()
+            : null;
         object? singleSpatialContext = singleStreaming
             ? BuildSpatialContextForNpc(engine, batchSnapshots[0].Snapshot)
             : null;
@@ -896,6 +899,8 @@ public sealed class LLMScheduler : IDisposable
                 id = s.Id,
                 name = s.Name,
                 kind = s.GetKindLabel(),
+                builderId = s.BuilderNpcId,
+                builder = s.BuilderName,
                 pos = new[] { MathF.Round(s.X, 0), MathF.Round(s.Z, 0) },
                 occ = $"{s.OccupantCount}/{s.Capacity}",
                 hp = $"{s.Integrity * 100:F0}%",
@@ -903,13 +908,56 @@ public sealed class LLMScheduler : IDisposable
             })
             .ToList();
 
-        float exitHalf = engine.Config.MapSizeMeters * 0.42f;
+        // 5. 同室/近身社交感知：明确告知 AI 自己所在掩体的建造者与正聚集在 22m 内/同掩体的同伴，避免聚在一起却互为透明人！
+        object? myShelterInfo = null;
+        int? myShelterBuilderId = null;
+        if (me.ShelteredInId is int myShId && myShId >= 0 && myShId < engine.BuiltShelters.Count && engine.BuiltShelters[myShId].IsOperational)
+        {
+            var sh = engine.BuiltShelters[myShId];
+            myShelterBuilderId = sh.BuilderNpcId;
+            myShelterInfo = new
+            {
+                id = sh.Id,
+                name = sh.Name,
+                kind = sh.GetKindLabel(),
+                builderId = sh.BuilderNpcId,
+                builderName = sh.BuilderName,
+                occ = $"{sh.OccupantCount}/{sh.Capacity}",
+                food = MathF.Round(sh.StoredFoodDays, 1),
+                hp = $"{sh.Integrity * 100:F0}%"
+            };
+        }
+
+        var coLocatedPeers = engine.Agents
+            .Where(a => a.IsAlive && a.Id != me.Id && !a.HasEscapedRegion &&
+                        ((me.ShelteredInId.HasValue && a.ShelteredInId == me.ShelteredInId)
+                         || ((a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z) <= 22f * 22f)))
+            .OrderByDescending(a => (myShelterBuilderId == a.Id ? 2 : 0) + (a.IsKol || !string.IsNullOrWhiteSpace(a.ProposedInitiativeTitle) ? 1 : 0))
+            .ThenBy(a => (a.X - me.X) * (a.X - me.X) + (a.Z - me.Z) * (a.Z - me.Z))
+            .Take(4)
+            .Select(a => (object)new
+            {
+                id = a.Id,
+                name = a.Name,
+                job = a.Occupation,
+                sameShelter = me.ShelteredInId.HasValue && a.ShelteredInId == me.ShelteredInId ? (bool?)true : null,
+                isBuilder = myShelterBuilderId == a.Id ? (bool?)true : null,
+                isKol = a.IsKol ? (bool?)true : null,
+                proposal = !string.IsNullOrWhiteSpace(a.ProposedInitiativeTitle) ? a.ProposedInitiativeTitle : null,
+                tool = a.EquippedTool?.Name
+            })
+            .ToList();
+
+        // 与 SimulationEngine.TryResolveLandmarkPoint / StepSheltersAndRegionalEscape 的 half = MapSize * 0.5f 严格一致
+        float exitHalf = engine.Config.MapSizeMeters * 0.5f;
         return new
         {
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
+            myShelter = myShelterInfo,
+            coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
             sectorHazard = engine.BuildSectorHazardBrief(),
-            landmarks = $"四向逃离出口(需携>=1.2天粮或有油车):北山(0,{layout.SafeZoneZ:F0}) 南城口(0,{exitHalf * 0.94f:F0}) 东郊({exitHalf * 0.92f:F0},{layout.UrbanCenterZ:F0}) 西郊({-exitHalf * 0.92f:F0},{layout.UrbanCenterZ:F0}) | 城内:资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
+            landmarks = $"四向逃离出口(需携>=1.2天粮或有油车):北山(0,{MathF.Min(layout.SafeZoneZ - 14f, -exitHalf * 0.88f):F0}) 南城口(0,{exitHalf * 0.90f:F0}) 东郊({exitHalf * 0.90f:F0},{layout.UrbanCenterZ:F0}) 西郊({-exitHalf * 0.90f:F0},{layout.UrbanCenterZ:F0}) | 城内:资料馆({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 超市({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) 医院({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0})",
             shelters = shelterList.Count > 0 ? shelterList : null,
             knownPeers = peers,
             nearbyDistress = distressPeers.Count > 0 ? distressPeers : null
@@ -967,11 +1015,9 @@ public sealed class LLMScheduler : IDisposable
             }
             else if (!string.IsNullOrWhiteSpace(npc.PendingArchiveDigestText))
             {
-                // 即使模型未单独填 studyInsight，读完当次思考后也立即浓缩或卸下原卷正文，严防原文滞留撑爆 8K 上下文！
-                string autoDigest = !string.IsNullOrWhiteSpace(item.Directive.InnerMonologue)
-                    ? item.Directive.InnerMonologue
-                    : string.Empty;
-                engine.ApplyNpcStudyInsight(npc, autoDigest);
+                // 模型未显式输出 studyInsight 时，仅安全卸下原卷正文以守住 O(1) 上下文预算，
+                // 严禁拿个人第一人称 InnerMonologue 顶替写入心得池造成复读机污染！
+                engine.ApplyNpcStudyInsight(npc, null);
             }
 
             if (item.Directive.TeachTargetNpcId is int studentId
@@ -1022,8 +1068,9 @@ public sealed class LLMScheduler : IDisposable
                 engine.ApplyShelterAction(npc, shOrder);
             }
 
-            // 0.2 线索公开分享与自主灾前危机化解尝试（异步由本地 LLM 客观裁决推进！）
-            if (engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+            // 0.2 仅在灾前窗口（RemainingCountdownHours > 0）处理线索分享与危机化解尝试；拦截纯求生发言误入裁判
+            npc.LastThoughtClueCount = npc.KnownClues.Count;
+            if (engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
             {
                 if (!string.IsNullOrWhiteSpace(item.Directive.SharedClue)
                     && engine.CrisisPlan.TryAddPublicClue(item.Directive.SharedClue))
@@ -1036,7 +1083,7 @@ public sealed class LLMScheduler : IDisposable
                 }
 
                 if (item.Directive.CrisisAction is CrisisAttemptOrder cOrder
-                    && !string.IsNullOrWhiteSpace(cOrder.Approach))
+                    && CrisisSolutionPlan.IsPlausibleCrisisAttempt(cOrder.Approach, item.Directive.ChosenAction))
                 {
                     DispatchCrisisAttemptEvaluation(engine, npc, cOrder);
                 }
@@ -1145,6 +1192,8 @@ public sealed class LLMScheduler : IDisposable
                             "salute_rally",
                             $"📣 发起倡议：{npc.Occupation}{npc.Name} 提议组建【{npc.ProposedInitiativeTitle}】——「{npc.ProposedInitiativeManifesto}」（待同伴交互决定是否响应）",
                             npc.Id, npc.X, npc.Z);
+                        // 立即让附近 2 位未站队同伴听见该倡议并获得自主评估机会（支持成团、反对或单干全由其 AI 自决，打破稀疏采样死锁）
+                        QueueAudienceReactionsToKol(engine, npc, npc.ProposedInitiativeManifesto, maxListeners: 2);
                     }
                 }
                 else
@@ -1266,6 +1315,9 @@ public sealed class LLMScheduler : IDisposable
                     target.PushMemory(engine.ElapsedSimHours, $"收到 {npc.Occupation}{npc.Name} @回复：「{item.Directive.SpeechBubble}」", 0.72f);
                     if (item.Directive.BroadcastConfidence > 0.05f)
                         BeliefPropagator.ApplyMessage(target, InfoSourceType.SocialChat, item.Directive.BroadcastConfidence, engine.ElapsedSimHours, npc.IsKol ? 0.65f : 0.45f);
+                    // 对话接力调度：被 @回复的存活同伴获得回应思考机会（遵守正常冷却不刷屏），让聚集区产生真实的你来我往辩论与共识！
+                    if (!target.HasEscapedRegion)
+                        Gate.Enqueue(target.Id, TriggerPriority.P1_KeyRole, $"收到{npc.Name}@回复后自主回应", _clockSec);
                     // 语义一致性对齐：若非 KOL 市民明确 @回复了一位存活 KOL 且话语表达支持/协同入伙，但模型漏填了 followKolId（null，而非明确拒绝的 -1），自动同步落入其阵营
                     if (!npc.IsKol && target.IsKol && !item.Directive.WantBecomeKol
                         && item.Directive.WantFollowKolId == null
@@ -1318,6 +1370,11 @@ public sealed class LLMScheduler : IDisposable
                 string topicSpeech = registeredProposal ? npc.ProposedInitiativeManifesto : item.Directive.SpeechBubble;
                 QueueAudienceReactionsToKol(engine, npc, topicSpeech, maxListeners: (becameNewKol || registeredProposal) ? 2 : 1);
             }
+            else if (engine.Config.PureAiMode && replyToId == null && item.Directive.AidOrder == null && !string.IsNullOrWhiteSpace(item.Directive.SpeechBubble))
+            {
+                // 聚集区自然接话：身边 22m 内或同掩体内的同伴听见发言后获得接力思考机会（遵守冷却，打破“聚在一起却互不理睬”）
+                QueueCoLocatedPeerReaction(engine, npc, item.Directive.SpeechBubble);
+            }
 
             // 活跃 KOL / 社区领袖 / 医生 / 警员的公开喊话自动向周边市民传播信念
             if ((npc.IsKol || npc.Role is AgentRole.CommunityLeader or AgentRole.Doctor or AgentRole.Police)
@@ -1361,14 +1418,15 @@ public sealed class LLMScheduler : IDisposable
     }
 
     /// <summary>
-    /// 异步派发 NPC 危机化解尝试的客观裁决（本地大模型严格评估，Mock 或离线时走客观条件规则兜底）
+    /// 异步派发 NPC 危机化解尝试的客观裁决（仅灾前生效，开放多步并行匹配，Mock 或离线时走客观物理逻辑兜底）
     /// </summary>
     private void DispatchCrisisAttemptEvaluation(SimulationEngine engine, NPCAgent actor, CrisisAttemptOrder order)
     {
+        if (engine.RemainingCountdownHours <= 0f) return;
         var plan = engine.CrisisPlan;
         if (plan == null || plan.IsFullySolved) return;
-        var currentStep = plan.GetCurrentActiveStep();
-        if (currentStep == null) return;
+        var evaluableSteps = plan.GetEvaluableSteps();
+        if (evaluableSteps.Count == 0) return;
 
         // 限制同时仅 1 个裁决在途，避免多请求竞争本地显存
         if (Interlocked.CompareExchange(ref _crisisEvalInFlight, 1, 0) != 0) return;
@@ -1413,10 +1471,10 @@ public sealed class LLMScheduler : IDisposable
                 CrisisEvaluationResult? eval = null;
                 if (modeSnap != LLMRunMode.DemoMock)
                 {
-                    eval = await Client.EvaluateCrisisAttemptAsync(plan, currentStep, actorSnap, order.Approach, actorContext, track, _lifetimeCts.Token);
+                    eval = await Client.EvaluateCrisisAttemptAsync(plan, evaluableSteps, actorSnap, order.Approach, actorContext, track, _lifetimeCts.Token);
                 }
 
-                eval ??= EvaluateCrisisAttemptDeterministically(currentStep, actorSnap, order.Approach, hasPartner);
+                eval ??= EvaluateCrisisAttemptDeterministically(evaluableSteps, actorSnap, order.Approach, hasPartner);
                 _completedCrisisEvals.Enqueue((actorSnap.Id, order.Approach, eval));
             }
             catch (OperationCanceledException)
@@ -1430,28 +1488,73 @@ public sealed class LLMScheduler : IDisposable
         });
     }
 
-    private static CrisisEvaluationResult EvaluateCrisisAttemptDeterministically(
-        CrisisStep step,
+    public static CrisisEvaluationResult EvaluateCrisisAttemptDeterministically(
+        IReadOnlyList<CrisisStep> evaluableSteps,
         NPCAgent actor,
         string approach,
         bool hasPartner)
     {
-        int score = 20;
-        if (!string.IsNullOrWhiteSpace(step.SuggestedProfessions)
-            && step.SuggestedProfessions.Contains(actor.Occupation[..Math.Min(2, actor.Occupation.Length)], StringComparison.Ordinal))
-            score += 35;
+        CrisisStep bestStep = evaluableSteps[0];
+        int bestScore = -1;
 
-        if (!step.RequiresCollaboration || hasPartner) score += 20;
-        if (!step.RequiresToolOrResearch || actor.EquippedTool != null || approach.Contains("药") || approach.Contains("装置") || approach.Contains("工具") || approach.Contains("修"))
-            score += 20;
-        if (!step.RequiresDiplomacy || actor.IsKol || actor.AlliedKolId.HasValue || approach.Contains("谈判") || approach.Contains("停火") || approach.Contains("和平") || approach.Contains("共识"))
-            score += 20;
+        for (int i = 0; i < evaluableSteps.Count; i++)
+        {
+            var step = evaluableSteps[i];
+            int score = 15;
 
-        if (score >= 75)
-            return new CrisisEvaluationResult(true, true, 100, "方案精准且协同到位，成功攻克本阶段难题！", step.UnlockClueOnComplete);
-        if (score >= 45)
-            return new CrisisEvaluationResult(true, false, 40, "方向接近，但还需跨专业同伴协作或更针对性的工具/沟通", null);
-        return new CrisisEvaluationResult(false, false, 0, "缺乏关键线索支撑或专业配合，未能推动危机破解", null);
+            // 1. 依据真实线索与物理方案关键词契合度评分（不再唯职业名一刀切！）
+            int keywordHits = CountChineseKeywordOverlap(approach, step.GoalTitle)
+                            + CountChineseKeywordOverlap(approach, step.SecretMethodSummary);
+            score += Math.Min(40, keywordHits * 15);
+
+            // 2. 持有线索依据加分
+            if (actor.KnownClues.Count >= 2) score += 15;
+            else if (actor.KnownClues.Count == 1) score += 8;
+
+            // 3. 职业相关度作为合理加分项而非一票否决
+            if (!string.IsNullOrWhiteSpace(step.SuggestedProfessions)
+                && actor.Occupation.Length >= 2
+                && step.SuggestedProfessions.Contains(actor.Occupation[..2], StringComparison.Ordinal))
+                score += 15;
+
+            // 4. 协作/工具/外交条件满足加分
+            if (!step.RequiresCollaboration || hasPartner) score += 12;
+            if (!step.RequiresToolOrResearch || actor.EquippedTool != null || approach.Contains("药") || approach.Contains("装置") || approach.Contains("工具") || approach.Contains("干扰") || approach.Contains("中和") || approach.Contains("修"))
+                score += 12;
+            if (!step.RequiresDiplomacy || actor.IsKol || actor.AlliedKolId.HasValue || approach.Contains("谈判") || approach.Contains("停火") || approach.Contains("和平") || approach.Contains("共识"))
+                score += 12;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestStep = step;
+            }
+        }
+
+        if (bestScore >= 72)
+            return new CrisisEvaluationResult(true, true, 100, "方案具备物理可执行性且依据充分，成功攻克本阶段难题！", bestStep.UnlockClueOnComplete, bestStep.StepIndex);
+        if (bestScore >= 46)
+            return new CrisisEvaluationResult(true, false, 40, "物理方向正确，但还需补充协作或针对性装置/论证", null, bestStep.StepIndex);
+        return new CrisisEvaluationResult(false, false, 0, "缺乏充分线索依据或可行物理方案，未能推动危机破解", null, bestStep.StepIndex);
+    }
+
+    private static int CountChineseKeywordOverlap(string a, string b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return 0;
+        int hits = 0;
+        for (int i = 0; i < a.Length - 1; i++)
+        {
+            char c1 = a[i];
+            char c2 = a[i + 1];
+            if (char.IsWhiteSpace(c1) || char.IsPunctuation(c1) || char.IsWhiteSpace(c2) || char.IsPunctuation(c2))
+                continue;
+            if (b.Contains(a.AsSpan(i, 2), StringComparison.OrdinalIgnoreCase))
+            {
+                hits++;
+                i++; // 避免同一词重复计数
+            }
+        }
+        return hits;
     }
 
     private static void PropagateLeaderShout(SimulationEngine engine, NPCAgent speaker, float claimedConfidence)
@@ -1545,6 +1648,53 @@ public sealed class LLMScheduler : IDisposable
     }
 
     /// <summary>
+    /// 聚集区耳边听见接力：当一位 NPC 开口说话时，让身旁 22m 内（或同一掩体内）最近的 1 位存活同伴听见并获得接力回应机会，
+    /// 避免人群聚在安全区/防空洞却各自沉默轮询到 300 米外。
+    /// </summary>
+    private void QueueCoLocatedPeerReaction(SimulationEngine engine, NPCAgent speaker, string speech)
+    {
+        var agents = engine.Agents;
+        int unawakened = 0;
+        for (int i = 0; i < agents.Count; i++)
+            if (agents[i].IsAlive && !agents[i].HasEscapedRegion && agents[i].AiDecisionCount == 0)
+                unawakened++;
+
+        // 灾前尚有大批未觉醒灵魂时，低频穿插（约 35%）以免挤占首次觉醒算力；全城大多觉醒后每次聚集发言都自然接力
+        if (unawakened > 8 && _diplomacyRng.NextDouble() > 0.35)
+            return;
+
+        NPCAgent? nearest = null;
+        float bestDistSq = 22f * 22f;
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var other = agents[i];
+            if (!other.IsAlive || other.HasEscapedRegion || other.Id == speaker.Id) continue;
+            bool sameShelter = speaker.ShelteredInId.HasValue && other.ShelteredInId == speaker.ShelteredInId;
+            float dx = other.X - speaker.X;
+            float dz = other.Z - speaker.Z;
+            float d2 = dx * dx + dz * dz;
+            if (!sameShelter && d2 > bestDistSq) continue;
+
+            // 同掩体同伴略优先
+            float score = sameShelter ? d2 * 0.5f : d2;
+            if (nearest == null || score < bestDistSq)
+            {
+                bestDistSq = score;
+                nearest = other;
+            }
+        }
+
+        if (nearest != null && Gate.Enqueue(nearest.Id, TriggerPriority.P2_EventCitizen, $"听见身旁{speaker.Name}发言后自主回应", _clockSec))
+        {
+            string locTag = speaker.ShelteredInId.HasValue && nearest.ShelteredInId == speaker.ShelteredInId ? "同掩体的" : "身旁的";
+            nearest.PushMemory(
+                engine.ElapsedSimHours,
+                $"听见{locTag} {speaker.Occupation}{speaker.Name} 说：「{speech}」",
+                0.76f);
+        }
+    }
+
+    /// <summary>
     /// 纯 AI 独立人格全员轮询调度：
     /// 1) 优先按性格多元化序列唤醒未觉醒灵魂（开局即引爆多派系崛起与立场分化）；
     /// 2) 场上 >= 2 名 KOL 时保障 KOL 定期重新研判局势发动结盟、权谋与撤离号令；
@@ -1574,6 +1724,33 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
+        // 0.5 “获取情报即思考”高优通道：灾前窗口中，当某 NPC 新攒够 >=2 条保密线索（相较上次思考显著增长）时赋予高优插队唤醒（25s 独立冷却防单人垄断）
+        if (engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+        {
+            NPCAgent? bestClueHolder = null;
+            int bestNewClues = 1; // 至少新增 >= 2 条
+            for (int i = 0; i < count; i++)
+            {
+                var a = agents[i];
+                if (!a.IsAlive || a.HasEscapedRegion || a.KnownClues.Count < 2) continue;
+                int gained = a.KnownClues.Count - a.LastThoughtClueCount;
+                if (gained < 2) continue;
+                if (_clockSec - a.LastClueWakeupClockSec < 25.0) continue;
+                if (gained > bestNewClues || (gained == bestNewClues && bestClueHolder != null && a.KnownClues.Count > bestClueHolder.KnownClues.Count))
+                {
+                    bestNewClues = gained;
+                    bestClueHolder = a;
+                }
+            }
+
+            if (bestClueHolder != null
+                && Gate.Enqueue(bestClueHolder.Id, TriggerPriority.P1_KeyRole, $"灾前新获{bestClueHolder.KnownClues.Count}条保密线索立即综合推演", _clockSec, bypassCooldown: true))
+            {
+                bestClueHolder.LastClueWakeupClockSec = _clockSec;
+                queued++;
+            }
+        }
+
         // 1. 多 KOL 权谋保活：只要场上已有 >= 2 名 KOL，每轮优先让 1 名冷却就绪的 KOL 重新研判竞争对手、发动结盟/陷害或决定撤离
         var aliveKols = KolSystem.GetTopKols(agents, maxCount: 12);
         if (aliveKols.Count >= 2)
@@ -1590,11 +1767,11 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 2. 按性格多元化序列优先唤醒尚未拥有独立人格与首次 AI 决策的灵魂（每轮最多凑 3 人一批）
-        for (int idx = 0; idx < _diverseAwakeningOrder.Count && queued < 3; idx++)
+        // 2. 保障全员觉醒权：按性格多元化序列优先唤醒尚未获得首次独立 AI 思考机会的灵魂（零脚本托管，把思考权还给每个人！）
+        for (int idx = 0; idx < _diverseAwakeningOrder.Count && queued < 4; idx++)
         {
             var a = agents[_diverseAwakeningOrder[idx]];
-            if (!a.IsAlive || a.AiDecisionCount > 0) continue;
+            if (!a.IsAlive || a.HasEscapedRegion || a.AiDecisionCount > 0) continue;
             if (Gate.Enqueue(a.Id, TriggerPriority.P1_KeyRole, "首次独立人格觉醒与抉择", _clockSec, bypassCooldown: true))
                 queued++;
         }

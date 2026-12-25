@@ -91,9 +91,12 @@ public sealed class FlowField
                     float wx = -half + (nx + 0.5f) * CellSize;
                     float wz = -half + (nz + 0.5f) * CellSize;
                     int hIdx = hazardGrid.ToCellIndex(wx, wz);
-                    float fire = hazardGrid.FireIntensity[hIdx];
-                    if (fire > 0.15f)
-                        stepCost += (int)(fire * 420f);
+                    // 诚实感知全部物理环境危险场（火焰、原创异变毒雾/极温/辐射、高浓度病原体），不再对非火灾灾难失明
+                    float hazard = MathF.Max(
+                        hazardGrid.FireIntensity[hIdx],
+                        MathF.Max(hazardGrid.AnomalyHazard[hIdx] * 0.90f, hazardGrid.PathogenDensity[hIdx] * 0.65f));
+                    if (hazard > 0.15f)
+                        stepCost += (int)(hazard * 420f);
                 }
 
                 int candDist = curDist + stepCost;

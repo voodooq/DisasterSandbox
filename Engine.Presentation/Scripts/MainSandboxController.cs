@@ -56,7 +56,6 @@ public partial class MainSandboxController : Node3D
 	private Label _lblStreamThinkingBar = null!;
 	private VBoxContainer _chatFeedList = null!;
 	private Button _btnToggleChatFeed = null!;
-	private Button _btnToggleVision = null!;
 
 	// 左右可折叠抽屉与自适应高度引用（保证绝不与中部广场/快讯重叠，且左侧不拖空黑长条）
 	private PanelContainer _leftDrawerPanel = null!;
@@ -66,10 +65,7 @@ public partial class MainSandboxController : Node3D
 	private Button _btnToggleLeftDrawer = null!;
 	private Button _btnToggleRightDrawer = null!;
 
-	// 左侧按需局部视觉聚焦迷你预览（展示当前 AI 正在读哪张 224×224 物证图或局部特写，平时纯文本则收起）
-	private TextureRect _visionPreviewRect = null!;
-	private Label _lblVisionPreviewCaption = null!;
-	private (TargetedVisionPayload Payload, Image PreviewImage)? _cachedEvidenceArtifact;
+	// 已取消无意义的视口局部截屏，将本地显存与算力 100% 留给纯文本高速流式 AI 思考
 	// 顶部突发黑天鹅与外交权谋快讯队列
 	private readonly Queue<NewsAlertEvent> _newsQueue = new();
 	private NewsAlertEvent? _activeNews;
@@ -165,26 +161,31 @@ public partial class MainSandboxController : Node3D
 		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
 		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
 
+		// 可配置本地并发推理（读取环境变量 LLM_MAX_PARALLEL，范围 1~4，默认 2 适配本地 Ollama OLLAMA_NUM_PARALLEL=2）
+		int maxParallel = 2;
+		string? envParallel = System.Environment.GetEnvironmentVariable("LLM_MAX_PARALLEL");
+		if (!string.IsNullOrWhiteSpace(envParallel) && int.TryParse(envParallel.Trim(), out int parsedPar))
+			maxParallel = Mathf.Clamp(parsedPar, 1, 4);
+
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
 			MinBatchSize = 1,
-			MaxBatchSize = 1, // 严格 1 人 1 次真 SSE 流式调用：彻底告别批量调用与批量涌现，单人 3~5s 丝滑逐字输出！
+			MaxBatchSize = 1, // 严格 1 人 1 次真 SSE 流式调用：彻底告别批量调用与批量涌现，单人丝滑逐字输出！
 			MaxBatchWaitSeconds = 0.2,
-			MaxInFlightRequests = 1,
-			MaxRequestsPerSecond = 3,
+			MaxInFlightRequests = maxParallel,
+			MaxRequestsPerSecond = Math.Max(3, maxParallel * 2),
 			CooldownP0Seconds = 3.0,
 			CooldownP1Seconds = 10.0,
 			CooldownP2Seconds = 14.0
 		})
 		{
+			EnableVision = false,
 			UseStreamingSingleMode = true,
 			AutoGenerateCrisisPlan = true,
 			RequirePeerConsensusForKol = true
 		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
-		_llmScheduler.TargetedVisionProvider = ProvideTargetedVisionForNpc;
-		_llmScheduler.OnTargetedVisionUsed += HandleTargetedVisionUsed;
 		_llmScheduler.OnDynamicDisasterInstalled += HandleDynamicDisasterInstalled;
 
 		BuildOverlayHud();
@@ -249,12 +250,35 @@ public partial class MainSandboxController : Node3D
 
 		if (!_paused && !_engine.IsCompleted)
 		{
-			_simAccum += dt * _speedMultiplier;
+			// 纯 AI 真实大模型模式下采用 32s=1h 的舒缓时钟（绝不加任何脚本托管），
+			// 且灾前若尚有未觉醒灵魂、或仍有高优情报/二次综合推演排队积压，柔和放缓步进至 0.55x，确保全城 50 人在灾前既能完成觉醒又能二次研判线索与推举！
+			bool realPureAi = _engine.Config.PureAiMode && _llmScheduler.Mode != LLMRunMode.DemoMock;
+			float hoursPerSec = realPureAi ? SimulationEngine.PureAiSimHoursPerSec : SimulationEngine.DefaultSimHoursPerSec;
+			float paceScale = 1.0f;
+			if (realPureAi && _engine.RemainingCountdownHours > 0f && _llmScheduler.Gate.InFlightCount > 0)
+			{
+				bool needGentlePace = _llmScheduler.Gate.PendingCount >= 2;
+				if (!needGentlePace)
+				{
+					var agents = _engine.Agents;
+					for (int i = 0; i < agents.Count; i++)
+					{
+						if (agents[i].IsAlive && (agents[i].AiDecisionCount == 0 || (agents[i].KnownClues.Count >= 2 && agents[i].KnownClues.Count - agents[i].LastThoughtClueCount >= 2)))
+						{
+							needGentlePace = true;
+							break;
+						}
+					}
+				}
+				if (needGentlePace) paceScale = 0.55f;
+			}
+
+			_simAccum += dt * _speedMultiplier * paceScale;
 			const float fixedStep = 1f / 20f;
 			int maxSubSteps = 24;
 			while (_simAccum >= fixedStep && maxSubSteps-- > 0 && !_engine.IsCompleted)
 			{
-				_engine.Step(fixedStep, simHoursPerSec: SimulationEngine.DefaultSimHoursPerSec);
+				_engine.Step(fixedStep, simHoursPerSec: hoursPerSec);
 				_simAccum -= fixedStep;
 			}
 		}
@@ -274,7 +298,7 @@ public partial class MainSandboxController : Node3D
 			OpenEndgameSummary();
 		}
 
-		// 异步 LLM 单人真流式调度每帧非阻塞推进；视觉看图改为完全由 TargetedVisionProvider 按需局部触发（平时 0 截图零开销！）
+		// 异步 LLM 单人真流式调度每帧非阻塞推进（纯文本高速流式，不截取玩家视口画面浪费显存）
 		if (!_paused && !_engine.IsCompleted)
 		{
 			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
@@ -362,78 +386,12 @@ public partial class MainSandboxController : Node3D
 			RefreshHudText();
 	}
 
-	/// <summary>
-	/// 按需局部多模态供图器（224×224 极简特征图）：
-	/// - 物证分析：返回本局随机生成的 224×224 神秘视觉物证图（波形/显微切片/管网热力）；
-	/// - 局部现场/物品特写：按该 NPC 的 3D 屏幕投影仅裁取周边 224×224 无 HUD 局部特写，彻底省去无用全屏像素！
-	/// </summary>
-	private TargetedVisionPayload? ProvideTargetedVisionForNpc(NPCAgent npc, TargetedVisionKind kind, string disasterName)
-	{
-		if (kind == TargetedVisionKind.CrisisEvidenceArtifact)
-		{
-			_cachedEvidenceArtifact ??= VisualEvidenceGenerator.CreateCrisisEvidenceArtifact(disasterName, _engine.Config.Seed);
-			UpdateVisionPreview(_cachedEvidenceArtifact.Value.PreviewImage, $"🔍 {npc.Occupation}{npc.Name} 正在读 224×224 物证图");
-			return _cachedEvidenceArtifact.Value.Payload;
-		}
-
-		if (kind == TargetedVisionKind.LocalHazardOrItemRoi)
-		{
-			try
-			{
-				var fullImg = GetViewport()?.GetTexture()?.GetImage();
-				if (fullImg == null) return null;
-
-				float y = WorldAndTrafficRenderer.SampleNpcFootY(npc, _engine.Layout, _engine.NavGrid);
-				Vector3 worldPt = new(npc.X, y + 1.2f, npc.Z);
-				bool inFront = !_camera.IsPositionBehind(worldPt);
-				Vector2 screenPt = inFront ? _camera.UnprojectPosition(worldPt) : Vector2.Zero;
-
-				string reason = npc.EquippedTool != null
-					? $"装备【{npc.EquippedTool.Name}】及周边现场"
-					: "周边突发火情/危险局部画面";
-
-				var cropped = VisualEvidenceGenerator.CropLocalRoi(fullImg, screenPt, inFront, $"{npc.Occupation}{npc.Name}", reason);
-				if (cropped != null)
-				{
-					UpdateVisionPreview(cropped.Value.PreviewImage, $"🎯 {npc.Occupation}{npc.Name} 局部特写(224×224)");
-					return cropped.Value.Payload;
-				}
-			}
-			catch (InvalidOperationException)
-			{
-				// 视口尚未就绪时静默跳过
-			}
-		}
-
-		return null;
-	}
-
 	private void HandleDynamicDisasterInstalled(string disasterTitle, string coverageSummary)
 	{
 		_activeDisasterTitle = disasterTitle;
-		_cachedEvidenceArtifact = null; // 按新原创灾难重新绘制 224×224 物证特征图
 		if (_lblStreamThinkingBar != null)
 			_lblStreamThinkingBar.Text = $"🌍 本局原创灾变确立：【{disasterTitle}】({coverageSummary}) — 正在生成隐藏危机谜题...";
 		RefreshHudText();
-	}
-
-	private void HandleTargetedVisionUsed(int npcId, TargetedVisionPayload? used)
-	{
-		if (used == null && _lblVisionPreviewCaption != null && _visionPreviewRect != null)
-		{
-			_visionPreviewRect.Visible = false;
-			_lblVisionPreviewCaption.Text = "⚡ 纯文本流式（按需看图待命）";
-			SyncLeftDrawerHeight();
-		}
-	}
-
-	private void UpdateVisionPreview(Image img, string caption)
-	{
-		if (_visionPreviewRect == null || _lblVisionPreviewCaption == null) return;
-		_visionPreviewRect.Texture = ImageTexture.CreateFromImage(img);
-		_visionPreviewRect.Visible = true;
-		_lblVisionPreviewCaption.Text = caption;
-		SyncLeftDrawerHeight();
 	}
 
 	private int GetSelectedPureAiPopulation() => _optScale?.Selected switch
@@ -494,9 +452,6 @@ public partial class MainSandboxController : Node3D
 		_streamingNpcId = -1;
 		_streamingMonologue = string.Empty;
 		_streamingSpeech = string.Empty;
-		_cachedEvidenceArtifact = null;
-		if (_visionPreviewRect != null) _visionPreviewRect.Visible = false;
-		if (_lblVisionPreviewCaption != null) _lblVisionPreviewCaption.Text = "⚡ 当前纯文本流式（按需看图待命中）";
 		_newsQueue.Clear();
 		_activeNews = null;
 		_newsTimerSec = 0f;
@@ -864,22 +819,6 @@ public partial class MainSandboxController : Node3D
 		};
 		cardBrain.AddChild(_optLlmTrack);
 
-		_btnToggleVision = CreateCompactButton("👁️ 按需局部看图: 开", 12);
-		_btnToggleVision.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-		_btnToggleVision.Pressed += () =>
-		{
-			_llmScheduler.EnableVision = !_llmScheduler.EnableVision;
-			_btnToggleVision.Text = _llmScheduler.EnableVision ? "👁️ 按需局部看图: 开" : "👁️ 按需局部看图: 关";
-			if (!_llmScheduler.EnableVision)
-			{
-				_llmScheduler.LatestSceneImageBase64 = null;
-				if (_visionPreviewRect != null) _visionPreviewRect.Visible = false;
-				if (_lblVisionPreviewCaption != null) _lblVisionPreviewCaption.Text = "⚡ 已切全纯文本流式";
-			}
-			SyncLeftDrawerHeight();
-		};
-		cardBrain.AddChild(_btnToggleVision);
-
 		_lblLlmStats = new Label
 		{
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
@@ -889,25 +828,15 @@ public partial class MainSandboxController : Node3D
 		_lblLlmStats.AddThemeColorOverride("font_color", new Color(0.62f, 0.86f, 1.0f));
 		cardBrain.AddChild(_lblLlmStats);
 
-		_lblVisionPreviewCaption = new Label
+		var lblPureTextNote = new Label
 		{
-			Text = "⚡ 纯文本流式（按需看图待命）",
+			Text = "⚡ 纯文本高速流式（已关闭视口截屏，显存 100% 用于 AI 独立思考）",
 			AutowrapMode = TextServer.AutowrapMode.WordSmart,
 			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
-		_lblVisionPreviewCaption.AddThemeFontSizeOverride("font_size", 11);
-		_lblVisionPreviewCaption.AddThemeColorOverride("font_color", new Color(0.68f, 0.84f, 0.80f));
-		cardBrain.AddChild(_lblVisionPreviewCaption);
-
-		_visionPreviewRect = new TextureRect
-		{
-			Visible = false,
-			CustomMinimumSize = new Vector2(116, 116),
-			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
-			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
-			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter
-		};
-		cardBrain.AddChild(_visionPreviewRect);
+		lblPureTextNote.AddThemeFontSizeOverride("font_size", 11);
+		lblPureTextNote.AddThemeColorOverride("font_color", new Color(0.58f, 0.82f, 0.72f));
+		cardBrain.AddChild(lblPureTextNote);
 
 		// 分组卡片 3：纯视觉观察图层
 		var cardVisual = CreateSubCard(_leftDrawerContent, "观察图层（纯视觉）");

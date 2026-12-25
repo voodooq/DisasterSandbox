@@ -29,6 +29,11 @@ public sealed class SimulationEngine
     /// 默认游戏时间流逝比率：1 模拟小时 = 15 真实物理秒（使真实 m/s 步行与车速完美契合 24h 倒计时）
     /// </summary>
     public const float DefaultSimHoursPerSec = 1f / 15f;
+    /// <summary>
+    /// 纯 AI 单人真流式模式下的推荐基础时钟流速（32 现实秒 = 1 模拟小时，28h 灾前约 15 分钟），
+    /// 让本地 35B 单并发流式在灾前有充裕算力轮询全城 50 位独立灵魂，避免“算力剥夺”导致的未觉醒停滞。
+    /// </summary>
+    public const float PureAiSimHoursPerSec = 1f / 32f;
 
     public WorldScaleConfig Config { get; }
     public CityLayout Layout { get; }
@@ -91,6 +96,8 @@ public sealed class SimulationEngine
     private readonly bool[] _wasAlive;
     private float _lootConflictTimerSec;
     private float _faceToFaceTimerSec;
+    private float _lastClueFeedSimHour = -99f;
+    private int _clueFeedBroadcastCount;
     private float _afflictionTimerSec;
 
     private readonly Random _rng;
@@ -187,6 +194,14 @@ public sealed class SimulationEngine
 
         string title = GetDisasterSummary();
         string cov = GetDisasterCoverageSummary();
+        // 同步刷新 SimHour 0 开局节点中的灾名，避免出现“0h 报默认假灾名 → 1h 又换原创灾名”的前后错乱
+        if (TimelineLog.Count > 0 && TimelineLog[0].Category == "开局")
+        {
+            string lineageNote = StartingVeteranCount > 0
+                ? $"第{GenerationNumber}轮({StartingVeteranCount}老兵+{StartingNewcomerCount}新人)"
+                : $"第{GenerationNumber}轮(全员{Agents.Count}新人)";
+            TimelineLog[0].Summary = $"{lineageNote}：{title}（种子#{Config.Seed}）";
+        }
         RecordTimelineStep("灾变确立", $"本局灾变：{title}（覆盖：{cov}）");
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Info,
@@ -311,15 +326,30 @@ public sealed class SimulationEngine
     }
 
     /// <summary>
-    /// 应用某位 NPC 自主尝试化解当前危机难题的裁决结果；一旦全部步骤完成即刻在灾前化解危机并结算胜利！
+    /// 应用某位 NPC 自主尝试化解当前危机难题的裁决结果；仅在灾前窗口（RemainingCountdownHours > 0）生效，支持开放匹配可并行步骤！
     /// </summary>
     public bool ApplyCrisisAttemptEvaluation(
         NPCAgent actor,
         string approach,
         CrisisEvaluationResult eval)
     {
-        if (CrisisPlan == null || IsCompleted || !actor.IsAlive) return false;
-        var step = CrisisPlan.GetCurrentActiveStep();
+        // 灾爆后彻底关闭灾前危机裁决，防止灾后纯求生动作再被判为灾前受挫
+        if (CrisisPlan == null || IsCompleted || !actor.IsAlive || RemainingCountdownHours <= 0f) return false;
+
+        var evaluable = CrisisPlan.GetEvaluableSteps();
+        CrisisStep? step = null;
+        if (eval.MatchedStepIndex is int mIdx)
+        {
+            for (int i = 0; i < evaluable.Count; i++)
+            {
+                if (evaluable[i].StepIndex == mIdx && !evaluable[i].IsSolved)
+                {
+                    step = evaluable[i];
+                    break;
+                }
+            }
+        }
+        step ??= CrisisPlan.GetCurrentActiveStep();
         if (step == null) return false;
 
         int delta = Math.Clamp(eval.ProgressDelta, 0, 100);
@@ -338,17 +368,21 @@ public sealed class SimulationEngine
             }
         }
 
-        string unlocked = !string.IsNullOrWhiteSpace(eval.UnlockedClue)
-            ? eval.UnlockedClue.Trim()
-            : (completedNow ? step.UnlockClueOnComplete : string.Empty);
-
-        if (!string.IsNullOrWhiteSpace(unlocked))
+        // 彻底切断裁判元评语反向污染公共线索池：仅当真正取得显著进展或攻克步骤时，且通过洁净度校验才允许入池！
+        if (completedNow || (eval.Advanced && delta >= 25))
         {
-            CrisisPlan.TryAddPublicClue(unlocked);
-            if (!actor.KnownClues.Contains(unlocked))
+            string unlocked = !string.IsNullOrWhiteSpace(eval.UnlockedClue)
+                ? eval.UnlockedClue.Trim()
+                : (completedNow ? step.UnlockClueOnComplete : string.Empty);
+
+            if (!string.IsNullOrWhiteSpace(unlocked) && CrisisSolutionPlan.IsCleanCrisisClue(unlocked))
             {
-                actor.KnownClues.Add(unlocked);
-                if (actor.KnownClues.Count > 6) actor.KnownClues.RemoveAt(0);
+                CrisisPlan.TryAddPublicClue(unlocked);
+                if (!actor.KnownClues.Contains(unlocked))
+                {
+                    actor.KnownClues.Add(unlocked);
+                    if (actor.KnownClues.Count > 6) actor.KnownClues.RemoveAt(0);
+                }
             }
         }
 
@@ -754,15 +788,15 @@ public sealed class SimulationEngine
             d.OnGridTick(Grid, dtSec);
         }
 
-        // 限频重算 128×128 避火流场（每 3 秒且火势格变化时才重算）
+        // 限频重算 128×128 避险流场（每 3 秒且任意物理高危格数变化时重算，涵盖火焰、原创异变场与病原体）
         _flowFieldTimerSec += dtSec;
         if (RemainingCountdownHours <= 0f && _flowFieldTimerSec >= 3.0f)
         {
             _flowFieldTimerSec = 0f;
-            int fireCells = CountActiveFireCells();
-            if (fireCells != _lastFireCellCount)
+            int hazardCells = CountActiveHazardCells();
+            if (hazardCells != _lastFireCellCount)
             {
-                _lastFireCellCount = fireCells;
+                _lastFireCellCount = hazardCells;
                 _evacFlowField.BakeToGoals(Layout.SafeZoneCamps, NavGrid, Grid);
             }
         }
@@ -900,12 +934,14 @@ public sealed class SimulationEngine
         _tickCount++;
     }
 
-    private int CountActiveFireCells()
+    private int CountActiveHazardCells()
     {
         int count = 0;
         var fire = Grid.FireIntensity;
+        var anom = Grid.AnomalyHazard;
+        var path = Grid.PathogenDensity;
         for (int i = 0; i < fire.Length; i++)
-            if (fire[i] > 0.15f) count++;
+            if (fire[i] > 0.15f || anom[i] > 0.20f || path[i] > 0.35f) count++;
         return count;
     }
 
@@ -1233,9 +1269,10 @@ public sealed class SimulationEngine
         var e = Roads.Edges[edgeId];
         var na = Roads.Nodes[e.FromNodeId];
         var nb = Roads.Nodes[e.ToNodeId];
-        float fMid = Grid.FireIntensity[Grid.ToCellIndex((na.X + nb.X) * 0.5f, (na.Z + nb.Z) * 0.5f)];
-        float fEnd = Grid.FireIntensity[Grid.ToCellIndex(nb.X, nb.Z)];
-        return MathF.Max(fMid, fEnd);
+        // 统一采样全物理危险度（火焰 + 异变场 + 烟雾 + 病原体），让车与人的安全绕行不再对非火灾灾难失明
+        float hMid = Grid.SampleHazardAt((na.X + nb.X) * 0.5f, (na.Z + nb.Z) * 0.5f);
+        float hEnd = Grid.SampleHazardAt(nb.X, nb.Z);
+        return MathF.Max(hMid, hEnd);
     }
 
     private void RamNearbyZombies(VehicleAgent v, float speedMps)
@@ -1311,21 +1348,45 @@ public sealed class SimulationEngine
             panicSum += npc.Panic;
             if (npc.CurrentAction == ActionType.LootSupplies) looters++;
 
-            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内，仅限有油正常车辆）
+            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内，仅限有油正常车辆，且车行方向不能与 AI 明确选定的逃离方向相悖！）
             if (!npc.InSafeZone && npc.VehicleId == null && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
             {
+                bool hasExplicitGoal = false;
+                float gdx = 0f, gdz = 0f;
+                if (npc.MovePlan is { Mode: MoveMode.GotoLandmark } mp && TryResolveLandmarkPoint(mp.Landmark, out float gx, out float gz))
+                {
+                    gdx = gx - npc.X; gdz = gz - npc.Z; hasExplicitGoal = true;
+                }
+                else if (npc.MovePlan is { Mode: MoveMode.GotoPoint } mp2 && mp2.TargetX.HasValue && mp2.TargetZ.HasValue)
+                {
+                    gdx = mp2.TargetX.Value - npc.X; gdz = mp2.TargetZ.Value - npc.Z; hasExplicitGoal = true;
+                }
+                else if (npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb" && TryResolveLandmarkPoint(npc.AiTargetIntent, out float ex, out float ez))
+                {
+                    gdx = ex - npc.X; gdz = ez - npc.Z; hasExplicitGoal = true;
+                }
+
+                float gLen = hasExplicitGoal ? MathF.Sqrt(gdx * gdx + gdz * gdz) : 0f;
+                bool blockNorthOnlyCar = hasExplicitGoal && gLen > 5f && (gdz / gLen) > -0.25f;
+
                 for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
                 {
                     var v = Vehicles[vIdx];
                     if (v.IsAbandoned || v.IsDestroyed || v.OutOfFuel || v.Fuel <= 3f || v.PassengerIds.Count >= v.Capacity) continue;
                     float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
-                    if (d2 < 324f)
+                    if (d2 >= 324f) continue;
+
+                    // 若市民明确要去南/东/西出口，绝不被默认北撤车辆强行拐走；仅在车头方向与目标一致时搭顺风车
+                    if (blockNorthOnlyCar)
                     {
-                        v.PassengerIds.Add(npc.Id);
-                        npc.VehicleId = v.Id;
-                        v.IsEvacuating = true;
-                        break;
+                        float dot = (v.HeadingX * (gdx / gLen)) + (v.HeadingZ * (gdz / gLen));
+                        if (dot < 0.45f) continue;
                     }
+
+                    v.PassengerIds.Add(npc.Id);
+                    npc.VehicleId = v.Id;
+                    v.IsEvacuating = true;
+                    break;
                 }
             }
 
@@ -1345,12 +1406,16 @@ public sealed class SimulationEngine
                     speedMps = 0f;
                 else if (npc.IsBleeding)
                     speedMps *= 0.65f;
+                // 真实生理效应：彻底断粮后因低血糖与脱水导致体力明显衰弱、移速降至 62%，而非短时间内凭空暴毙
+                if (npc.SuppliesDays <= 0.001f)
+                    speedMps *= 0.62f;
 
                 float desiredVx = 0f, desiredVz = 0f;
-                float localFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X, npc.Z)];
-                float aheadFire = Grid.FireIntensity[Grid.ToCellIndex(npc.X + npc.HeadingX * 10f, npc.Z + npc.HeadingZ * 10f)];
+                // 诚实感官反射：同时感知火焰、原创异变毒雾/极温/辐射、病原体与近身僵尸，修复对非火灾原创灾难失明的 Bug
+                float localHazard = Grid.SampleHazardAt(npc.X, npc.Z);
+                float aheadHazard = Grid.SampleHazardAt(npc.X + npc.HeadingX * 10f, npc.Z + npc.HeadingZ * 10f);
                 bool zombieClose = TryGetNearestZombieEscape(npc.X, npc.Z, out float zEscX, out float zEscZ);
-                bool immediateDanger = localFire > 0.16f || aheadFire > 0.24f || zombieClose;
+                bool immediateDanger = localHazard > 0.20f || aheadHazard > 0.28f || zombieClose;
 
                 bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
                 if (npc.IsTrapped || npc.IsShockFrozen)
@@ -1374,18 +1439,18 @@ public sealed class SimulationEngine
                 }
                 else if (immediateDanger)
                 {
-                    // 行人灵活优势：一旦危险（火焰/尸群）就在身边，果断脱离当前道路跨空地狂奔切往另一条安全道路！
-                    float fleeSpeed = MathF.Max(speedMps, 4.45f * npc.MoveSpeedMultiplier);
+                    // 行人灵活优势：一旦物理危险（火焰/毒雾/异变场/尸群）就在身边，果断脱离当前道路跨空地切往安全方向！
+                    float fleeSpeed = MathF.Max(speedMps, 4.45f * npc.MoveSpeedMultiplier * (npc.SuppliesDays <= 0.001f ? 0.62f : 1.0f));
                     if (npc.InSafeZone)
                     {
-                        float bestX = npc.X, bestZ = npc.Z, lowestF = localFire;
+                        float bestX = npc.X, bestZ = npc.Z, lowestH = localHazard;
                         for (int dir = 0; dir < 8; dir++)
                         {
                             float ang = dir * MathF.PI * 0.25f;
                             float probeX = Math.Clamp(npc.X + MathF.Cos(ang) * 42f, -half * 0.92f, half * 0.92f);
                             float probeZ = Math.Clamp(npc.Z + MathF.Sin(ang) * 42f, -half * 0.92f, safeZoneZ + 10f);
-                            float pf = Grid.FireIntensity[Grid.ToCellIndex(probeX, probeZ)];
-                            if (pf < lowestF) { lowestF = pf; bestX = probeX; bestZ = probeZ; }
+                            float ph = Grid.SampleHazardAt(probeX, probeZ);
+                            if (ph < lowestH) { lowestH = ph; bestX = probeX; bestZ = probeZ; }
                         }
                         float edx = bestX - npc.X, edz = bestZ - npc.Z;
                         float ed = MathF.Sqrt(edx * edx + edz * edz);
@@ -1764,7 +1829,9 @@ public sealed class SimulationEngine
 
     private bool TryResolveLandmarkPoint(string landmark, out float x, out float z)
     {
-        float half = Config.MapSizeMeters * 0.42f;
+        // 修复出口几何错位 Bug：严格与 StepSheltersAndRegionalEscape 的 half = MapSize * 0.5f 和 borderThreshold = 0.84 * half 对齐，
+        // 使南/东/西出口终点坐标（0.90 * half）准确越过逃离边界线，不再短缺 15–20m 卡死在城门口！
+        float half = Config.MapSizeMeters * 0.5f;
         switch ((landmark ?? string.Empty).Trim().ToLowerInvariant())
         {
             case "library":
@@ -1775,13 +1842,13 @@ public sealed class SimulationEngine
             case "supermarket":
                 x = Layout.SupermarketPoint.X; z = Layout.SupermarketPoint.Z; return true;
             case "north_camp":
-                x = 0f; z = Layout.SafeZoneZ - 14f; return true;
+                x = 0f; z = MathF.Min(Layout.SafeZoneZ - 14f, -half * 0.88f); return true;
             case "south_gate":
-                x = 0f; z = half * 0.94f; return true;
+                x = 0f; z = half * 0.90f; return true;
             case "east_suburb":
-                x = half * 0.92f; z = Layout.UrbanCenterZ; return true;
+                x = half * 0.90f; z = Layout.UrbanCenterZ; return true;
             case "west_suburb":
-                x = -half * 0.92f; z = Layout.UrbanCenterZ; return true;
+                x = -half * 0.90f; z = Layout.UrbanCenterZ; return true;
             default:
                 x = 0f; z = 0f; return false;
         }
@@ -2261,11 +2328,17 @@ public sealed class SimulationEngine
             tz = plan.TargetZ.Value;
             stopDist = 4.0f;
         }
-        else if (plan.Mode == MoveMode.GotoLandmark && plan.Style == RouteStyle.ShortcutOffroad && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
+        else if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
         {
+            bool isRegionalExit = plan.Landmark.Equals("south_gate", StringComparison.OrdinalIgnoreCase)
+                || plan.Landmark.Equals("east_suburb", StringComparison.OrdinalIgnoreCase)
+                || plan.Landmark.Equals("west_suburb", StringComparison.OrdinalIgnoreCase)
+                || plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
+            if (plan.Style != RouteStyle.ShortcutOffroad && !isRegionalExit)
+                return false;
             tx = lx;
             tz = lz;
-            stopDist = 8.0f;
+            stopDist = isRegionalExit ? 2.5f : 8.0f;
         }
         else
         {
@@ -2276,8 +2349,9 @@ public sealed class SimulationEngine
         float dz = tz - npc.Z;
         float dist = MathF.Sqrt(dx * dx + dz * dz);
 
-        // 仅当 AI 明确选择抄近道，或已接近自由坐标/目标 NPC 最后 28m 时接管自由步进；其余远距循路仍顺滑沿街道走
-        bool allowDirect = plan.Style == RouteStyle.ShortcutOffroad || dist <= 28f;
+        // 仅当 AI 明确选择抄近道、接近目标 28m 内、或沿城市边缘最后 60m 跨出四向出口时接管直步（避免外环路网止步于边界内）
+        bool isExitGoal = plan.Mode == MoveMode.GotoLandmark && plan.Landmark is "south_gate" or "east_suburb" or "west_suburb" or "north_camp";
+        bool allowDirect = plan.Style == RouteStyle.ShortcutOffroad || dist <= 28f || (isExitGoal && dist <= 60f);
         if (!allowDirect) return false;
 
         if (dist <= stopDist)
@@ -2304,7 +2378,8 @@ public sealed class SimulationEngine
         if (_faceToFaceTimerSec < 2.5f) return;
         _faceToFaceTimerSec = 0f;
 
-        bool canExchangeClues = CrisisPlan != null && !CrisisPlan.IsFullySolved;
+        // 灾爆后彻底停止交换仅用于灾前破局的危机线索，避免灾后仍在全城刷屏“线索互通”
+        bool canExchangeClues = CrisisPlan != null && !CrisisPlan.IsFullySolved && RemainingCountdownHours > 0f;
 
         for (int i = 0; i < Agents.Count; i++)
         {
@@ -2353,11 +2428,17 @@ public sealed class SimulationEngine
 
                         a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
                         b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
-                        PushWorldFeedEvent(
-                            WorldFeedKind.Alliance,
-                            "ally_shake",
-                            $"🔎 线索互通：{a.Occupation}{a.Name} 与 {b.Occupation}{b.Name} 会面交换了灾情线索！",
-                            a.Id, a.X, a.Z);
+                        // 线索交换依然 100% 真实生效，但对底部广场播报做防刷屏节流，避免刷爆广场挤走 AI 真人对话与推举
+                        if (_clueFeedBroadcastCount < 6 || ElapsedSimHours - _lastClueFeedSimHour >= 2.5f)
+                        {
+                            _clueFeedBroadcastCount++;
+                            _lastClueFeedSimHour = ElapsedSimHours;
+                            PushWorldFeedEvent(
+                                WorldFeedKind.Alliance,
+                                "ally_shake",
+                                $"🔎 线索互通：{a.Occupation}{a.Name} 与 {b.Occupation}{b.Name} 会面交换了灾情线索！",
+                                a.Id, a.X, a.Z);
+                        }
                         exchangedClueThisNpc = true;
                     }
                 }
@@ -2500,13 +2581,17 @@ public sealed class SimulationEngine
             if (!a.IsAlive || a.VehicleId != null) continue;
 
             float hazard = Grid.SampleHazardAt(a.X, a.Z);
-            // A) 意外刮伤/摔伤流血（逃跑高恐慌踩踏、或刚在灾害中受创血量下降）
+            // A) 意外刮伤/摔伤流血：严格遵守物理因果——仅在无完好掩体遮蔽且处于灾害危险区、或正在惊慌奔逃移动时才可能负伤流血，
+            // 彻底杜绝安静待在无灾防空洞内仅因低血量/饥饿就凭空“奔逃摔倒划破动脉”的反物理 Bug！
             if (!a.IsBleeding && bleedingCount < maxBleed)
             {
-                bool risky = (a.Health < 0.78f) || (hazard > 0.24f) || (a.Panic > 0.65f && a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate);
-                if (risky && _rng.NextDouble() < (a.Health < 0.78f ? 0.045 : 0.018))
+                bool exposedToHazard = hazard > 0.24f && !a.ShelteredInId.HasValue;
+                bool movingFast = (a.VelX * a.VelX + a.VelZ * a.VelZ) > 0.35f;
+                bool panicRunning = movingFast && a.Panic > 0.65f && a.CurrentAction is ActionType.FleeDanger or ActionType.Evacuate;
+                bool risky = exposedToHazard || panicRunning;
+                if (risky && _rng.NextDouble() < (exposedToHazard && a.Health < 0.78f ? 0.045 : 0.018))
                 {
-                    string cause = hazard > 0.24f ? "躲避险情时被飞溅玻璃/碎石划伤" : "惊慌奔逃中摔倒划破动脉";
+                    string cause = exposedToHazard ? "躲避险情时被飞溅玻璃/碎石划伤" : "惊慌奔逃中摔倒划破动脉";
                     InflictBleeding(a, severity: 0.45f + (float)_rng.NextDouble() * 0.40f, cause);
                     bleedingCount++;
                 }
@@ -2809,12 +2894,19 @@ public sealed class SimulationEngine
                 }
             }
 
-            // 2. 医疗防毒效应：为自身止损回血，并救治附近 12m 内受伤或感染的同伴
+            // 2. 医疗防毒效应：在真实受伤（<0.88）、体内感染、或暴露于毒雾/异变场时主动防护并消耗耐久，满血无灾时不空烧工具！
             if (tool.MedicalProtection > 0.25f)
             {
-                if (npc.Health < 0.95f)
+                int mCell = Grid.ToCellIndex(npc.X, npc.Z);
+                float localToxic = MathF.Max(Grid.AnomalyHazard[mCell], MathF.Max(Grid.PathogenDensity[mCell], Grid.SmokeDensity[mCell] * 0.7f));
+                if (npc.Health < 0.88f)
                 {
-                    npc.Health = MathF.Min(1.0f, npc.Health + tool.MedicalProtection * 0.04f * dtSec);
+                    npc.Health = MathF.Min(1.0f, npc.Health + tool.MedicalProtection * 0.032f * dtSec);
+                    usedThisStep = true;
+                }
+                else if (localToxic > 0.16f)
+                {
+                    // 在毒雾/孢子/粉尘中满血持续过滤空气，真实计入防护生效
                     usedThisStep = true;
                 }
                 if (npc.InfectionState == HealthInfectionState.Infected && _rng.NextDouble() < 0.05f * tool.MedicalProtection * dtSec)
@@ -2891,13 +2983,22 @@ public sealed class SimulationEngine
 
             if (usedThisStep)
             {
-                tool.UsesCount++;
-                npc.ToolSavesCount++;
-                Kols.RecordToolSave();
-                tool.Durability -= 0.025f * dtSec;
+                // 按物理持续时间损耗耐久（0.0045/s ≈ 222 秒可持续工作，对应约 14.8 模拟小时而非 40 秒化灰），
+                // 并以每累积 ~1 秒有效防护计 1 次有效使用（避免 20Hz 物理步刷出失真的“效800次”）
+                tool.UseAccumSec += dtSec;
+                if (tool.UsesCount == 0 || tool.UseAccumSec >= 1.0f)
+                {
+                    int inc = tool.UsesCount == 0 ? 1 : Math.Max(1, (int)tool.UseAccumSec);
+                    tool.UseAccumSec = MathF.Max(0f, tool.UseAccumSec - inc);
+                    tool.UsesCount += inc;
+                    npc.ToolSavesCount += inc;
+                    Kols.RecordToolSave();
+                }
+
+                tool.Durability -= 0.0045f * dtSec;
                 if (tool.Durability <= 0f)
                 {
-                    npc.PushMemory(ElapsedSimHours, $"自制工具【{tool.Name}】经过多次抗灾使用已损耗报废", 0.65f);
+                    npc.PushMemory(ElapsedSimHours, $"自制工具【{tool.Name}】经过长时间抗灾消耗已彻底损耗报废", 0.65f);
                     npc.EquippedTool = null;
                 }
             }
@@ -2969,6 +3070,10 @@ public sealed class SimulationEngine
         string clean = insight.Trim();
         if (clean.Length > 36) clean = clean[..36];
 
+        // 洁净过滤：阻断将个人即时私事独白（如“我快饿死了得去找XX求粮”）当成可传授的公共抗灾心得复读污染全城
+        if (IsEphemeralPersonalStatusText(clean))
+            return false;
+
         if (!npc.PushPersonalInsight(clean)) return false;
 
         npc.PushMemory(ElapsedSimHours, $"[学习心得·{sourceCode}] {clean}", 0.94f);
@@ -2981,6 +3086,22 @@ public sealed class SimulationEngine
     }
 
     /// <summary>
+    /// 识别明显属于第一人称瞬时个人私事状态（缺粮求援/个人路线吐槽）的文本，防止被误当作客观规律全城复读传授
+    /// </summary>
+    public static bool IsEphemeralPersonalStatusText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        string[] personalMarkers =
+        {
+            "我快饿死", "我只有", "我粮", "粮仅", "得去", "我得", "我先去", "我要去",
+            "找谁求粮", "求粮", "我撑不住", "先去超市"
+        };
+        for (int i = 0; i < personalMarkers.Length; i++)
+            if (text.Contains(personalMarkers[i], StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>
     /// 知识传授网络：老师将自己消化出的抗灾学习心得传授给另一位同伴（支持 AI 主动 teachNpcId 指定或街头 18m 面对面自动传授）
     /// </summary>
     public bool ApplyKnowledgeTeaching(NPCAgent teacher, NPCAgent student, string? customInsight = null, bool viaFaceToFace = false)
@@ -2990,7 +3111,7 @@ public sealed class SimulationEngine
         string rawInsight = !string.IsNullOrWhiteSpace(customInsight)
             ? customInsight.Trim()
             : (teacher.PersonalInsights.Count > 0 ? teacher.PersonalInsights[0] : string.Empty);
-        if (string.IsNullOrWhiteSpace(rawInsight)) return false;
+        if (string.IsNullOrWhiteSpace(rawInsight) || IsEphemeralPersonalStatusText(rawInsight)) return false;
 
         if (rawInsight.Length > 36) rawInsight = rawInsight[..36];
 
@@ -3077,7 +3198,8 @@ public sealed class SimulationEngine
         for (int i = 0; i < Agents.Count; i++)
         {
             var looter = Agents[i];
-            if (!looter.IsAlive || looter.CurrentAction != ActionType.LootSupplies || looter.VehicleId != null) continue;
+            // 物理随身负重上限：单人随身口粮已达 12 天（背包已满）时不再反复疯狂白嫖抢粮
+            if (!looter.IsAlive || looter.CurrentAction != ActionType.LootSupplies || looter.VehicleId != null || looter.SuppliesDays >= 12.0f) continue;
 
             _spatial.QueryRadius(looter, 12f, _neighborBuf);
             for (int j = 0; j < _neighborBuf.Count; j++)
