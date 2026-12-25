@@ -24,6 +24,10 @@ public sealed class TriggerGateOptions
     public double MaxBatchWaitSeconds { get; init; } = 1.2;
     public int MaxInFlightRequests { get; init; } = 2;
     public int MaxRequestsPerSecond { get; init; } = 2;
+    /// <summary>
+    /// 两次自动发车之间的最小时间间隔（秒）：0 = 不限速；接高速在线云端 API 时可设为 2.5~12 秒防止刷屏与过度消耗额度
+    /// </summary>
+    public double MinIntervalBetweenRequestsSeconds { get; init; } = 0.0;
 
     // 分级单人冷却时间（秒）：默认兼顾响应体感与云端 Token 省钱护栏
     public double CooldownP0Seconds { get; init; } = 6.0;
@@ -44,13 +48,28 @@ public sealed class TriggerGate
     private readonly Dictionary<int, TriggerRequest> _pending = new();
     private readonly Dictionary<int, double> _cooldownUntil = new();
     private readonly Queue<double> _dispatchTimestamps = new();
+    private double _minRequestIntervalSec;
+    private double _lastDispatchTimeSec = -9999.0;
 
     public int InFlightCount { get; private set; }
     public int PendingCount { get { lock (_sync) return _pending.Count; } }
+    public double MinRequestIntervalSeconds { get { lock (_sync) return _minRequestIntervalSec; } }
 
     public TriggerGate(TriggerGateOptions? options = null)
     {
         _options = options ?? new TriggerGateOptions();
+        _minRequestIntervalSec = Math.Clamp(_options.MinIntervalBetweenRequestsSeconds, 0.0, 60.0);
+    }
+
+    /// <summary>
+    /// 运行时动态调整两次自动 AI 思考之间的最小节拍间隔（秒），实时生效无需重开局
+    /// </summary>
+    public void SetMinRequestInterval(double seconds)
+    {
+        lock (_sync)
+        {
+            _minRequestIntervalSec = Math.Clamp(seconds, 0.0, 60.0);
+        }
     }
 
     public bool Enqueue(
@@ -117,6 +136,10 @@ public sealed class TriggerGate
                 if (req.EnqueuedAtSec < oldestEnqueued) oldestEnqueued = req.EnqueuedAtSec;
             }
 
+            // 在线高速 LLM 节拍限速：非玩家手动点选（P0）的自动轮询严格遵守最小发车间隔，防止气泡刷屏与烧 Token
+            if (!hasP0 && _minRequestIntervalSec > 0.001 && (nowSec - _lastDispatchTimeSec) < _minRequestIntervalSec)
+                return false;
+
             // 常规队列等待凑满 4~6 人以最大化批量效率；若包含 P0 玩家选中或等待超时则立即发车
             bool batchReady = hasP0
                 || _pending.Count >= _options.MinBatchSize
@@ -142,6 +165,7 @@ public sealed class TriggerGate
             }
 
             InFlightCount++;
+            _lastDispatchTimeSec = nowSec;
             _dispatchTimestamps.Enqueue(nowSec);
             return true;
         }
@@ -162,6 +186,7 @@ public sealed class TriggerGate
             _pending.Clear();
             _cooldownUntil.Clear();
             _dispatchTimestamps.Clear();
+            _lastDispatchTimeSec = -9999.0;
             InFlightCount = 0;
         }
     }

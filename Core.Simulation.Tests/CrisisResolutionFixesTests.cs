@@ -402,6 +402,48 @@ public sealed class CrisisResolutionFixesTests
         Assert.Contains("线索E-反向载波阻断", handler.LastRequestBody);
     }
 
+    [Fact]
+    public void TriggerGate_MinRequestInterval_ThrottlesAutoPolling_WhileAllowingP0Immediate()
+    {
+        var gate = new TriggerGate(new TriggerGateOptions
+        {
+            MinBatchSize = 1,
+            MaxBatchSize = 1,
+            MaxInFlightRequests = 1,
+            MaxRequestsPerSecond = 5,
+            MinIntervalBetweenRequestsSeconds = 5.0
+        });
+
+        Assert.True(gate.Enqueue(0, TriggerPriority.P1_KeyRole, "在线限速A", 10.0));
+        Assert.True(gate.Enqueue(1, TriggerPriority.P1_KeyRole, "在线限速B", 10.0));
+
+        var batch = new List<TriggerRequest>();
+        // 第 1 次立即放行
+        Assert.True(gate.TryDequeueBatch(10.0, batch));
+        Assert.Equal(0, batch[0].NpcId);
+        gate.NotifyRequestCompleted();
+
+        // 2 秒后（< 5s 限速间隔）：自动轮询 P1 必须被限速拦截
+        Assert.False(gate.TryDequeueBatch(12.0, batch));
+
+        // 玩家手动点击 NPC #2（P0）：不受自动轮询限速阻塞，立即响应！
+        Assert.True(gate.Enqueue(2, TriggerPriority.P0_PlayerSelected, "玩家点击聚焦", 12.5));
+        Assert.True(gate.TryDequeueBatch(12.5, batch));
+        Assert.Equal(2, batch[0].NpcId);
+        gate.NotifyRequestCompleted();
+
+        // 超过 5 秒间隔（12.5 + 5.1 = 17.6s）：自动轮询 P1 恢复放行
+        Assert.True(gate.TryDequeueBatch(17.6, batch));
+        Assert.Equal(1, batch[0].NpcId);
+        gate.NotifyRequestCompleted();
+
+        // 运行时动态改小间隔为 1.0s 立即生效
+        gate.SetMinRequestInterval(1.0);
+        Assert.True(gate.Enqueue(3, TriggerPriority.P2_EventCitizen, "动态调速", 18.0));
+        Assert.False(gate.TryDequeueBatch(18.2, batch));
+        Assert.True(gate.TryDequeueBatch(18.7, batch));
+    }
+
     private sealed class CaptureUserPromptHandler : HttpMessageHandler
     {
         public string LastRequestBody { get; private set; } = string.Empty;

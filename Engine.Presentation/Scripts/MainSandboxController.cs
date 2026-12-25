@@ -97,6 +97,8 @@ public partial class MainSandboxController : Node3D
 	private OptionButton _optScale = null!;
 	private OptionButton _optMaxKols = null!;
 	private OptionButton _optLlmTrack = null!;
+	private OptionButton _optLlmRateLimit = null!;
+	private bool _userSetRateLimitManually;
 	private float _uiScaleFactor = 1.0f;
 	private Button _btnPause = null!;
 	private Button _btnSpeed = null!;
@@ -170,6 +172,11 @@ public partial class MainSandboxController : Node3D
 		if (!string.IsNullOrWhiteSpace(envParallel) && int.TryParse(envParallel.Trim(), out int parsedPar))
 			maxParallel = Mathf.Clamp(parsedPar, 1, 4);
 
+		double initIntervalSec = 0.0;
+		string? envInterval = System.Environment.GetEnvironmentVariable("LLM_MIN_INTERVAL_SEC");
+		if (!string.IsNullOrWhiteSpace(envInterval) && double.TryParse(envInterval.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedIntv))
+			initIntervalSec = Math.Clamp(parsedIntv, 0.0, 60.0);
+
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
 			MinBatchSize = 1,
@@ -177,6 +184,7 @@ public partial class MainSandboxController : Node3D
 			MaxBatchWaitSeconds = 0.2,
 			MaxInFlightRequests = maxParallel,
 			MaxRequestsPerSecond = Math.Max(3, maxParallel * 2),
+			MinIntervalBetweenRequestsSeconds = initIntervalSec,
 			CooldownP0Seconds = 3.0,
 			CooldownP1Seconds = 10.0,
 			CooldownP2Seconds = 14.0
@@ -510,6 +518,19 @@ public partial class MainSandboxController : Node3D
 				_llmScheduler.Mode = LLMRunMode.DemoMock;
 				break;
 		}
+	}
+
+	private void ApplySelectedLlmRateLimit(int idx)
+	{
+		double intervalSec = idx switch
+		{
+			1 => 2.5,
+			2 => 5.0,
+			3 => 8.0,
+			4 => 12.0,
+			_ => 0.0
+		};
+		_llmScheduler?.Gate.SetMinRequestInterval(intervalSec);
 	}
 
 	private void HandleGroundClick(Vector3 worldPos)
@@ -854,9 +875,42 @@ public partial class MainSandboxController : Node3D
 		_optLlmTrack.ItemSelected += idx =>
 		{
 			ApplySelectedLlmTrack((int)idx);
+			if (!_userSetRateLimitManually && _optLlmRateLimit != null)
+			{
+				// 云端在线 API 响应极快，默认自动切至舒适观察限速（2.5s/次）；本地慢模型默认不限速
+				int autoRateIdx = ((int)idx is 1 or 2 or 3) ? 1 : 0;
+				_optLlmRateLimit.Selected = autoRateIdx;
+				ApplySelectedLlmRateLimit(autoRateIdx);
+			}
 			RefreshHudText();
 		};
 		cardBrain.AddChild(_optLlmTrack);
+
+		// AI 思考节拍限速下拉框（实时生效，专治在线云端 API 响应太快刷屏/烧额度）
+		_optLlmRateLimit = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_optLlmRateLimit.AddThemeFontSizeOverride("font_size", 12);
+		_optLlmRateLimit.AddItem("⚡ 思考节拍: 不限速 (本地推荐)");
+		_optLlmRateLimit.AddItem("🎯 思考节拍: 每 2.5s 一次 (在线推荐)");
+		_optLlmRateLimit.AddItem("☕ 思考节拍: 每 5.0s 一次 (细品省流)");
+		_optLlmRateLimit.AddItem("🐢 思考节拍: 每 8.0s 一次 (慢镜精读)");
+		_optLlmRateLimit.AddItem("🧊 思考节拍: 每 12.0s 一次 (极省模式)");
+		int defaultRateIdx = _llmScheduler.Gate.MinRequestIntervalSeconds switch
+		{
+			>= 10.0 => 4,
+			>= 6.5  => 3,
+			>= 4.0  => 2,
+			>= 1.0  => 1,
+			_       => (_optLlmTrack.Selected is 1 or 2 or 3 ? 1 : 0)
+		};
+		_optLlmRateLimit.Selected = defaultRateIdx;
+		ApplySelectedLlmRateLimit(defaultRateIdx);
+		_optLlmRateLimit.ItemSelected += idx =>
+		{
+			_userSetRateLimitManually = true;
+			ApplySelectedLlmRateLimit((int)idx);
+			RefreshHudText();
+		};
+		cardBrain.AddChild(_optLlmRateLimit);
 
 		_lblLlmStats = new Label
 		{
