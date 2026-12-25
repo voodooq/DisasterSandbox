@@ -2847,7 +2847,7 @@ public partial class MainSandboxController : Node3D
 				string teachTag = n.TimesTaughtOthers > 0 ? $" · 🎓已传授{n.TimesTaughtOthers}次" : string.Empty;
 				bb.AppendLine($"\n[color=#FDE047]💡 个人学习心得 ({n.PersonalInsights.Count}/2{teachTag})[/color]");
 				for (int ins = 0; ins < n.PersonalInsights.Count; ins++)
-					bb.AppendLine($"  · {EscapeBbcode(n.PersonalInsights[ins])}");
+					bb.AppendLine($"[color=#FEF08A]▪[/color]{EscapeBbcode(n.PersonalInsights[ins])}");
 			}
 			else if (n.HasStudiedArchive)
 			{

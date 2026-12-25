@@ -116,7 +116,7 @@ public sealed class DualTrackLLMClient : IDisposable
         "多元策略(完全自由)：①灾前交流破局：主动用replyToId与同伴@对话核对线索，综合myClues与publicClues提交crisisAction:{approach(<=32字具体排查/实验/干扰/中和/和谈方案),partnerNpcId}推进破解；②自建防空洞/防毒舱/抗寒营/防火堡(shelterAction)囤粮坚守；③自造对症工具(craftTool，防毒/口罩/呼吸器请填高medical)；④交互共决推举KOL抱团或单打独斗，临危也可前往城郊停机坪(helipad)整备乘机。\n" +
         "严格仅输出单个纯JSON对象。\n" +
         "1)必写:id,monologue(<=24字真实推理),speech(<=20字喊话),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/helipad/center),style(road_orderly/shortcut_offroad/detour_safe),reason(<=12字)}。persona为空时补<=18字带弱点人格。\n" +
-        "2)可选字段(按user.activeHints按需使用):crisisAction:{approach(<=32字具体破局方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};voteHeliSeatNpcId(仅最后时刻8座直升机投票开启后使用,填你投票推举登机的市民ID,可投他人或自己);legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
+        "2)可选字段(按user.activeHints按需使用):crisisAction:{approach(<=32字具体破局方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=28字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId}。\n" +
         "格式参考(策略完全自决):{\"id\":5,\"monologue\":\"结合基站谐振与断层线索,找工程师联手排查源头\",\"speech\":\"@老周 气象台捕到次声谐振,快一起核对断层参数!\",\"chosenAction\":\"HelpOthers\",\"followKolId\":-1,\"replyToId\":3,\"crisisAction\":{\"approach\":\"联合工程师比对气象台次声谐振与断层读数锁定源头\",\"partnerNpcId\":3},\"sticker\":\"craft_idea\",\"movePlan\":{\"mode\":\"goto_npc\",\"targetNpcId\":3,\"style\":\"shortcut_offroad\",\"reason\":\"找专家会面破局\"}}";
 
     public DualTrackLLMClient(
@@ -579,20 +579,39 @@ public sealed class DualTrackLLMClient : IDisposable
             if (!string.IsNullOrWhiteSpace(legacyActionHint))
                 hintsSb.Append(legacyActionHint);
 
-            // 若最后时刻一筹莫展已开启「8 座应急直升机全民投票」，通过 user.activeHints 动态注入投票权（绝不影响静态前缀缓存！）
+            // 最后 5.0h 停机坪自发抢修与抢座窗口（通过 user.activeHints 动态注入，绝不破坏静态前缀缓存！）：
+            // - KOL 领袖与解题关键人物严禁乘机，必须继续留城统筹破局；
+            // - 仅普通非关键市民可在最后 5.0h 自发赶往 helipad 协作检修、加满油(100%)后抢占 8 个稀缺座位！
             if (spatialContext != null)
             {
                 var ehObj = spatialContext.GetType().GetProperty("evacHub")?.GetValue(spatialContext);
                 if (ehObj != null)
                 {
-                    var vaVal = ehObj.GetType().GetProperty("votingActive")?.GetValue(ehObj);
-                    if (vaVal is true)
+                    bool finalWindowOpen = ehObj.GetType().GetProperty("finalWindowOpen")?.GetValue(ehObj) is true;
+                    string stateStr = ehObj.GetType().GetProperty("state")?.GetValue(ehObj)?.ToString() ?? string.Empty;
+                    bool operational = stateStr is "StandbyRefueling" or "ReadyBoarding" or "WarmingUp";
+                    if (finalWindowOpen && operational)
                     {
-                        var electedVal = ehObj.GetType().GetProperty("amIElected")?.GetValue(ehObj);
-                        bool amElected = electedVal is true;
-                        hintsSb.Append(amElected
-                            ? "【最后时刻·8座直升机投票】危局难解、仅8座！你已获全城投票入选Top8！可填voteHeliSeatNpcId继续推举同伴并前往helipad协助整备登机(或大度让座将机会留给他人)；"
-                            : "【最后时刻·8座直升机投票】大家一筹莫展、城郊停机坪仅有8个座位！请按你的人格填voteHeliSeatNpcId投票决定让哪位市民乘机离开(参考evacHub.notableCandidates/electedTop8，可保少年/专家/救人功臣/火种携带者，也可自私投自己)；未入选者可建掩体/北山避难或去helipad帮忙加油/托付手记(entrusted_note)！");
+                        bool canEnter = ehObj.GetType().GetProperty("canIEnterAircraft")?.GetValue(ehObj) is true;
+                        bool readyToBoard = ehObj.GetType().GetProperty("readyToBoard")?.GetValue(ehObj) is true;
+                        bool inspected = ehObj.GetType().GetProperty("inspected")?.GetValue(ehObj) is true;
+                        string fuelStr = ehObj.GetType().GetProperty("fuel")?.GetValue(ehObj)?.ToString() ?? "35%";
+
+                        if (!canEnter)
+                        {
+                            hintsSb.Append("【核心职责】你是KOL或解题关键人物，禁止前往停机坪坐直升机！请坚守城中全力协作解谜、组织掩体或守护同伴；");
+                        }
+                        else if (!npc.IsBoardedEvacAircraft)
+                        {
+                            if (!readyToBoard)
+                            {
+                                hintsSb.Append($"【最后5小时·停机坪抢修与抢座】城郊停机坪(helipad)仅有8座应急直升机，目前油仅{fuelStr}{(inspected ? "" : "且尚未检修")}，必须先赶去检修并加满油100%才能登机！你是普通市民，可自主决定设movePlan:{{mode:\"goto_landmark\",landmark:\"helipad\"}}自发前往抢修加油并抢座（也可留城建防空洞/北山避难）；");
+                            }
+                            else
+                            {
+                                hintsSb.Append("【最后5小时·停机坪抢座】城郊停机坪(helipad)直升机已检修完毕且油满100%！仅8个座位先到先得，你是普通市民，可设movePlan:{mode:\"goto_landmark\",landmark:\"helipad\"}赶去抢座登机（也可选择留城掩体避难）；");
+                            }
+                        }
                     }
                 }
             }
@@ -997,7 +1016,8 @@ public sealed class DualTrackLLMClient : IDisposable
         LLMTrack track = LLMTrack.LocalHighFreq,
         CancellationToken externalCt = default,
         string? disasterDetail = null,
-        CrisisDifficultySpec? difficultySpec = null)
+        CrisisDifficultySpec? difficultySpec = null,
+        string? residentProfileSummary = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl)) return null;
@@ -1005,20 +1025,31 @@ public sealed class DualTrackLLMClient : IDisposable
 
         var spec = difficultySpec ?? CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier1_LocalAnomaly);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
-        // Ⅱ~Ⅳ级多步长 JSON 生成需要充足时间窗口（放宽至 65s），避免本地 35B 频繁超时回落模板
         cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(ep.Timeout.TotalMilliseconds, 65000)));
 
         try
         {
-            string[] styleDirections =
-            {
-                "科学研制解药/阻断剂与医学溯源",
-                "跨派系外交和平谈判与停火沟通",
-                "精密工程抢修/信号破译与应急装置",
-                "源头精准隔离与全城协同调度共识"
-            };
-            var rng = new Random(seed ^ 0x2B9D41);
-            string inspiration = styleDirections[rng.Next(styleDirections.Length)];
+            // 按本局真实灾难机理自动匹配契合的破局方向，杜绝“海啸硬扯外交谈判”等脱离灾难本质的割裂剧情
+            string combined = $"{disasterName} {disasterDetail}";
+            string inspiration;
+            if (combined.Contains("战", StringComparison.Ordinal) || combined.Contains("外星", StringComparison.Ordinal)
+                || combined.Contains("舰队", StringComparison.Ordinal) || combined.Contains("核", StringComparison.Ordinal)
+                || combined.Contains("空袭", StringComparison.Ordinal))
+                inspiration = "结合城内通讯/退伍/媒体/社区代表，开展信号破译、防御干扰或紧急外交停火沟通";
+            else if (combined.Contains("疫", StringComparison.Ordinal) || combined.Contains("毒", StringComparison.Ordinal)
+                || combined.Contains("菌", StringComparison.Ordinal) || combined.Contains("孢子", StringComparison.Ordinal)
+                || combined.Contains("丧尸", StringComparison.Ordinal) || combined.Contains("异变", StringComparison.Ordinal))
+                inspiration = "结合城内医疗/药剂/疾控/物流配送居民，完成病例溯源、抑菌解毒剂配制与源头封控";
+            else if (combined.Contains("火", StringComparison.Ordinal) || combined.Contains("熔岩", StringComparison.Ordinal)
+                || combined.Contains("火山", StringComparison.Ordinal) || combined.Contains("热", StringComparison.Ordinal)
+                || combined.Contains("旱", StringComparison.Ordinal) || combined.Contains("爆", StringComparison.Ordinal))
+                inspiration = "结合城内工程/电工/交警/消防/社区居民，排查易燃源头与管网泄压、开辟防火隔离带并统一调度阻燃";
+            else if (combined.Contains("海啸", StringComparison.Ordinal) || combined.Contains("洪", StringComparison.Ordinal)
+                || combined.Contains("雪", StringComparison.Ordinal) || combined.Contains("寒", StringComparison.Ordinal)
+                || combined.Contains("地震", StringComparison.Ordinal) || combined.Contains("风暴", StringComparison.Ordinal))
+                inspiration = "结合城内工程/建筑/物业/救援/交通居民，核验地质水文或电网异常、抢修闸门/导流/供暖防线并协同布防";
+            else
+                inspiration = "紧扣本局灾难的真实物理机制与城中现有居民职业特长，设计从异常溯源、专业应对工具研制到全城协同阻断的 3 步闭环";
 
             string userJson = JsonSerializer.Serialize(new
             {
@@ -1029,16 +1060,18 @@ public sealed class DualTrackLLMClient : IDisposable
                 requiredInitialClueCount = spec.InitialClueCount,
                 requiredNoiseClueCount = spec.NoiseClueCount,
                 seed,
-                randomAngleInspiration = inspiration,
-                availableJobsInCity = availableOccupations.Distinct().Take(18).ToArray()
+                disasterAlignedAngle = inspiration,
+                availableJobsInCity = availableOccupations.Distinct().Take(24).ToArray(),
+                residentDemographicsAndTraits = string.IsNullOrWhiteSpace(residentProfileSummary) ? null : residentProfileSummary
             }, CompactJsonOptions);
 
             string sysPrompt =
-                $"你是灾难题材社会演化沙盒的幕后世界构筑者。请结合本局灾难类型、烈度档位({spec.TierLabel})与城中真实存在的职业，随机原创一套『如果市民们齐心协力、在爆发前就能彻底避免灾难』的 {spec.StepCount} 步隐藏化解流程（禁止千篇一律，可侧重科研配药、工程装置、信号破译、外交和平谈判、停火协作等任意合理路径）。\n" +
-                "硬性自洽与防剧透要求：\n" +
-                $"1) 生成 {spec.InitialClueCount} 条初始碎片线索(initialClues)，分别秘密交给不同职业，单看任何1条不知全貌；其中 {spec.InitialClueCount - spec.NoiseClueCount} 条为真实碎片，必须100%投放所有涉及的地标/异常特征/物质，但【严禁直接写出完整解决方案或“已成功完成”的答案！】每条线索只能描述零散的异常现象、局部监测读数、反常目击或仓库材料线索，必须靠多名市民拼凑推理才能推导方案；另含 {spec.NoiseClueCount} 条看似合理但缺乏交叉印证的局部误判噪点观察(isNoise=true)。\n" +
-                $"2) 前 {spec.StepCount - 1} 步应设计为逻辑上可独立并行研究的维度（如多源头定位、机理破解、缓冲耗材制备等），第 {spec.StepCount} 步为汇总落地的最终全城同步阻断/和谈执行。\n" +
-                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"建议参考能力\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"}],\"initialClues\":[{\"jobKeyword\":\"2字职业关键词\",\"clue\":\"<=38字零散异常现象线索(禁剧透解法)\",\"isNoise\":false}]}";
+                $"你是灾难题材社会演化沙盒的幕后世界构筑者。请【严格结合本局灾难的真实物理机制】与【城中当前实际存在的居民职业、年龄/老兵与群体特性】，原创一套『如果市民们齐心协力、在爆发前就能彻底避免灾难』的 {spec.StepCount} 步隐藏化解流程。\n" +
+                "硬性自洽、贴合居民与防剧透要求：\n" +
+                $"1) 深度绑定当前居民特性：每个步骤的 suggestedJobs 必须 100% 选用 availableJobsInCity 中真实存在的市民职业（严禁编造城里没有的岗位如外交部长/航天专家）；同时考虑 residentDemographicsAndTraits 中的老兵经验、青壮体力、长者社区威望与专长配合，使 3 步流程正好需要本城居民互补协作！\n" +
+                $"2) 生成 {spec.InitialClueCount} 条初始碎片线索(initialClues)，每条线索的 jobKeyword 必须能精准匹配 availableJobsInCity 中的真实职业，且线索视角必须贴合该职业的日常观察（例如骑手/司机发现路网或郊外异常、医生/药剂师发现病患或试剂异常、工程师/电工发现仪表管网异常、社区书记/长者听到邻里传闻）；其中 {spec.InitialClueCount - spec.NoiseClueCount} 条为真实碎片，必须 100% 投放核心地标/物理特征/材料，但【严禁直接剧透完整解法或写“已成功阻断”】；另含 {spec.NoiseClueCount} 条缺乏交叉印证的局部误判噪点(isNoise=true)。\n" +
+                $"3) 共 {spec.StepCount} 步结构：前 2 步为可独立并行推进的「源头调查/机理破解与专业工具制备」，第 {spec.StepCount} 步为须由 KOL 统一凝聚队伍完成的「全城协同阻断/应对执行」。\n" +
+                "严格输出纯JSON:{\"title\":\"<=16字危机根源名\",\"secretRootCause\":\"<=45字隐藏真相\",\"steps\":[{\"stepIndex\":1,\"goalTitle\":\"<=14字\",\"secretMethod\":\"<=38字如何解决\",\"suggestedJobs\":\"仅填本城真实职业\",\"venue\":\"hospital/library/supermarket/center/any\",\"needCollab\":false,\"needTool\":false,\"needDiplomacy\":false,\"unlockClue\":\"<=34字攻克后解锁的新线索\"}],\"initialClues\":[{\"jobKeyword\":\"命中本城真实职业的2字关键词\",\"clue\":\"<=38字符合该职业日常视角的零散异常线索(禁剧透解法)\",\"isNoise\":false}]}";
 
             string payload = JsonSerializer.Serialize(new
             {
@@ -1777,10 +1810,6 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
             }
 
-            int? voteHeliSeatNpcId = TryGetInt(item, "voteHeliSeatNpcId", out int vhId) && vhId >= 0
-                ? vhId
-                : null;
-
             return new LLMDirective
             {
                 ActiveUntilHour = currentSimHour + 6.0f,
@@ -1811,8 +1840,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 WantStepDownKol = wantStepDownKol,
                 AidOrder = aidOrder,
                 ShelterOrder = shelterOrder,
-                LegacyOrder = legacyOrder,
-                VoteHeliSeatNpcId = voteHeliSeatNpcId
+                LegacyOrder = legacyOrder
             };
     }
 

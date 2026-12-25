@@ -833,9 +833,10 @@ public sealed class LLMScheduler : IDisposable
         }
 
         _crisisPlanGenerating = true;
-        var occupations = engine.Agents.Select(a => a.Occupation).Distinct().Take(20).ToList();
+        var occupations = engine.Agents.Select(a => a.Occupation).Distinct().Take(24).ToList();
         int seed = engine.Config.Seed;
         string disasterDetail = engine.GetDisasterMechanismBrief();
+        string residentProfile = BuildResidentProfileSummary(engine.Agents);
         var track = Mode == LLMRunMode.LocalOllama ? LLMTrack.LocalHighFreq : LLMTrack.CloudHighQuality;
         var agentsSnap = engine.Agents.ToList();
         var fallbackPlan = CrisisSolutionPlan.CreateRandomizedFallback(disasterName, agentsSnap, seed);
@@ -845,7 +846,8 @@ public sealed class LLMScheduler : IDisposable
         {
             try
             {
-                var llmPlan = await Client.GenerateCrisisPlanAsync(disasterName, occupations, seed, track, _lifetimeCts.Token, disasterDetail, spec);
+                var llmPlan = await Client.GenerateCrisisPlanAsync(
+                    disasterName, occupations, seed, track, _lifetimeCts.Token, disasterDetail, spec, residentProfile);
                 if (llmPlan != null)
                 {
                     llmPlan.EnsureSpecCompliance(spec, agentsSnap, seed);
@@ -861,6 +863,44 @@ public sealed class LLMScheduler : IDisposable
                 _generatedCrisisPlans.Enqueue(fallbackPlan);
             }
         });
+    }
+
+    /// <summary>
+    /// 提炼当前城镇 50 位居民的真实职业分布、年龄结构、老兵履历与性格特征，供开局危机蓝图与线索生成精准贴合本局人群！
+    /// </summary>
+    private static string BuildResidentProfileSummary(IReadOnlyList<NPCAgent> agents)
+    {
+        if (agents.Count == 0) return string.Empty;
+        int youths = 0, young = 0, mid = 0, elders = 0, veterans = 0, maxGen = 0, altruistic = 0, skeptical = 0;
+        var occCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var a = agents[i];
+            switch (a.AgeGroup)
+            {
+                case AgeGroup.Youth: youths++; break;
+                case AgeGroup.YoungAdult: young++; break;
+                case AgeGroup.MiddleAged: mid++; break;
+                default: elders++; break;
+            }
+            if (a.SurvivedGenerations > 0)
+            {
+                veterans++;
+                if (a.SurvivedGenerations + 1 > maxGen) maxGen = a.SurvivedGenerations + 1;
+            }
+            if (a.Traits.Altruism >= 0.62f) altruistic++;
+            if (a.Traits.Skepticism >= 0.62f) skeptical++;
+            occCounts[a.Occupation] = occCounts.TryGetValue(a.Occupation, out int c) ? c + 1 : 1;
+        }
+
+        var topJobs = occCounts
+            .OrderByDescending(kv => CrisisSolutionPlan.IsSpecialistOccupation(kv.Key) ? 1 : 0)
+            .ThenByDescending(kv => kv.Value)
+            .Take(12)
+            .Select(kv => $"{kv.Key}×{kv.Value}");
+
+        string vetTag = veterans > 0 ? $"跨世老兵{veterans}人(最高第{maxGen}世)" : "全员第1世新人";
+        return $"总{agents.Count}人(少年{youths}/青年{young}/中年{mid}/长者{elders}，{vetTag}，高互助倾向{altruistic}人/高审慎怀疑{skeptical}人)；核心在场职业:{string.Join("、", topJobs)}";
     }
 
     /// <summary>
@@ -1025,11 +1065,11 @@ public sealed class LLMScheduler : IDisposable
 
         // 与 SimulationEngine.TryResolveLandmarkPoint / StepSheltersAndRegionalEscape 的 half = MapSize * 0.5f 严格一致
         float exitHalf = engine.Config.MapSizeMeters * 0.5f;
-        // 客观中立呈现停机坪：仅在临爆窗口(<=10h)/已灾爆、或 NPC 本身靠近停机坪(<140m)/已有整备动静时才暴露详细 evacHub，避免开局全城盲目一窝蜂冲去抢飞机
+        // 仅在最后 5.0h 窗口（或已灾爆 / 附近 140m 内 / 已有整备动静）向普通市民暴露停机坪详情，避免前期一窝蜂逃离
+        bool crisisStillActive = engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved && !engine.CrisisPlan.FinalDeploymentActive;
         float hdx = me.X - engine.Helipad.X;
         float hdz = me.Z - engine.Helipad.Z;
-        bool showEvacHub = engine.Helipad.SeatVotingActive
-                           || engine.RemainingCountdownHours <= 10.0f
+        bool showEvacHub = engine.RemainingCountdownHours <= EvacuationHelipad.BoardingWindowCountdownHours
                            || (hdx * hdx + hdz * hdz <= 140f * 140f)
                            || engine.Helipad.BoardedNpcIds.Count > 0
                            || engine.Helipad.State != EvacAircraftState.StandbyRefueling;
@@ -1039,7 +1079,7 @@ public sealed class LLMScheduler : IDisposable
             myPos = new[] { MathF.Round(me.X, 0), MathF.Round(me.Z, 0) },
             myZone = zoneName,
             myShelter = myShelterInfo,
-            evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, engine.Agents, me.Id) : null,
+            evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, me, crisisStillActive) : null,
             coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
             sectorHazard = engine.BuildSectorHazardBrief(),
             landmarks = $"城内:资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 医院hospital({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0}) 超市supermarket({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) | 避难高地:北山north_camp(0,{layout.SafeZoneZ - 24f:F0}) | 郊区停机坪helipad({engine.Helipad.X:F0},{engine.Helipad.Z:F0})",
@@ -1157,15 +1197,6 @@ public sealed class LLMScheduler : IDisposable
             if (item.Directive.LegacyOrder is LegacyActionOrder legOrder)
             {
                 engine.ApplyNpcLegacyAction(npc, legOrder);
-            }
-
-            // 0.18 终局一筹莫展时，8 座应急直升机船票全民民主投票（由 AI 按独立人格自由推举或自荐）
-            if (item.Directive.VoteHeliSeatNpcId is int voteSeatTarget && engine.Helipad.SeatVotingActive)
-            {
-                string voteReason = !string.IsNullOrWhiteSpace(item.Directive.InnerMonologue)
-                    ? item.Directive.InnerMonologue
-                    : item.Directive.SpeechBubble;
-                engine.ApplyHelipadSeatVote(npc, voteSeatTarget, voteReason);
             }
 
             // 0.2 仅在灾前窗口（RemainingCountdownHours > 0）处理线索分享与危机化解尝试；拦截纯求生发言误入裁判
@@ -1875,6 +1906,43 @@ public sealed class LLMScheduler : IDisposable
                 && Gate.Enqueue(bestClueHolder.Id, TriggerPriority.P1_KeyRole, $"灾前新获{bestClueHolder.KnownClues.Count}条保密线索综合研判", _clockSec, bypassCooldown: true))
             {
                 bestClueHolder.LastClueWakeupClockSec = _clockSec;
+                queued++;
+            }
+        }
+
+        // 0.6 最后 5.0h 停机坪自发抢修抢座知情唤醒：优先唤醒具备检修能力或普通非关键市民获知停机坪窗口并自主决定是否前往修机抢座（严禁唤醒 KOL/解题关键人物去逃跑）
+        bool crisisStillActive = engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved && !engine.CrisisPlan.FinalDeploymentActive;
+        if (engine.RemainingCountdownHours <= EvacuationHelipad.BoardingWindowCountdownHours
+            && engine.Helipad.IsOperational
+            && engine.Helipad.SeatsRemaining > 0
+            && queued < 2)
+        {
+            NPCAgent? helipadCandidate = null;
+            int bestPrio = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var a = agents[i];
+                if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft) continue;
+                if (EvacuationHelipad.IsRestrictedFromBoarding(a, crisisStillActive, out _)) continue;
+                bool alreadyHeadingPad = (a.MovePlan is { Mode: MoveMode.GotoLandmark } mp && mp.Landmark.Equals("helipad", StringComparison.OrdinalIgnoreCase))
+                    || a.AiTargetIntent.Equals("helipad", StringComparison.OrdinalIgnoreCase);
+                if (alreadyHeadingPad) continue;
+                if (_clockSec - a.LastClueWakeupClockSec < 30.0) continue;
+
+                bool canInspect = EvacuationHelipad.CanInspectAircraft(a);
+                int prio = (!engine.Helipad.IsFuelAndCheckReady && canInspect ? 25 : 10)
+                    + (a.KnownClues.Count == 0 ? 6 : 0);
+                if (prio > bestPrio)
+                {
+                    bestPrio = prio;
+                    helipadCandidate = a;
+                }
+            }
+
+            if (helipadCandidate != null
+                && Gate.Enqueue(helipadCandidate.Id, TriggerPriority.P1_KeyRole, "最后5小时停机坪自发检修加油与抢座自主决策", _clockSec))
+            {
+                helipadCandidate.LastClueWakeupClockSec = _clockSec;
                 queued++;
             }
         }

@@ -93,8 +93,8 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.42f);
 		_kolAuraMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
-		// 4.5 NPC 自建防空洞 / 抗灾庇护所 3D 可视化池（半埋加固装甲穹顶 + 庇护范围光圈 + 顶部应急状态灯）
-		var domeMesh = new CylinderMesh { TopRadius = 3.2f, BottomRadius = 4.8f, Height = 2.6f, RadialSegments = 10 };
+		// 4.5 NPC 自建郊区防空地堡 3D 可视化池（宽厚半埋加固装甲穹顶 + 地堡基座边界圈 + 顶部呼吸状态灯）
+		var domeMesh = new CylinderMesh { TopRadius = 3.6f, BottomRadius = 5.4f, Height = 2.8f, RadialSegments = 12 };
 		_shelterDomeMmi = CreatePool(this, "BuiltShelterDomes", domeMesh, 16, useInstanceColor: true, unshaded: false);
 
 		var shRingMesh = new TorusMesh { InnerRadius = 0.94f, OuterRadius = 1.0f, Rings = 28, RingSegments = 6 };
@@ -269,8 +269,9 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildTerrainMesh(CityLayout layout)
 	{
-		const int gridN = 128;
 		float span = layout.MapSize * 1.18f;
+		// 加密地形网格（单元严格 <= 4.5m，中小城市约 4.1~4.3m），彻底消除贴路压平时的三角面锯齿与硬折面！
+		int gridN = Math.Clamp((int)MathF.Ceiling(span / 4.2f), 148, 280);
 		float halfSpan = span * 0.5f;
 		float step = span / gridN;
 
@@ -334,7 +335,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			MaterialOverride = new StandardMaterial3D
 			{
 				VertexColorUseAsAlbedo = true,
-				Roughness = 0.94f
+				Roughness = 0.95f
 			}
 		};
 		_staticWorldRoot.AddChild(terrainInstance);
@@ -343,33 +344,34 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private static Color PickTerrainColor(CityLayout layout, float wx, float wz, float h)
 	{
 		ZoneType zone = layout.ClassifyZone(wx, wz);
-		switch (zone)
+		if (zone == ZoneType.CentralPark)
+			return new Color(0.20f, 0.46f, 0.24f);
+		if (zone == ZoneType.UrbanCore)
+			return new Color(0.25f, 0.27f, 0.31f);
+
+		// 柔和低频连续草色（彻底移除生硬棋盘格色块与生硬区界阶跃，消灭路边大块深浅绿三角锯齿！）
+		float wave = 0.5f + 0.5f * MathF.Sin(wx * 0.022f) * MathF.Cos(wz * 0.022f);
+		Color lushGrass = new Color(0.22f, 0.43f, 0.23f).Lerp(new Color(0.27f, 0.46f, 0.25f), wave);
+		Color highlandGrass = new Color(0.19f, 0.40f, 0.23f);
+
+		if (h <= 9.0f)
 		{
-			case ZoneType.CentralPark:
-				return new Color(0.18f, 0.45f, 0.22f);
-			case ZoneType.UrbanCore:
-				return new Color(0.24f, 0.26f, 0.30f);
-			case ZoneType.SuburbanRural:
-			{
-				// 郊区与乡村农田色块微弱起伏变化
-				int patch = ((int)MathF.Floor(wx / 48f) + (int)MathF.Floor(wz / 48f)) & 1;
-				return patch == 0
-					? new Color(0.22f, 0.40f, 0.21f)
-					: new Color(0.27f, 0.43f, 0.22f);
-			}
-			case ZoneType.Wilderness:
-			{
-				float t = Math.Clamp(h / 14f, 0f, 1f);
-				return new Color(0.32f, 0.38f, 0.21f).Lerp(new Color(0.25f, 0.33f, 0.19f), t);
-			}
-			default: // 北部山脉与避难高地
-			{
-				if (h < 13.5f) return new Color(0.17f, 0.42f, 0.24f); // 避难营地草坡
-				if (h < 28f) return new Color(0.14f, 0.30f, 0.17f);   // 山腰林带
-				if (h < 46f) return new Color(0.36f, 0.38f, 0.41f);   // 岩石峭壁
-				return new Color(0.68f, 0.72f, 0.76f);                 // 高峰积雪/灰岩
-			}
+			float t = Math.Clamp(h / 9.0f, 0f, 1f);
+			float sm = t * t * (3f - 2f * t);
+			return lushGrass.Lerp(highlandGrass, sm * 0.65f);
 		}
+		if (h < 22.0f)
+		{
+			float t = Math.Clamp((h - 9.0f) / 13.0f, 0f, 1f);
+			return highlandGrass.Lerp(new Color(0.15f, 0.31f, 0.18f), t);
+		}
+		if (h < 38.0f)
+		{
+			float t = Math.Clamp((h - 22.0f) / 16.0f, 0f, 1f);
+			return new Color(0.15f, 0.31f, 0.18f).Lerp(new Color(0.38f, 0.40f, 0.43f), t);
+		}
+		float snowT = Math.Clamp((h - 38.0f) / 12.0f, 0f, 1f);
+		return new Color(0.38f, 0.40f, 0.43f).Lerp(new Color(0.74f, 0.78f, 0.82f), snowT);
 	}
 
 	private void BuildStaticRoadNetwork(CityLayout layout)
@@ -720,10 +722,19 @@ public partial class WorldAndTrafficRenderer : Node3D
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
 		{
 			var sel = engine.Agents[selectedNpcId];
-			// 已登机或已乘机脱离的乘客隐藏地面选中光环，避免光环滞留停机坪空地闪烁
+			// 已登机或已乘机脱离的乘客隐藏地面选中光环；已进入地堡内部时将光环扩大贴合地堡外圈，清晰标示其所在地堡
 			if (sel.IsBoardedEvacAircraft || sel.HasEscapedRegion)
 			{
 				_selectionRing.Visible = false;
+			}
+			else if (sel.ShelteredInId is int selShId && selShId >= 0 && selShId < engine.BuiltShelters.Count && engine.BuiltShelters[selShId].IsOperational)
+			{
+				var sh = engine.BuiltShelters[selShId];
+				float gy = engine.Layout.SampleTerrainHeight(sh.X, sh.Z);
+				float pulse = 3.8f + Mathf.Sin(_clock * 5f) * 0.25f;
+				_selectionRing.Visible = true;
+				_selectionRing.Position = new Vector3(sh.X, gy + 0.26f, sh.Z);
+				_selectionRing.Scale = new Vector3(pulse, 1f, pulse);
 			}
 			else
 			{
@@ -783,7 +794,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			float offset = e.Type == RoadType.DirtTrack ? 0f : e.RoadWidthMeters * 0.25f;
 			float stripWidth = e.Type == RoadType.DirtTrack ? e.RoadWidthMeters * 0.75f : e.RoadWidthMeters * 0.42f;
 
-			Basis basis = frame.Basis.Scaled(new Vector3(stripWidth, 1f, len));
+			Basis basis = frame.Basis.ScaledLocal(new Vector3(stripWidth, 1f, len));
 			mm.SetInstanceTransform(idx, new Transform3D(basis, mid + right * offset));
 
 			Color col = e.Integrity <= 0.05f
@@ -946,13 +957,15 @@ public partial class WorldAndTrafficRenderer : Node3D
 					? new Color(0.98f, 0.76f, 0.20f) // 受损琥珀
 					: new Color(0.98f, 0.26f, 0.24f); // 濒临坍塌赤红
 
-			var ringBasis = Basis.Identity.Scaled(new Vector3(sh.Radius, 1.0f, sh.Radius));
-			ringMm.SetInstanceTransform(idx, new Transform3D(ringBasis, new Vector3(sh.X, gy + 0.32f, sh.Z)));
+			var ringBasis = Basis.Identity.Scaled(new Vector3(6.2f * sizeMul, 1.0f, 6.2f * sizeMul));
+			ringMm.SetInstanceTransform(idx, new Transform3D(ringBasis, new Vector3(sh.X, gy + 0.24f, sh.Z)));
 			ringMm.SetInstanceColor(idx, statusCol);
 
-			float pulse = 0.85f + 0.25f * Mathf.Sin(_clock * 4.2f + i);
+			float pulse = sh.OccupantCount > 0
+				? (0.95f + 0.30f * Mathf.Sin(_clock * 4.8f + i))
+				: (0.65f + 0.12f * Mathf.Sin(_clock * 2.2f + i));
 			var lightBasis = Basis.Identity.Scaled(new Vector3(pulse, pulse, pulse));
-			lightMm.SetInstanceTransform(idx, new Transform3D(lightBasis, new Vector3(sh.X, gy + 2.85f * sizeMul, sh.Z)));
+			lightMm.SetInstanceTransform(idx, new Transform3D(lightBasis, new Vector3(sh.X, gy + 3.05f * sizeMul, sh.Z)));
 			lightMm.SetInstanceColor(idx, statusCol);
 
 			idx++;

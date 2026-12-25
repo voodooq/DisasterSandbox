@@ -41,7 +41,10 @@ public sealed class VehicleAgent
     public bool IsDestroyed { get; set; }
     public float MaxFuel { get; init; } = 100f;
     public float Fuel { get; set; } = 100f;
-    public float FuelBurnPerMeter { get; init; } = 0.065f;
+    /// <summary>
+    /// 真实物理尺度耗油率（私家车满油 100 约可行驶 ~15km，避免旧值 0.065 导致开局 70 秒全城车辆跑干油集体变路障）
+    /// </summary>
+    public float FuelBurnPerMeter { get; init; } = 0.0065f;
     public float FuelRatio => MaxFuel > 0f ? Math.Clamp(Fuel / MaxFuel, 0f, 1f) : 0f;
     public int ZombiesRammed { get; set; }
     public float StuckSeconds { get; set; }
@@ -53,28 +56,28 @@ public sealed class VehicleAgent
         {
             Id = id, Type = type, Capacity = 40, FreeSpeedMps = 13f,
             RoadLoadEquivalent = 2.2f, CanUseOffRoad = false, HasPriorityRightOfWay = true,
-            MaxFuel = 180f, Fuel = 180f, FuelBurnPerMeter = 0.062f,
+            MaxFuel = 180f, Fuel = 180f, FuelBurnPerMeter = 0.0062f,
             X = x, Z = z
         },
         VehicleType.EmergencyRescue => new VehicleAgent
         {
             Id = id, Type = type, Capacity = 4, FreeSpeedMps = 18f,
             RoadLoadEquivalent = 1.5f, CanUseOffRoad = false, HasPriorityRightOfWay = true,
-            MaxFuel = 160f, Fuel = 160f, FuelBurnPerMeter = 0.060f,
+            MaxFuel = 160f, Fuel = 160f, FuelBurnPerMeter = 0.0060f,
             X = x, Z = z
         },
         VehicleType.OffRoad => new VehicleAgent
         {
             Id = id, Type = type, Capacity = 4, FreeSpeedMps = 15f,
             RoadLoadEquivalent = 1.1f, CanUseOffRoad = true, HasPriorityRightOfWay = false,
-            MaxFuel = 125f, Fuel = 125f, FuelBurnPerMeter = 0.070f,
+            MaxFuel = 125f, Fuel = 125f, FuelBurnPerMeter = 0.0070f,
             X = x, Z = z
         },
         _ => new VehicleAgent
         {
             Id = id, Type = VehicleType.PrivateCar, Capacity = 4, FreeSpeedMps = 16f,
             RoadLoadEquivalent = 1.0f, CanUseOffRoad = false, HasPriorityRightOfWay = false,
-            MaxFuel = 100f, Fuel = 100f, FuelBurnPerMeter = 0.065f,
+            MaxFuel = 100f, Fuel = 100f, FuelBurnPerMeter = 0.0065f,
             X = x, Z = z
         }
     };

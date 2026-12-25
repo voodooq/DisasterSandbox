@@ -5,14 +5,16 @@ using Core.Simulation.Disasters;
 namespace Core.Simulation.Crises;
 
 /// <summary>
-/// 按灾难物理覆盖率、伤害维度与是否双灾复合自动映射的 4 档危机复杂度等级
+/// 按灾难物理覆盖率、伤害维度与是否双灾复合自动映射的 4 档危机复杂度等级：
+/// 在严格核验冷却、工具门槛、KOL 统领与双人协作收口机制下，步骤数统一收敛为 3 步（确保灾前 28h 有真实完成希望），
+/// 烈度差异体现在线索总量/噪点甄别难度、单次推进上限、冷却间隔与最终部署耗时上。
 /// </summary>
 public enum CrisisComplexityTier : byte
 {
     Tier1_LocalAnomaly = 1,   // Ⅰ 级 · 局部异常（单灾，<55% 覆盖，3步 / 8线索含1噪点）
-    Tier2_RegionalCrisis = 2, // Ⅱ 级 · 广域重灾（单灾，55%~75% 或高多维伤害，4步 / 12线索含2噪点）
-    Tier3_CityExtinction = 3, // Ⅲ 级 · 灭城危局（>75% 或双灾复合，5步 / 15线索含3噪点）
-    Tier4_Apocalypse = 4      // Ⅳ 级 · 灭世天灾（>85% 极高杀伤双灾复合，6步 / 18线索含4噪点）
+    Tier2_RegionalCrisis = 2, // Ⅱ 级 · 广域重灾（单灾，55%~75% 或高多维伤害，3步 / 10线索含2噪点）
+    Tier3_CityExtinction = 3, // Ⅲ 级 · 灭城危局（>75% 或双灾复合，3步 / 12线索含3噪点）
+    Tier4_Apocalypse = 4      // Ⅳ 级 · 灭世天灾（>85% 极高杀伤双灾复合，3步 / 14线索含3噪点）
 }
 
 /// <summary>
@@ -34,16 +36,16 @@ public sealed record CrisisDifficultySpec(
     {
         CrisisComplexityTier.Tier1_LocalAnomaly => new CrisisDifficultySpec(
             tier, "Ⅰ级·局部异常", StepCount: 3, InitialClueCount: 8, NoiseClueCount: 1,
-            SingleAttemptProgressCap: 35, FinalDeploymentHours: 2.0f, MinExecutionResponders: 2, MaxPublicClues: 10, StepCooldownHours: 1.2f),
+            SingleAttemptProgressCap: 35, FinalDeploymentHours: 1.6f, MinExecutionResponders: 2, MaxPublicClues: 10, StepCooldownHours: 1.2f),
         CrisisComplexityTier.Tier2_RegionalCrisis => new CrisisDifficultySpec(
-            tier, "Ⅱ级·广域重灾", StepCount: 4, InitialClueCount: 12, NoiseClueCount: 2,
-            SingleAttemptProgressCap: 30, FinalDeploymentHours: 2.6f, MinExecutionResponders: 3, MaxPublicClues: 12, StepCooldownHours: 1.3f),
+            tier, "Ⅱ级·广域重灾", StepCount: 3, InitialClueCount: 10, NoiseClueCount: 2,
+            SingleAttemptProgressCap: 32, FinalDeploymentHours: 2.0f, MinExecutionResponders: 3, MaxPublicClues: 12, StepCooldownHours: 1.3f),
         CrisisComplexityTier.Tier3_CityExtinction => new CrisisDifficultySpec(
-            tier, "Ⅲ级·灭城危局", StepCount: 5, InitialClueCount: 15, NoiseClueCount: 3,
-            SingleAttemptProgressCap: 25, FinalDeploymentHours: 3.2f, MinExecutionResponders: 4, MaxPublicClues: 15, StepCooldownHours: 1.4f),
+            tier, "Ⅲ级·灭城危局", StepCount: 3, InitialClueCount: 12, NoiseClueCount: 3,
+            SingleAttemptProgressCap: 28, FinalDeploymentHours: 2.4f, MinExecutionResponders: 4, MaxPublicClues: 14, StepCooldownHours: 1.4f),
         _ => new CrisisDifficultySpec(
-            CrisisComplexityTier.Tier4_Apocalypse, "Ⅳ级·灭世天灾", StepCount: 6, InitialClueCount: 18, NoiseClueCount: 4,
-            SingleAttemptProgressCap: 22, FinalDeploymentHours: 3.8f, MinExecutionResponders: 5, MaxPublicClues: 18, StepCooldownHours: 1.5f)
+            CrisisComplexityTier.Tier4_Apocalypse, "Ⅳ级·灭世天灾", StepCount: 3, InitialClueCount: 14, NoiseClueCount: 3,
+            SingleAttemptProgressCap: 25, FinalDeploymentHours: 2.8f, MinExecutionResponders: 5, MaxPublicClues: 16, StepCooldownHours: 1.5f)
     };
 }
 
@@ -407,8 +409,31 @@ public sealed class CrisisSolutionPlan
             }
         }
 
-        // 1. 补齐有效线索：仅描述零散异常现象、监测读数与潜在材料位置，严禁把 SecretMethodSummary 答案原文直接剧透进初始线索！
-        string[] occKeywords = { "工", "医", "警", "主", "记", "教", "退", "车", "店", "修" };
+        // 1. 校验并对齐所有初始线索的职业关键词：确保每条线索的 jobKeyword 都能真实命中当前城镇里的在场居民职业！
+        var residentJobs = agents
+            .Select(a => a.Occupation)
+            .Where(o => !string.IsNullOrWhiteSpace(o))
+            .Distinct()
+            .ToList();
+        string PickResidentJobKeyword(int slotIdx)
+        {
+            if (residentJobs.Count == 0) return "市民";
+            string job = residentJobs[slotIdx % residentJobs.Count];
+            return job.Length >= 2 ? job[..2] : job;
+        }
+        bool MatchesAnyResident(string kw) =>
+            !string.IsNullOrWhiteSpace(kw) && residentJobs.Any(j => j.Contains(kw, StringComparison.Ordinal));
+
+        for (int cIdx = 0; cIdx < InitialClues.Count; cIdx++)
+        {
+            var cl = InitialClues[cIdx];
+            if (!MatchesAnyResident(cl.PreferredOccupationKeyword))
+            {
+                InitialClues[cIdx] = cl with { PreferredOccupationKeyword = PickResidentJobKeyword(cIdx + rng.Next(Math.Max(1, residentJobs.Count))) };
+            }
+        }
+
+        // 2. 补齐有效线索：仅描述零散异常现象、监测读数与潜在材料位置，且职业关键词严格从本局真实居民中抽取，严禁剧透解法！
         string[] symptomTemplates =
         {
             "传感器异常记录：与【{0}】相关的区域检测到反常波动，亟需多方比对源头数据",
@@ -428,12 +453,12 @@ public sealed class CrisisSolutionPlan
             if (clueText.Length > 52) clueText = clueText[..52];
             if (!InitialClues.Any(c => string.Equals(c.ClueText, clueText, StringComparison.Ordinal)))
             {
-                string kw = occKeywords[(InitialClues.Count + rng.Next(occKeywords.Length)) % occKeywords.Length];
+                string kw = PickResidentJobKeyword(InitialClues.Count + rng.Next(Math.Max(1, residentJobs.Count)));
                 InitialClues.Add(new InitialCrisisClue(kw, clueText, IsNoise: false));
             }
         }
 
-        // 2. 按烈度档位补足现实感待证伪噪点观察（仅作局部误判干扰，迫使 AI 多方交叉印证，裁判绝不拿噪点卡人）
+        // 3. 按烈度档位补足现实感待证伪噪点观察（仅作局部误判干扰，迫使 AI 多方交叉印证，裁判绝不拿噪点卡人）
         string[] noisePool =
         {
             "未核实传闻：有路人怀疑只是老城区地下燃气管网轻微泄漏，未必与高空异象有关",
@@ -448,7 +473,8 @@ public sealed class CrisisSolutionPlan
             string nTxt = noisePool[(n + noiseOffset) % noisePool.Length];
             if (!InitialClues.Any(c => string.Equals(c.ClueText, nTxt, StringComparison.Ordinal)))
             {
-                InitialClues.Add(new InitialCrisisClue(occKeywords[(n * 3) % occKeywords.Length], nTxt, IsNoise: true));
+                string kw = PickResidentJobKeyword(n * 3 + 1);
+                InitialClues.Add(new InitialCrisisClue(kw, nTxt, IsNoise: true));
                 noiseAdded++;
             }
         }

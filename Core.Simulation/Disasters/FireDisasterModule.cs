@@ -67,6 +67,7 @@ public sealed class FireDisasterModule : IDisasterModule
         int detSeed = ComputeDeterministicSeed(grid, npcs);
         var rng = new Random(detSeed);
 
+        float windSpeed = 6.0f + (float)rng.NextDouble() * 11.5f; // 6 ~ 17.5 m/s 真实风速
         if (!_windInitialized)
         {
             float angle = (float)(rng.NextDouble() * Math.PI * 2);
@@ -74,105 +75,54 @@ public sealed class FireDisasterModule : IDisasterModule
             _windZ = MathF.Sin(angle);
             _windInitialized = true;
         }
+        grid.SetWind(_windX, _windZ, windSpeed);
+
+        string[] ignitionCauses =
+        {
+            "持续干热雷击劈中老旧变电设施",
+            "大风刮断高压电线引燃物流仓库",
+            "高温干燥诱发地下燃气管网泄漏爆燃",
+            "城郊枯草灌木因人为明火失控引燃",
+            "主干道油罐车刮蹭漏油遇火花起火"
+        };
+        string cause = ignitionCauses[rng.Next(ignitionCauses.Length)];
+        grid.IgnitionCauseSummary = cause;
 
         int r = grid.Resolution;
-        int originCount = rng.NextDouble() < 0.45 ? 2 : 1;
-        string[] compass = { "城东", "城西", "城南", "城北麓", "中心商圈" };
+        int originCount = rng.NextDouble() < 0.35 ? 2 : 1;
+        string[] compass = { "城东", "城西", "城南", "城北麓", "老城区边缘" };
         string originLabel = string.Empty;
+        float firstWx = 0f, firstWz = 0f;
 
         for (int o = 0; o < originCount; o++)
         {
             int dir = rng.Next(0, 5);
             (int cx, int cz) = dir switch
             {
-                0 => (r - 3, rng.Next(r / 3, r - 4)),
-                1 => (2, rng.Next(r / 3, r - 4)),
-                2 => (rng.Next(4, r - 4), r - 3),
-                3 => (rng.Next(4, r - 4), Math.Max(2, r / 4)),
-                _ => (r / 2 + rng.Next(-3, 4), r / 2 + rng.Next(-2, 4))
+                0 => (r - 4, rng.Next(r / 3, r - 5)),
+                1 => (3, rng.Next(r / 3, r - 5)),
+                2 => (rng.Next(5, r - 5), r - 4),
+                3 => (rng.Next(5, r - 5), Math.Max(3, r / 4)),
+                _ => (r / 2 + rng.Next(-4, 5), r / 2 + rng.Next(-3, 4))
             };
-            IgniteCluster(grid, cx, cz, radiusCells: 2);
+            var (wx, wz) = grid.CellToWorldCenter(cz * r + cx);
+            if (o == 0) { firstWx = wx; firstWz = wz; }
+            // 仅点燃 1 格局部真实起火点（不再一下点燃 25 格巨块铺满全屏），让火势沿风向风速真实推进、留出市民观察与躲避窗口！
+            grid.IgniteSpot(wx, wz, radiusCells: 1, peakIntensity: 0.92f, minFuel: 0.72f);
             originLabel = string.IsNullOrEmpty(originLabel) ? compass[dir] : $"{originLabel}与{compass[dir]}";
         }
 
-        _windShiftCooldownSec = 38f + (float)rng.NextDouble() * 30f;
-        var (wx0, wz0) = grid.CellToWorldCenter((r / 2) * r + r / 2);
+        _windShiftCooldownSec = 42f + (float)rng.NextDouble() * 35f;
         grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Critical,
-            $"🔥 突发特大火灾：{originLabel}燃起烈火，大风正加速火势蔓延！",
-            wx0, wz0));
-    }
-
-    private static void IgniteCluster(WorldGridState grid, int cx, int cz, int radiusCells)
-    {
-        int r = grid.Resolution;
-        for (int dz = -radiusCells; dz <= radiusCells; dz++)
-        {
-            for (int dx = -radiusCells; dx <= radiusCells; dx++)
-            {
-                int gx = Math.Clamp(cx + dx, 0, r - 1);
-                int gz = Math.Clamp(cz + dz, 0, r - 1);
-                grid.FireIntensity[gz * r + gx] = MathF.Max(grid.FireIntensity[gz * r + gx], 0.92f);
-                grid.Fuel[gz * r + gx] = MathF.Max(grid.Fuel[gz * r + gx], 0.55f);
-            }
-        }
+            $"🔥 起火警报：{originLabel}因「{cause}」燃起火点！当前{grid.GetWindBrief()}，市民请避开下风口！",
+            firstWx, firstWz));
     }
 
     public void OnGridTick(WorldGridState grid, float dtSec)
     {
         if (!IsActive) return;
-        int r = grid.Resolution;
-        var nextFire = (float[])grid.FireIntensity.Clone();
-        var nextSmoke = (float[])grid.SmokeDensity.Clone();
-
-        for (int gz = 0; gz < r; gz++)
-        {
-            for (int gx = 0; gx < r; gx++)
-            {
-                int idx = gz * r + gx;
-                float f = grid.FireIntensity[idx];
-                if (f > 0.05f)
-                {
-                    grid.Fuel[idx] = MathF.Max(0f, grid.Fuel[idx] - 0.0085f * dtSec);
-                    nextFire[idx] = grid.Fuel[idx] <= 0.01f
-                        ? MathF.Max(0f, f - 0.032f * dtSec)
-                        : MathF.Min(1f, f + 0.020f * dtSec);
-                    nextSmoke[idx] = MathF.Min(1f, nextSmoke[idx] + f * 0.075f * dtSec);
-
-                    if (f < 0.78f && nextFire[idx] >= 0.78f && grid.PendingVfxEvents.Count < 8 && ((idx * 31 + (int)(f * 100)) % 5 == 0))
-                    {
-                        var (wx, wz) = grid.CellToWorldCenter(idx);
-                        grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, wx, wz, grid.CellSize * 0.95f, 0.72f));
-                    }
-
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dx = -1; dx <= 1; dx++)
-                        {
-                            if (dx == 0 && dz == 0) continue;
-                            int nx = gx + dx, nz = gz + dz;
-                            if (nx < 0 || nx >= r || nz < 0 || nz >= r) continue;
-                            int nIdx = nz * r + nx;
-                            if (grid.Fuel[nIdx] <= 0.04f) continue;
-
-                            float len = MathF.Sqrt(dx * dx + dz * dz);
-                            float dot = (dx / len) * _windX + (dz / len) * _windZ;
-                            // 顺风强势扩散，逆风明显受阻，避免全图无差别焦土化
-                            float windBoost = dot > 0f ? (1f + dot * 1.25f) : MathF.Max(0.10f, 0.35f + dot * 0.30f);
-                            float spread = f * grid.Fuel[nIdx] * windBoost * 0.014f * dtSec;
-                            nextFire[nIdx] = MathF.Min(1f, nextFire[nIdx] + spread);
-                        }
-                    }
-                }
-                else
-                {
-                    nextSmoke[idx] = MathF.Max(0f, nextSmoke[idx] - 0.012f * dtSec);
-                }
-            }
-        }
-
-        Array.Copy(nextFire, grid.FireIntensity, nextFire.Length);
-        Array.Copy(nextSmoke, grid.SmokeDensity, nextSmoke.Length);
+        grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: 1.0f);
     }
 
     public void OnRoadImpact(WorldGridState grid, RoadGraph roadGraph, float dtSec)
@@ -197,45 +147,47 @@ public sealed class FireDisasterModule : IDisasterModule
     {
         if (!IsActive) return;
 
-        // 局中黑天鹅反转：随机风向剧变 + 飞火跨区引燃原本安全的避难营地或郊区树林！
+        // 真实气象演变：局中风向切变 + 沿真实下风向飘落飞火点（绝不搞导演定向空投专炸安全区）
         _windShiftCooldownSec -= dtSec;
         if (_windShiftCooldownSec <= 0f && _spotFireCount < 2)
         {
             _spotFireCount++;
             _windShiftCooldownSec = 70f + (float)rng.NextDouble() * 55f;
 
-            // 风向大角度突变（65° ~ 150°）
             float curAng = MathF.Atan2(_windZ, _windX);
-            float deltaAng = (rng.NextDouble() < 0.5 ? 1f : -1f) * (1.15f + (float)rng.NextDouble() * 1.45f);
+            float deltaAng = (rng.NextDouble() < 0.5 ? 1f : -1f) * (0.75f + (float)rng.NextDouble() * 1.15f);
             _windX = MathF.Cos(curAng + deltaAng);
             _windZ = MathF.Sin(curAng + deltaAng);
+            float newSpeed = Math.Clamp(grid.WindSpeedMps + (float)(rng.NextDouble() * 6.0 - 2.5), 4.5f, 20.0f);
+            grid.SetWind(_windX, _windZ, newSpeed);
 
-            // 60% 概率飞火直接扑向已进入北山避难高地的人群聚集处，打破绝对安全幻想！
-            NPCAgent? targetAnchor = null;
-            if (rng.NextDouble() < 0.60)
+            // 从当前真实活跃强火源顺着下风向 45~90m 处产生自然飞火点
+            int hottestIdx = -1;
+            float hottestVal = 0.45f;
+            for (int c = 0; c < grid.FireIntensity.Length; c++)
             {
-                for (int i = 0; i < npcs.Count; i++)
+                if (grid.FireIntensity[c] > hottestVal)
                 {
-                    if (npcs[i].IsAlive && npcs[i].InSafeZone)
-                    {
-                        targetAnchor = npcs[i];
-                        if (rng.NextDouble() < 0.25) break;
-                    }
+                    hottestVal = grid.FireIntensity[c];
+                    hottestIdx = c;
                 }
             }
 
-            float sx = targetAnchor != null ? targetAnchor.X : (float)(rng.NextDouble() * 2 - 1) * grid.MapSize * 0.35f;
-            float sz = targetAnchor != null ? targetAnchor.Z : -grid.MapSize * 0.36f;
-            int cIdx = grid.ToCellIndex(sx, sz);
-            grid.FireIntensity[cIdx] = MathF.Max(grid.FireIntensity[cIdx], 0.88f);
-            grid.Fuel[cIdx] = MathF.Max(grid.Fuel[cIdx], 0.38f);
+            if (hottestIdx >= 0)
+            {
+                var (hx, hz) = grid.CellToWorldCenter(hottestIdx);
+                float half = grid.MapSize * 0.45f;
+                float hopDist = 45f + (float)rng.NextDouble() * 45f;
+                float sx = Math.Clamp(hx + _windX * hopDist + (float)(rng.NextDouble() * 2 - 1) * 16f, -half, half);
+                float sz = Math.Clamp(hz + _windZ * hopDist + (float)(rng.NextDouble() * 2 - 1) * 16f, -half, half);
+                grid.IgniteSpot(sx, sz, radiusCells: 0, peakIntensity: 0.85f, minFuel: 0.45f);
 
-            grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, sx, sz, grid.CellSize * 1.1f, 0.85f));
-            string area = targetAnchor != null ? "北山避难林区" : "郊外安全隔离带";
-            grid.PendingNewsAlerts.Add(new NewsAlertEvent(
-                NewsAlertSeverity.Critical,
-                $"⚠️ 意外反转：大风突转向！飞火跨越防线直接引燃{area}，避难者被迫紧急转移！",
-                sx, sz));
+                grid.PendingVfxEvents.Add(new DisasterVfxEvent(DisasterVfxType.BombExplosion, sx, sz, grid.CellSize * 0.95f, 0.78f));
+                grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                    NewsAlertSeverity.Critical,
+                    $"💨 气象风向切变！当前转为{grid.GetWindBrief()}，强风将飞火火星吹落至下风口引燃新火点！",
+                    sx, sz));
+            }
         }
 
         for (int i = 0; i < npcs.Count; i++)

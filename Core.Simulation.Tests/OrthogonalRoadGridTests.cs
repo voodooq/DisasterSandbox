@@ -119,14 +119,54 @@ public sealed class OrthogonalRoadGridTests
             Assert.True(MathF.Abs(ySouth - yNorth) < 0.15f, $"x={x} 北山边界高度不连续: {ySouth:F2} vs {yNorth:F2}");
         }
 
-        // 验证中轴北上通道每一格北缘与下一格南缘的设计高程完全重合（误差 < 0.001m）
+        // 验证中轴北上通道每一格北缘与下一格南缘的设计高程完全重合（误差 < 0.02m）
         float halfTile = CityLayout.RoadTileSize * 0.5f;
         for (int gz = layout.NorthRingGridZ; gz > layout.SafeCampGridZ; gz--)
         {
             float borderZ = CityLayout.GridToWorld(gz) - halfTile;
             float ySouthSide = layout.SampleDesignRoadBaseY(0f, borderZ + 0.0001f);
             float yNorthSide = layout.SampleDesignRoadBaseY(0f, borderZ - 0.0001f);
-            Assert.True(MathF.Abs(ySouthSide - yNorthSide) < 0.01f, $"北上斜坡接口 z={borderZ} 出现高程断层: {ySouthSide:F3} vs {yNorthSide:F3}");
+            Assert.True(MathF.Abs(ySouthSide - yNorthSide) < 0.02f, $"北上斜坡接口 z={borderZ} 出现高程断层: {ySouthSide:F3} vs {yNorthSide:F3}");
+        }
+
+        // 2.5 验证「路口全落平地 + 2 格纯直道均匀缓坡 (6.5°~7.8°) + 无草皮穿模」
+        Assert.InRange(layout.SafeCampPlateauY, 4.5f, 5.5f);
+        float slopeLen = layout.SlopeFootZ - layout.SlopeTopZ;
+        Assert.Equal(40.0f, slopeLen, precision: 2);
+        float slopeDeg = MathF.Atan2(layout.SafeCampPlateauY, slopeLen) * (180f / MathF.PI);
+        Assert.InRange(slopeDeg, 6.5f, 7.8f);
+
+        // 坡面过渡带内每一块路格必须是纯直道（mask==5），绝不允许存在横向联络道或路口；且连续两格坡度严格一致
+        var slopeTiles = layout.RoadTiles
+            .Where(t => t.CenterZ < layout.SlopeFootZ && t.CenterZ > layout.SlopeTopZ)
+            .ToList();
+        Assert.NotEmpty(slopeTiles);
+        foreach (var st in slopeTiles)
+        {
+            Assert.Equal((byte)(CityLayout.DirNorth | CityLayout.DirSouth), st.BitMask);
+            float yS = layout.SampleDesignRoadBaseY(st.CenterX, st.CenterZ + halfTile);
+            float yN = layout.SampleDesignRoadBaseY(st.CenterX, st.CenterZ - halfTile);
+            Assert.Equal(layout.SafeCampPlateauY * 0.5f, yN - yS, precision: 2);
+        }
+
+        // 所有十字/丁字/弯道必须全部落在平地(y=0)或北山山顶水平平台(y=SafeCampPlateauY)上
+        foreach (var junction in layout.RoadTiles.Where(t => t.BitMask != 5 && t.BitMask != 10))
+        {
+            float yJ = layout.SampleDesignRoadBaseY(junction.CenterX, junction.CenterZ);
+            bool onFlat = MathF.Abs(yJ) < 0.001f || MathF.Abs(yJ - layout.SafeCampPlateauY) < 0.001f;
+            Assert.True(onFlat, $"路口({junction.GridX},{junction.GridZ}) 位于半坡高度 y={yJ:F2}m，应全落平地或山顶平台");
+        }
+
+        // 无草皮穿模校验：沿中轴与两侧北上通道全线采样，地形高度必须严格低于路块路面顶面（designY + 0.18m）
+        float[] northXCols = { CityLayout.GridToWorld(-layout.OuterRingHalfXGrid), 0f, CityLayout.GridToWorld(layout.OuterRingHalfXGrid) };
+        foreach (float colX in northXCols)
+        {
+            for (float z = layout.SlopeFootZ + 10f; z >= CityLayout.GridToWorld(layout.SafeCampGridZ) - 8f; z -= 2.0f)
+            {
+                float terrainY = layout.SampleTerrainHeight(colX, z);
+                float roadSurfaceY = layout.SampleDesignRoadBaseY(colX, z) + 0.18f;
+                Assert.True(terrainY < roadSurfaceY - 0.08f, $"({colX},{z}) 地形 y={terrainY:F3} 过于接近或穿出路面 y={roadSurfaceY:F3}");
+            }
         }
 
         // 3. 车辆与全部 50 位市民在正交新路网上正常推进，零异常

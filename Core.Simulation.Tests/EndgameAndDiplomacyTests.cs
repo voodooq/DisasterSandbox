@@ -243,6 +243,47 @@ public sealed class EndgameAndDiplomacyTests
     }
 
     [Fact]
+    public void Vehicles_KeepMovingDuringPeacefulPrecursor_AndChangeLaneAroundAbandonedCar()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4244, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        // 模拟和平灾前期连续运行 120 秒（旧版本 70 秒内全城车辆几乎全烧干油变成弃车）
+        for (int i = 0; i < 240; i++)
+            engine.Step(dtSec: 0.5f, simHoursPerSec: 0.01f);
+
+        int abandonedCount = engine.Vehicles.Count(v => v.IsAbandoned);
+        Assert.Equal(0, abandonedCount);
+        Assert.True(engine.Vehicles.Count(v => v.CurrentSpeedMps > 2.0f) >= engine.Vehicles.Count / 2,
+            "灾前和平期城市车流应保持通畅活跃，不应批量跑干油抛锚");
+
+        // 构造双车道前车抛锚场景，验证后车自动变道超车绕行不被堵死
+        int twoLaneEdge = Enumerable.Range(0, engine.Roads.Edges.Count)
+            .First(e => engine.Roads.Edges[e].Lanes >= 2 && engine.Roads.Edges[e].LengthMeters >= 40f);
+        var blocker = engine.Vehicles[0];
+        var follower = engine.Vehicles[1];
+        for (int i = 2; i < engine.Vehicles.Count; i++)
+            if (engine.Vehicles[i].CurrentEdgeId == twoLaneEdge)
+                engine.Vehicles[i].CurrentEdgeId = (twoLaneEdge + 1) % engine.Roads.Edges.Count;
+
+        blocker.CurrentEdgeId = twoLaneEdge;
+        blocker.LaneSlot = 0;
+        blocker.EdgeProgress = 0.65f;
+        blocker.IsAbandoned = true;
+        blocker.CurrentSpeedMps = 0f;
+
+        follower.CurrentEdgeId = twoLaneEdge;
+        follower.LaneSlot = 0;
+        follower.EdgeProgress = 0.48f;
+        follower.IsAbandoned = false;
+        follower.Fuel = follower.MaxFuel;
+
+        engine.Step(dtSec: 0.25f, simHoursPerSec: 0.01f);
+        Assert.Equal(1, follower.LaneSlot);
+        Assert.True(follower.CurrentSpeedMps > 2.0f, "后车应自动切换至空车道绕开抛锚车辆");
+    }
+
+    [Fact]
     public void Vehicle_RamsAndKnocksBackZombiesAtHighSpeed()
     {
         var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 4343);
@@ -281,13 +322,22 @@ public sealed class EndgameAndDiplomacyTests
         var cfg = WorldScaleConfig.FromPreset(WorldPreset.SmallTown, seed: 4444);
         var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
 
+        // 隔离随机路过车辆（避免路过车辆在 StepVehicles 阶段直接把测试僵尸撞飞碾死或把测试行人顺路载走）
+        foreach (var v in engine.Vehicles)
+        {
+            v.PassengerIds.Clear();
+            v.IsAbandoned = true;
+        }
+
         var npc = engine.Agents[12];
         npc.VehicleId = null;
         npc.InSafeZone = false;
+        npc.CurrentAction = ActionType.LiveNormally;
         int origEdge = npc.WalkEdgeId;
 
-        // 在行人身旁 5m 处放一只近身僵尸，验证行人立刻脱离原道路灵活逃跑
+        // 在行人身旁 4.5m 处放一只近身僵尸，验证行人立刻脱离原道路灵活逃跑
         var z = engine.Agents[20];
+        z.VehicleId = null;
         z.IsZombie = true;
         z.X = npc.X + 4.5f;
         z.Z = npc.Z;

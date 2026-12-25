@@ -914,32 +914,39 @@ public partial class DisasterVfxManager : Node3D
 			var (wx, wz) = grid.CellToWorldCenter(idx);
 			float gy = layout.SampleTerrainHeight(wx, wz);
 
-			if (f > 0.08f)
+			if (f > 0.14f)
 			{
-				int tongues = f > 0.45f ? 3 : 2;
+				// 打破棋盘格插秧阵列：所有火簇均施加较大连续随机偏移与自然高宽起伏，并顺着真实风向微倾，形成连绵有机的真实火线！
+				int tongues = f > 0.55f ? 3 : (f > 0.28f ? 2 : 1);
+				float windTilt = Math.Clamp(grid.WindSpeedMps * 0.014f, 0.04f, 0.26f);
 				for (int t = 0; t < tongues && flameIdx < flameMm.InstanceCount; t++)
 				{
-					float hSeed = ((idx * 73 + t * 29) % 997) / 997f;
-					float ang = hSeed * MathF.PI * 2f;
-					float offR = t == 0 ? 0f : cell * (0.20f + 0.16f * hSeed);
-					float fx = wx + MathF.Cos(ang) * offR;
-					float fz = wz + MathF.Sin(ang) * offR;
+					float hSeed = ((idx * 73 + t * 29 + 11) % 997) / 997f;
+					float hSeed2 = ((idx * 47 + t * 61 + 7) % 883) / 883f;
+					float jx = (hSeed - 0.5f) * cell * 0.92f;
+					float jz = (hSeed2 - 0.5f) * cell * 0.92f;
+					float fx = wx + jx;
+					float fz = wz + jz;
 					float fgy = layout.SampleTerrainHeight(fx, fz);
 
-					float width = cell * (t == 0 ? 0.56f : 0.38f) * (0.55f + 0.65f * f);
-					float height = cell * (t == 0 ? 0.82f : 0.58f) * (0.45f + 0.95f * f);
+					float ang = hSeed * MathF.PI * 2f;
+					float sizeVar = 0.72f + 0.56f * hSeed2;
+					float width = cell * (t == 0 ? 0.66f : 0.44f) * (0.45f + 0.75f * f) * sizeVar;
+					float height = cell * (t == 0 ? 0.95f : 0.62f) * (0.35f + 1.05f * f) * (0.75f + 0.50f * hSeed);
 
-					var basis = Basis.FromEuler(new Vector3(0f, ang, 0f)).Scaled(new Vector3(width, height, width));
-					flameMm.SetInstanceTransform(flameIdx, new Transform3D(basis, new Vector3(fx, fgy + height * 0.45f, fz)));
-					flameMm.SetInstanceCustomData(flameIdx++, new Color(hSeed * 30f, 0.6f + f * 0.9f, 1.0f, 0.95f));
+					var basis = Basis.FromEuler(new Vector3(grid.WindDirZ * windTilt, ang, -grid.WindDirX * windTilt))
+						.ScaledLocal(new Vector3(width, height, width));
+					flameMm.SetInstanceTransform(flameIdx, new Transform3D(basis, new Vector3(fx, fgy + height * 0.42f, fz)));
+					flameMm.SetInstanceCustomData(flameIdx++, new Color(hSeed * 30f, 0.55f + f * 0.95f, 1.0f, Math.Clamp(0.45f + f * 0.65f, 0.45f, 0.96f)));
 				}
 
 				if (spawnFireEmbers && f > 0.35f && _sparks.Count < 740 && _vfxRng.NextDouble() < 0.25)
 				{
+					float wSpd = Math.Clamp(grid.WindSpeedMps * 0.65f, 2.5f, 12.0f);
 					_sparks.Add(new ActiveSpark
 					{
-						Pos = new Vector3(wx + (float)(_vfxRng.NextDouble() - 0.5) * cell * 0.6f, gy + 3f, wz + (float)(_vfxRng.NextDouble() - 0.5) * cell * 0.6f),
-						Vel = new Vector3(-4.5f + (float)(_vfxRng.NextDouble() - 0.5) * 4f, 6.5f + (float)_vfxRng.NextDouble() * 6f, -2.0f + (float)(_vfxRng.NextDouble() - 0.5) * 4f),
+						Pos = new Vector3(wx + (float)(_vfxRng.NextDouble() - 0.5) * cell * 0.8f, gy + 2.5f, wz + (float)(_vfxRng.NextDouble() - 0.5) * cell * 0.8f),
+						Vel = new Vector3(grid.WindDirX * wSpd + (float)(_vfxRng.NextDouble() - 0.5) * 3.5f, 5.5f + (float)_vfxRng.NextDouble() * 5.5f, grid.WindDirZ * wSpd + (float)(_vfxRng.NextDouble() - 0.5) * 3.5f),
 						Age = 0f,
 						Duration = 1.4f + (float)_vfxRng.NextDouble() * 1.1f,
 						Scale = 0.55f + (float)_vfxRng.NextDouble() * 0.45f,
@@ -953,11 +960,12 @@ public partial class DisasterVfxManager : Node3D
 				float hSeed = ((idx * 41) % 313) / 313f;
 				float driftCycle = (_clock * 0.24f + hSeed) % 1.0f;
 				float riseY = 8f + driftCycle * 26f;
+				float windDrift = driftCycle * (8f + grid.WindSpeedMps * 1.1f);
 				float rad = cell * (0.58f + s * 0.52f) * (0.85f + driftCycle * 0.55f);
 				float alpha = MathF.Sin(driftCycle * MathF.PI) * Math.Clamp(s * 0.95f, 0.18f, 0.88f);
 
 				var basis = Basis.FromEuler(new Vector3(0f, hSeed * 6.28f + _clock * 0.2f, 0f)).Scaled(new Vector3(rad, rad * 0.78f, rad));
-				smokeMm.SetInstanceTransform(smokeIdx, new Transform3D(basis, new Vector3(wx - driftCycle * 10f, gy + riseY, wz - driftCycle * 4.5f)));
+				smokeMm.SetInstanceTransform(smokeIdx, new Transform3D(basis, new Vector3(wx + grid.WindDirX * windDrift, gy + riseY, wz + grid.WindDirZ * windDrift)));
 				smokeMm.SetInstanceCustomData(smokeIdx++, new Color(hSeed * 25f, Math.Clamp(f * 1.1f, 0f, 1f), 0.55f, alpha));
 			}
 

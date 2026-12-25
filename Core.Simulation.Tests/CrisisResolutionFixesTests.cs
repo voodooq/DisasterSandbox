@@ -211,7 +211,7 @@ public sealed class CrisisResolutionFixesTests
 
         // 8. 检验 EnsureSpecCompliance 补齐的线索绝不把 SecretMethodSummary 解决方案原文直接剧透出来
         var t2Spec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier2_RegionalCrisis);
-        Assert.Equal(30, t2Spec.SingleAttemptProgressCap);
+        Assert.Equal(32, t2Spec.SingleAttemptProgressCap);
         var freshPlan = BuildThreeStepNanoPlan();
         freshPlan.EnsureSpecCompliance(t2Spec, engine.Agents, 4109);
         foreach (var step in freshPlan.Steps)
@@ -367,38 +367,39 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(1.2f, s1.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier2_RegionalCrisis, s2.Tier);
-        Assert.Equal(4, s2.StepCount);
-        Assert.Equal(12, s2.InitialClueCount);
+        Assert.Equal(3, s2.StepCount);
+        Assert.Equal(10, s2.InitialClueCount);
         Assert.Equal(1.3f, s2.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3.Tier);
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3Comp.Tier);
-        Assert.Equal(5, s3.StepCount);
-        Assert.Equal(15, s3.InitialClueCount);
+        Assert.Equal(3, s3.StepCount);
+        Assert.Equal(12, s3.InitialClueCount);
         Assert.Equal(1.4f, s3.StepCooldownHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier4_Apocalypse, s4.Tier);
-        Assert.Equal(6, s4.StepCount);
-        Assert.Equal(18, s4.InitialClueCount);
+        Assert.Equal(3, s4.StepCount);
+        Assert.Equal(14, s4.InitialClueCount);
         Assert.Equal(1.5f, s4.StepCooldownHours, precision: 2);
 
-        // 2. 验证 EnsureSpecCompliance 自动对齐步骤数与含噪点线索数
+        // 2. 验证 EnsureSpecCompliance 自动对齐 3 步与含噪点线索数
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4106, maxKols: 5);
         var engine = new SimulationEngine(cfg, new IDisasterModule[] { t4ModA, t4ModB });
         var plan = CrisisSolutionPlan.CreateRandomizedFallback("灭世双灾", engine.Agents, 4106);
+        plan.InitialClues.Add(new InitialCrisisClue("航天总师", "模拟编造的城内不存在职业线索", IsNoise: false));
         plan.EnsureSpecCompliance(s4, engine.Agents, 4106);
-        Assert.Equal(6, plan.Steps.Count);
-        Assert.Equal(18, plan.InitialClues.Count);
+        Assert.Equal(3, plan.Steps.Count);
+        Assert.Equal(14, plan.InitialClues.Count);
         Assert.True(plan.InitialClues.Count(c => c.IsNoise) >= 3);
+        Assert.All(plan.InitialClues, cl =>
+            Assert.Contains(engine.Agents, a => a.Occupation.Contains(cl.PreferredOccupationKeyword, StringComparison.Ordinal)));
 
-        // 3. 验证灾爆前攻克了部分步骤但未完工 -> 灾爆时按比例物理削弱初始灾场（最高 35%）
+        // 3. 验证灾爆前攻克了部分步骤（2/3 步）但未完工 -> 灾爆时按比例物理削弱初始灾场（最高 35%）
         engine.InstallCrisisPlan(plan);
         plan.Steps[0].IsSolved = true;
         plan.Steps[0].ProgressPercent = 100;
         plan.Steps[1].IsSolved = true;
         plan.Steps[1].ProgressPercent = 100;
-        plan.Steps[2].IsSolved = true;
-        plan.Steps[2].ProgressPercent = 100;
 
         float expectedMit = plan.ComputePreIgniteMitigationRatio();
         Assert.True(expectedMit >= 0.15f && expectedMit <= 0.35f);
@@ -607,6 +608,79 @@ public sealed class CrisisResolutionFixesTests
         Assert.True(gate.Enqueue(3, TriggerPriority.P2_EventCitizen, "动态调速", 18.0));
         Assert.False(gate.TryDequeueBatch(18.2, batch));
         Assert.True(gate.TryDequeueBatch(18.7, batch));
+    }
+
+    [Fact]
+    public void PersonalInsights_DeduplicatesNearDuplicates_EvictsOldestFifo_AndPreventsMemeFossilization()
+    {
+        // 1. 实机同义复读句去重校验（防止同模因近义改写占死 2/2 槽位）
+        const string oldSporeA = "地下菌网孢子经金属导体自由电子链传导，断电隔离可阻断寄生扩散路径";
+        const string oldSporeB = "金属自由电子链可定向传导孢子扩散路径，断电隔离与切断金属通路能有效阻断寄";
+        const string newMagnet = "超磁风暴期间避开高层钢筋与变电所，优先进入地下加固掩体防感应电弧";
+        const string newLava   = "熔岩裂隙沿低洼排水道蔓延，需立即撤往北山高地或备足口粮争夺停机坪";
+
+        Assert.True(NPCAgent.AreInsightsTooSimilar(oldSporeA, oldSporeB));
+        Assert.False(NPCAgent.AreInsightsTooSimilar(oldSporeA, newMagnet));
+        Assert.False(NPCAgent.AreInsightsTooSimilar(
+            "高温火海需用湿毛巾捂口鼻低姿沿无烟街区撤离",
+            "高温火海应立即协作加固地下掩体并储备饮水口粮"));
+
+        var veteran = new NPCAgent { Id = 1, Name = "姜明轩", Occupation = "交警队长" };
+        Assert.True(veteran.PushPersonalInsight(oldSporeA));
+        Assert.False(veteran.PushPersonalInsight(oldSporeB)); // 高度相似句被拦截，不占第 2 槽！
+        Assert.Single(veteran.PersonalInsights);
+
+        // 2. 新语义心得写入第 2 槽，再写入第 3 条语义不同的新心得时按 FIFO 淘汰最旧一条（oldSporeA 被自然淘汰）
+        Assert.True(veteran.PushPersonalInsight(newMagnet));
+        Assert.Equal(2, veteran.PersonalInsights.Count);
+        Assert.True(veteran.PushPersonalInsight(newLava));
+        Assert.Equal(2, veteran.PersonalInsights.Count);
+        Assert.Equal(newLava, veteran.PersonalInsights[0]);
+        Assert.Equal(newMagnet, veteran.PersonalInsights[1]);
+
+        // 3. 街头自动面授节制：不强行顶掉已满槽学员的心得，且同一老模因街头自动扩散上限为 6 次防全城复读刷屏
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 4199, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+        var teacher = engine.Agents[0];
+        teacher.PushPersonalInsight(oldSporeA);
+
+        // 满槽学员不受街头擦肩自动面授强行覆盖，但老师 AI 主动点名（viaFaceToFace: false）允许新陈代谢
+        var fullStudent = engine.Agents[1];
+        fullStudent.PushPersonalInsight(newMagnet);
+        fullStudent.PushPersonalInsight(newLava);
+        Assert.False(engine.ApplyKnowledgeTeaching(teacher, fullStudent, customInsight: null, viaFaceToFace: true));
+        Assert.Equal(newLava, fullStudent.PersonalInsights[0]);
+
+        // 连续 8 名空槽新人通过街头面授学同一句老心得：最多扩散 6 次后自动停止病毒式复读
+        int spreadCount = 0;
+        for (int i = 2; i < 10; i++)
+        {
+            if (engine.ApplyKnowledgeTeaching(teacher, engine.Agents[i], customInsight: null, viaFaceToFace: true))
+                spreadCount++;
+        }
+        Assert.Equal(6, spreadCount);
+
+        // 老兵跨代回归：先通过真实终局归档生成 VeteranSurvivorRecord，验证仅带入 1 条核心前世心得（空出第 2 槽迎接本轮新灾难）
+        string tmpLineage = Path.Combine(Path.GetTempPath(), $"lineage_insight_{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = Core.Simulation.Analytics.SurvivorLineageStore.LoadOrCreate(tmpLineage);
+            fullStudent.PushPersonalInsight(newLava);
+            fullStudent.PushPersonalInsight(newMagnet);
+            // 仅保留 fullStudent 存活并记入本轮老兵库，再开下一世验证只带入 1 条心得
+            for (int i = 0; i < engine.Agents.Count; i++)
+                if (i != fullStudent.Id) engine.Agents[i].Health = 0f;
+            store.RecordCompletedRun(engine, engine.GenerateReport());
+            Assert.Equal(1, store.ActiveVeteranCount);
+
+            var nextEngine = new SimulationEngine(cfg, store, new FireDisasterModule());
+            Assert.Single(nextEngine.Agents[0].PersonalInsights);
+            Assert.Equal(newLava, nextEngine.Agents[0].PersonalInsights[0]);
+        }
+        finally
+        {
+            if (File.Exists(tmpLineage)) File.Delete(tmpLineage);
+        }
     }
 
     private sealed class CaptureUserPromptHandler : HttpMessageHandler

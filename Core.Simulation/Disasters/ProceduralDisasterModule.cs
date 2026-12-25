@@ -102,11 +102,46 @@ public sealed class ProceduralDisasterModule : IDisasterModule
         _strikeTimerSec = 2.5f;
         _blackSwanTimerSec = 42f + (float)_localRng.NextDouble() * 35f;
 
+        // 初始化真实气象风场；若本局灾变含火热属性（FireHeat >= 0.35），只点燃 1~2 个真实局部起火点并按风向风速蔓延，
+        // 彻底禁止第 1 帧把全图所有格子瞬间刷成火海！
+        if (!grid.WindInitialized)
+        {
+            float windAng = (float)(_localRng.NextDouble() * Math.PI * 2);
+            float windSpd = 5.5f + (float)_localRng.NextDouble() * 12.5f;
+            grid.SetWind(MathF.Cos(windAng), MathF.Sin(windAng), windSpd);
+        }
+
+        string windTag = string.Empty;
+        if (Profile.FireHeat >= 0.35f)
+        {
+            float half = grid.MapSize * 0.42f;
+            int spotCount = Profile.CoverageRatio >= 0.72f ? 2 : 1;
+            for (int s = 0; s < spotCount; s++)
+            {
+                float sx, sz;
+                if (s < _cores.Count)
+                {
+                    sx = _cores[s].X;
+                    sz = _cores[s].Z;
+                }
+                else
+                {
+                    sx = (float)(_localRng.NextDouble() * 2 - 1) * half;
+                    sz = (float)(_localRng.NextDouble() * 2 - 1) * half;
+                }
+                grid.IgniteSpot(sx, sz, radiusCells: 1, peakIntensity: 0.86f * MathF.Min(1f, Profile.FireHeat + 0.15f), minFuel: 0.68f);
+            }
+            string[] fireCauses = { "极端干热雷击", "高压线路短路火花", "燃气管网破裂爆燃", "次生撞击引燃易燃物" };
+            if (string.IsNullOrWhiteSpace(grid.IgnitionCauseSummary))
+                grid.IgnitionCauseSummary = fireCauses[_localRng.Next(fireCauses.Length)];
+            windTag = $" 局部起火({grid.IgnitionCauseSummary})，{grid.GetWindBrief()}";
+        }
+
         string llmTag = Profile.GeneratedByLlm ? "🤖AI原创灾变" : "🌪️动态灾变";
         var (ax, az) = _cores.Count > 0 ? (_cores[0].X, _cores[0].Z) : (0f, 0f);
         grid.PendingNewsAlerts.Add(new NewsAlertEvent(
             NewsAlertSeverity.Critical,
-            $"⚠️ {llmTag}爆发：【{Profile.Name}】({Profile.GetCoverageSummary()})！{Profile.Description}",
+            $"⚠️ {llmTag}爆发：【{Profile.Name}】({Profile.GetCoverageSummary()})！{Profile.Description}{windTag}",
             ax, az));
     }
 
@@ -331,12 +366,6 @@ public sealed class ProceduralDisasterModule : IDisasterModule
                 float targetAnom = intensity * anomalyScale;
                 grid.AnomalyHazard[idx] = MathF.Max(grid.AnomalyHazard[idx] * (1f - 0.15f * dtSec), targetAnom);
 
-                if (writesFire)
-                {
-                    float fireCap = intensity * Profile.FireHeat * 0.92f;
-                    grid.FireIntensity[idx] = MathF.Max(grid.FireIntensity[idx], fireCap);
-                    grid.SmokeDensity[idx] = MathF.Min(1f, grid.SmokeDensity[idx] + intensity * Profile.FireHeat * 0.04f * dtSec);
-                }
                 if (writesPathogen)
                 {
                     float pathCap = intensity * MathF.Max(Profile.ToxicBio, Profile.BioMutation) * 0.85f;
@@ -347,6 +376,12 @@ public sealed class ProceduralDisasterModule : IDisasterModule
             {
                 grid.AnomalyHazard[idx] = MathF.Max(0f, grid.AnomalyHazard[idx] - 0.06f * dtSec);
             }
+        }
+
+        // 含火热属性的灾变绝不瞬时铺满全屏火焰，改为从起火点出发、由真实风向风速逐格蔓延并在燃料耗尽后自然熄灭！
+        if (writesFire)
+        {
+            grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: Math.Clamp(Profile.FireHeat * 1.15f, 0.50f, 1.35f));
         }
     }
 

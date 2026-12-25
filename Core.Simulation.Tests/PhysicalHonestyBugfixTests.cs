@@ -70,6 +70,11 @@ public sealed class PhysicalHonestyBugfixTests
         npc.IsTrapped = false;
         npc.IsShockFrozen = false;
 
+        // 停机坪已检修加满油就绪，测试地标 helipad 寻路精准抵达并顺利登机
+        engine.Helipad.FuelPercent = 100f;
+        engine.Helipad.IsInspected = true;
+        engine.Helipad.State = Core.Simulation.World.EvacAircraftState.ReadyBoarding;
+
         // 将市民放置在距离城郊停机坪约 45m 处，下达 GotoLandmark("helipad")
         npc.X = engine.Helipad.X - 45f;
         npc.Z = engine.Helipad.Z;
@@ -271,6 +276,48 @@ public sealed class PhysicalHonestyBugfixTests
             float diff = MathF.Abs(ySouth - yNorth);
             Assert.True(diff < 0.15f, $"北山安全区边界 x={x:F1} 处存在垂直高度断崖！南侧={ySouth:F2}m, 北侧={yNorth:F2}m, 差值={diff:F2}m");
         }
+    }
+
+    [Fact]
+    public void FireSpread_StartsAtLocalizedOrigins_SpreadsDownwind_NeverBlanketsWholeMapImmediately()
+    {
+        // 1. 即使是覆盖 95% 全城的火热型原创灾难（CitywideBlanket + FireHeat=1.0），爆发初期也绝不可瞬间铺满全图火焰！
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 4301, maxKols: 3);
+        var blanketFire = new ProceduralDisasterModule(new DynamicDisasterProfile
+        {
+            Name = "干热雷暴引燃潮",
+            CoveragePattern = DisasterCoveragePattern.CitywideBlanket,
+            CoverageRatio = 0.95f,
+            FireHeat = 1.0f
+        }, 4301);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { blanketFire });
+        blanketFire.OnIgnite(engine.Grid, engine.Agents, 0f);
+        blanketFire.OnGridTick(engine.Grid, 1.0f);
+
+        int litCells = engine.Grid.FireIntensity.Count(f => f > 0.14f);
+        float litRatio = litCells / (float)engine.Grid.FireIntensity.Length;
+        Assert.True(litCells >= 1 && litRatio < 0.04f,
+            $"爆发初期应仅有局部起火点（<4% 格），绝不应瞬时铺满全屏！实际起火格={litCells}/{engine.Grid.FireIntensity.Length} ({litRatio * 100:F1}%)");
+        Assert.True(engine.Grid.WindInitialized);
+
+        // 2. 验证真实风向与风速驱动蔓延：东风吹向正东 (+X) 且强风 16m/s，下风向 (+X) 蔓延显著强于逆风向 (-X)
+        var windCfg = WorldScaleConfig.CreatePureAiTown(populationCount: 8, seed: 4302, maxKols: 2);
+        var windEngine = new SimulationEngine(windCfg, new IDisasterModule[] { new FireDisasterModule(1f, 0f) });
+        var grid = windEngine.Grid;
+        Array.Fill(grid.Fuel, 0.85f);
+        grid.SetWind(1f, 0f, 16.0f);
+        grid.IgniteSpot(0f, 0f, radiusCells: 0, peakIntensity: 0.95f, minFuel: 0.85f);
+
+        for (int s = 0; s < 60; s++)
+            grid.StepWindDrivenFireSpread(0.5f, spreadMultiplier: 1.0f);
+
+        int r = grid.Resolution;
+        int center = grid.ToCellIndex(0f, 0f);
+        int cx = center % r, cz = center / r;
+        float downwindFire = grid.FireIntensity[cz * r + Math.Min(r - 1, cx + 2)] + grid.FireIntensity[cz * r + Math.Min(r - 1, cx + 3)];
+        float upwindFire = grid.FireIntensity[cz * r + Math.Max(0, cx - 2)] + grid.FireIntensity[cz * r + Math.Max(0, cx - 3)];
+        Assert.True(downwindFire > upwindFire * 2.0f && downwindFire > 0.10f,
+            $"强风下顺风火势({downwindFire:F3})应远大于逆风火势({upwindFire:F3})");
     }
 
     private sealed class StaticJsonHandler : HttpMessageHandler

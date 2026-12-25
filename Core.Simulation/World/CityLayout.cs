@@ -100,10 +100,12 @@ public sealed class CityLayout
     public int OuterRingHalfZGrid { get; }
     public int NorthRingGridZ { get; }
     public int SouthRingGridZ { get; }
-    public int WildMidGridZ { get; private set; }
-    public int SafeCampGridZ { get; private set; }
-    public float WildMidPlateauY { get; private set; }
-    public float SafeCampPlateauY { get; private set; }
+    public int SafeCampGridZ { get; }
+    public int SlopeBottomGridZ { get; }
+    public int SlopeTopGridZ { get; }
+    public float SlopeFootZ { get; }
+    public float SlopeTopZ { get; }
+    public float SafeCampPlateauY { get; }
 
     public RoadGraph Roads { get; }
     public List<OrthogonalRoadTile> RoadTiles { get; } = new();
@@ -153,6 +155,18 @@ public sealed class CityLayout
 
         WildernessStartZ = (NorthRingGridZ - 1) * RoadTileSize - RoadTileSize * 0.5f;
         SafeZoneZ = -HalfSize * 0.64f;
+
+        // 预先锚定北山山顶水平营地平台与 2 格（40m）纯直道均匀缓坡区间：
+        // 保证所有路口/弯道严格落在“城区平地(y=0)”或“北山山顶水平平台(y=5.0m)”上，坡带内零路口、零阶梯！
+        int maxGridForNorth = (int)MathF.Floor((HalfSize - 32f) / RoadTileSize);
+        SafeCampGridZ = Math.Max(-maxGridForNorth, WorldToGrid(SafeZoneZ - (HalfSize + SafeZoneZ) * 0.36f));
+        if (SafeCampGridZ > NorthRingGridZ - 3)
+            SafeCampGridZ = NorthRingGridZ - 3;
+        SlopeTopGridZ = SafeCampGridZ + 1;
+        SlopeBottomGridZ = SafeCampGridZ + 2;
+        SlopeTopZ = GridToWorld(SafeCampGridZ) + RoadTileSize * 0.5f;
+        SlopeFootZ = GridToWorld(SlopeBottomGridZ) + RoadTileSize * 0.5f;
+        SafeCampPlateauY = 5.0f; // 柔和收束至 4.5m~5.5m 区间：2 格 40m 呈均匀 7.13° 舒适缓坡！
 
         var rng = new Random(config.Seed ^ 0x3C6EF372);
         _seedPhaseX = (float)rng.NextDouble() * 100f;
@@ -215,94 +229,77 @@ public sealed class CityLayout
 
     private float SampleRawTerrainHeight(float x, float z)
     {
-        // 城市外环与郊区正交街区整体保持平整地面 y = 0（保证所有城市及东西南郊区正交路块 100% 水平严丝合缝）
         float flatHalfX = (OuterRingHalfXGrid + 3.6f) * RoadTileSize;
         float flatSouthZ = (SouthRingGridZ + 3.6f) * RoadTileSize;
-        if (MathF.Abs(x) <= flatHalfX && z > WildernessStartZ && z <= flatSouthZ)
-            return 0f;
 
-        float xn = x / HalfSize;
-
-        // 郊区与乡村带：极平缓起伏 (0 ~ 2.0m)，从平地矩形边缘柔和过渡
-        if (z > WildernessStartZ)
+        // 1. 城区及东西南郊区平地（一直延伸至北山 2 格纯直道起坡脚 SlopeFootZ）：中心走廊平整 y = 0
+        if (z >= SlopeFootZ)
         {
+            if (MathF.Abs(x) <= flatHalfX && z <= flatSouthZ)
+                return 0f;
+
             float outX = MathF.Max(0f, MathF.Abs(x) - flatHalfX);
             float outZ = MathF.Max(0f, z - flatSouthZ);
             float distOut = MathF.Sqrt(outX * outX + outZ * outZ);
-            float blend = Math.Clamp(distOut / 48f, 0f, 1f);
+            float blend = Math.Clamp(distOut / 56f, 0f, 1f);
             float smooth = blend * blend * (3f - 2f * blend);
-            float gentleHill = (MathF.Sin(x * 0.014f + _seedPhaseX) * MathF.Cos(z * 0.014f + _seedPhaseZ) + 1f) * 0.95f;
+            float gentleHill = (MathF.Sin(x * 0.014f + _seedPhaseX) * MathF.Cos(z * 0.014f + _seedPhaseZ) + 1f) * 0.90f;
             return gentleHill * smooth;
         }
 
-        // 旷野丘陵过渡带：从 0m 柔和爬升到北山入口 9m
-        if (z > SafeZoneZ)
+        float xn = x / HalfSize;
+        float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.52f) / 0.48f, 0f, 1f);
+        float corridorSmooth = corridorMask * corridorMask * (3f - 2f * corridorMask);
+        float sideRidge = (MathF.Sin(x * 0.018f + _seedPhaseX) * 0.5f + 0.5f) * 5.2f * corridorSmooth;
+
+        // 2. 2 格（40m）均匀缓坡过渡带 [SlopeTopZ, SlopeFootZ]：自然山坡与 7.13° 公路缓坡同频柔和攀升 0m -> 5.0m，彻底消除高架水泥侧墙！
+        if (z >= SlopeTopZ)
         {
-            float t = Math.Clamp((WildernessStartZ - z) / MathF.Max(1f, WildernessStartZ - SafeZoneZ), 0f, 1f);
+            float t = Math.Clamp((SlopeFootZ - z) / MathF.Max(1f, SlopeFootZ - SlopeTopZ), 0f, 1f);
             float smooth = t * t * (3f - 2f * t);
-            float baseSlope = smooth * 9.0f;
-            float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.48f) / 0.52f, 0f, 1f);
-            float ridge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 6.5f * smooth * corridorMask;
-            return baseSlope + ridge;
+            return SafeCampPlateauY * smooth + sideRidge * smooth;
         }
 
-        // 北部山脉与避难高地 (z <= SafeZoneZ)：在 z == SafeZoneZ 处左右极限严格相等（零垂直断崖！）
-        float mT = Math.Clamp((SafeZoneZ - z) / MathF.Max(1f, HalfSize + SafeZoneZ), 0f, 1f);
-        float mBlend = mT * mT * (3f - 2f * mT);
-        float borderMask = Math.Clamp((MathF.Abs(xn) - 0.48f) / 0.52f, 0f, 1f);
-        float borderRidge = (MathF.Sin(x * 0.020f + _seedPhaseX) * 0.5f + 0.5f) * 6.5f * borderMask * (1f - mBlend);
+        // 3. 北山山顶宽阔水平平台 [campNorthFlatZ, SlopeTopZ]：完整承托北山横向营地道路与三大避难营地（y = 5.0m 柔和草坪）
+        float campNorthFlatZ = GridToWorld(SafeCampGridZ) - 18.0f;
+        if (z >= campNorthFlatZ)
+        {
+            return SafeCampPlateauY + sideRidge;
+        }
 
-        float valleyDist = MathF.Max(0f, MathF.Abs(xn) - 0.48f) * 1.75f + MathF.Max(0f, mT - 0.52f) * 1.65f;
+        // 4. 远景北部山脉与高峰雪顶 (z < campNorthFlatZ)：从 5.0m 水平平台 C1 连续平滑抬升（零垂直断崖！）
+        float mT = Math.Clamp((campNorthFlatZ - z) / MathF.Max(1f, HalfSize + campNorthFlatZ), 0f, 1f);
+        float mBlend = mT * mT * (3f - 2f * mT);
+
+        float valleyDist = MathF.Max(0f, MathF.Abs(xn) - 0.46f) * 1.75f + MathF.Max(0f, mT - 0.25f) * 1.55f;
         float mountainFactor = Math.Clamp(valleyDist, 0f, 1.35f);
 
         float peakNoise =
-            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 28f +
-            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 12f;
+            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 26f +
+            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 11f;
 
-        return 9.0f + borderRidge + mT * 5.0f + mBlend * mountainFactor * mountainFactor * (14f + peakNoise);
+        return SafeCampPlateauY + sideRidge * (1f - mBlend * 0.4f) + mT * 6.5f + mBlend * mountainFactor * mountainFactor * (14f + peakNoise);
     }
 
     /// <summary>
     /// 计算北山及全城正交道路网的精确连续设计高程（单位：米）：
-    /// - 城区外环及东西南郊区全线水平 y = 0；
-    /// - 旷野中段横向联络道整条水平为 WildMidPlateauY，北山营地整条水平为 SafeCampPlateauY；
-    /// - 三条笔直北上通道在各平台之间严格线性匀速爬坡，保证相邻路块接口高程误差为 0.000m、零台阶零断缝！
+    /// - 城区外环、东西南郊区与起坡脚以南全线水平 y = 0.0m；
+    /// - 北山营地水平平台（SafeCampGridZ 及以北）全线水平 y = SafeCampPlateauY (5.0m)；
+    /// - 两者之间恰好 2 格（40m）纯直道严格线性匀速爬坡（倾角 7.13°），绝无半山腰横向路口与“平-陡-平”阶梯，接口高程误差 0.000m！
     /// </summary>
     public float SampleDesignRoadBaseY(float x, float z)
     {
-        float half = RoadTileSize * 0.5f;
-        float northFlatEdgeZ = GridToWorld(NorthRingGridZ) - half;
-        if (z >= northFlatEdgeZ)
+        if (z >= SlopeFootZ)
             return 0f;
-
-        float campSouthEdgeZ = GridToWorld(SafeCampGridZ) + half;
-        if (z <= campSouthEdgeZ)
+        if (z <= SlopeTopZ)
             return SafeCampPlateauY;
 
-        bool hasWildMid = WildMidGridZ < NorthRingGridZ - 1 && WildMidGridZ > SafeCampGridZ + 1;
-        if (hasWildMid)
-        {
-            float midSouthEdgeZ = GridToWorld(WildMidGridZ) + half;
-            float midNorthEdgeZ = GridToWorld(WildMidGridZ) - half;
-
-            if (z >= midSouthEdgeZ)
-            {
-                float t = Math.Clamp((northFlatEdgeZ - z) / MathF.Max(0.1f, northFlatEdgeZ - midSouthEdgeZ), 0f, 1f);
-                return WildMidPlateauY * t;
-            }
-            if (z >= midNorthEdgeZ)
-                return WildMidPlateauY;
-
-            float t2 = Math.Clamp((midNorthEdgeZ - z) / MathF.Max(0.1f, midNorthEdgeZ - campSouthEdgeZ), 0f, 1f);
-            return WildMidPlateauY + (SafeCampPlateauY - WildMidPlateauY) * t2;
-        }
-
-        float tAll = Math.Clamp((northFlatEdgeZ - z) / MathF.Max(0.1f, northFlatEdgeZ - campSouthEdgeZ), 0f, 1f);
-        return SafeCampPlateauY * tAll;
+        float t = Math.Clamp((SlopeFootZ - z) / MathF.Max(0.1f, SlopeFootZ - SlopeTopZ), 0f, 1f);
+        return SafeCampPlateauY * t;
     }
 
     /// <summary>
-    /// 统一 3D 高度采样（内置北山上坡公路土木路基整平、停机坪平坦台地与郊区/山地建筑局部拍平）
+    /// 统一 3D 高度采样（内置绿草自然缓边坡贴路整平、停机坪平坦台地与郊区/山地建筑局部拍平）
     /// </summary>
     public float SampleTerrainHeight(float x, float z)
     {
@@ -321,58 +318,49 @@ public sealed class CityLayout
             raw = HelipadBaseY + (raw - HelipadBaseY) * smooth;
         }
 
-        // 2. 北部旷野与北山正交通道土木路基整平（挖方/填方）：
-        //    确保 3 条北上爬坡道及 2 条横向平台道下方的地形面严格贴合在设计路面高程之下，彻底杜绝山体凸坡穿破路面形成绿缝！
-        float northFlatEdgeZ = GridToWorld(NorthRingGridZ) - RoadTileSize * 0.5f;
-        if (z < northFlatEdgeZ + 12f && SafeCampGridZ < NorthRingGridZ)
+        // 2. 北部坡带与山顶营地道路绿草自然缓护坡：
+        //    道路内缘（半宽 9.2m 严密藏于 10m 人行道下沿之内）轻贴至路面下沿 +0.02m（绝不穿出路面且告别硬切深沟）；
+        //    路缘外侧 8.0m 过渡带（落在 5m~10m 缓护坡区间）用 smoothstep 柔顺贴回自然草地！
+        if (z < SlopeFootZ + 18f && SafeCampGridZ < NorthRingGridZ)
         {
             float minCorridorDist = float.MaxValue;
             float minZ = GridToWorld(SafeCampGridZ) - RoadTileSize * 0.5f;
-            float maxZ = northFlatEdgeZ;
+            float maxZ = SlopeFootZ + RoadTileSize * 0.5f;
             float westX = GridToWorld(-OuterRingHalfXGrid);
             float eastX = GridToWorld(OuterRingHalfXGrid);
 
-            if (z >= minZ - 14f && z <= maxZ + 14f)
+            if (z >= minZ - 18f && z <= maxZ + 18f)
             {
                 float clampZ = Math.Clamp(z, minZ, maxZ);
                 float dz = z - clampZ;
-                // 三条北上纵向通道（西翼 / 中轴 / 东翼）
                 float dW = MathF.Sqrt((x - westX) * (x - westX) + dz * dz);
                 float dC = MathF.Sqrt(x * x + dz * dz);
                 float dE = MathF.Sqrt((x - eastX) * (x - eastX) + dz * dz);
                 minCorridorDist = MathF.Min(dW, MathF.Min(dC, dE));
             }
 
-            if (x >= westX - 14f && x <= eastX + 14f)
+            if (x >= westX - 18f && x <= eastX + 18f)
             {
                 float clampX = Math.Clamp(x, westX, eastX);
                 float dx = x - clampX;
-                // 北山营地横向平台道
                 float dCamp = MathF.Sqrt(dx * dx + (z - GridToWorld(SafeCampGridZ)) * (z - GridToWorld(SafeCampGridZ)));
                 minCorridorDist = MathF.Min(minCorridorDist, dCamp);
-                // 旷野中段横向联络道
-                if (WildMidGridZ < NorthRingGridZ - 1 && WildMidGridZ > SafeCampGridZ + 1)
-                {
-                    float dMid = MathF.Sqrt(dx * dx + (z - GridToWorld(WildMidGridZ)) * (z - GridToWorld(WildMidGridZ)));
-                    minCorridorDist = MathF.Min(minCorridorDist, dMid);
-                }
             }
 
-            const float flatCorridorHalf = 12.0f; // 略宽于 10m 路块半宽，彻底包住路基边缘
-            const float blendWidth = 14.0f;
-            if (minCorridorDist < flatCorridorHalf + blendWidth)
+            const float flatCorridorHalf = 9.2f; // 严密藏于 10m 路缘下沿之内
+            const float grassSlopeWidth = 8.0f;  // 5m~10m 柔和绿草自然护坡过渡带
+            if (minCorridorDist < flatCorridorHalf + grassSlopeWidth)
             {
-                // 下压 0.28m 形成标准挖方路槽（由路面下方 1.8m 混凝土路基托底），杜绝凹坡起坡处地形三角弦浮出绿草穿模！
-                float roadTargetY = SampleDesignRoadBaseY(x, z) - 0.28f;
+                float roadUnderY = SampleDesignRoadBaseY(x, z) + 0.02f;
                 if (minCorridorDist <= flatCorridorHalf)
                 {
-                    raw = roadTargetY;
+                    raw = roadUnderY;
                 }
                 else
                 {
-                    float t = (minCorridorDist - flatCorridorHalf) / blendWidth;
+                    float t = (minCorridorDist - flatCorridorHalf) / grassSlopeWidth;
                     float smooth = t * t * (3f - 2f * t);
-                    raw = roadTargetY + (raw - roadTargetY) * smooth;
+                    raw = roadUnderY + (raw - roadUnderY) * smooth;
                 }
             }
         }
@@ -503,30 +491,20 @@ public sealed class CityLayout
         PaintLineX(suburbS, outerW, 0, RoadType.Rural);
 
         // ============================================================
-        // 5. 笔直向北通往北山安全区的正交通道（左/中/右 3 条平行主通道 + 横向旷野/营地联络道）
+        // 5. 笔直向北通往北山安全区的正交通道（左/中/右 3 条平行纯直道爬坡 + 山顶水平营地联络道）
+        //    彻底移除坡带内的半山腰横向路口，保证所有丁字/十字/弯道全部落在平地(y=0)或北山山顶平台(y=5.0m)上！
         // ============================================================
-        int safeCampGz = Math.Max(-maxGrid, WorldToGrid(SafeZoneZ - (HalfSize + SafeZoneZ) * 0.36f));
-        int wildMidGz = (outerN + safeCampGz) / 2;
-        SafeCampGridZ = safeCampGz;
-        WildMidGridZ = wildMidGz;
-
-        // 依据自然山地高度确定旷野中段与北山营地两个水平公路平台的设计基准高程
-        SafeCampPlateauY = MathF.Max(8.5f, MathF.Round(SampleRawTerrainHeight(0f, GridToWorld(safeCampGz)) * 2f) * 0.5f);
-        WildMidPlateauY = MathF.Round((SafeCampPlateauY * 0.45f) * 2f) * 0.5f;
+        int safeCampGz = SafeCampGridZ;
 
         // 中轴正北高速（Arterial 笔直上山直抵中央避难营地）
         PaintLineZ(0, safeCampGz, outerN, RoadType.Arterial);
-        // 东西两翼笔直北上通道（外环两端直接向北贯通北山营地，零斜角折返）
+        // 东西两翼笔直北上通道（外环两端直接向北贯通北山营地，坡段纯直道无任何横向路口）
         int westNorthX = outerW;
         int eastNorthX = outerE;
         PaintLineZ(westNorthX, safeCampGz, outerN, RoadType.Collector);
         PaintLineZ(eastNorthX, safeCampGz, outerN, RoadType.Collector);
 
-        // 旷野中段正交横向联络道（堵车或断桥时可在三条北上通道间 90° 平滑绕行）
-        if (wildMidGz < outerN - 1 && wildMidGz > safeCampGz + 1)
-            PaintLineX(wildMidGz, westNorthX, eastNorthX, RoadType.Rural);
-
-        // 北山避难高地横向营地联络道（连接三大安全区营地）
+        // 北山避难高地横向营地联络道（整条坐落于 y = 5.0m 宽阔山顶水平草坪上，连接三大安全区营地）
         PaintLineX(safeCampGz, westNorthX, eastNorthX, RoadType.Collector);
 
         SafeZoneCamps.Add((GridToWorld(westNorthX), GridToWorld(safeCampGz)));
@@ -1017,6 +995,86 @@ public sealed class CityLayout
                 return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// 为自建防空洞/地堡寻找最近的「郊区空旷合法选址」：
+    /// 1) 必须位于郊区或旷野开阔地（严禁落在城市核心区 UrbanCore、中央公园 CentralPark 或道路上）；
+    /// 2) 距离所有道路外缘严格退让 >= 6.0m（距路格中心 >= 16.0m），100% 不占道不压马路；
+    /// 3) 距离所有建筑外墙严格退让 >= 6.0m，且距离停机坪 >= 28.0m、距离其他运营中地堡 >= 28.0m。
+    /// </summary>
+    public (float X, float Z) FindNearestSuburbanOpenBunkerSite(
+        float nearX,
+        float nearZ,
+        IReadOnlyList<BuiltShelter>? existingShelters = null)
+    {
+        float bound = HalfSize - 24f;
+        const float roadClearance = 6.0f;
+        const float bldgClearance = 6.0f;
+        const float helipadMinDistSq = 28f * 28f;
+        const float otherShelterMinDistSq = 28f * 28f;
+
+        bool IsValidSite(float cx, float cz, bool allowMountainFallback)
+        {
+            if (cx < -bound || cx > bound || cz < -bound || cz > bound) return false;
+            var zone = ClassifyZone(cx, cz);
+            if (zone is ZoneType.UrbanCore or ZoneType.CentralPark) return false;
+            if (!allowMountainFallback && zone == ZoneType.MountainSafeZone) return false;
+            // 避开北山陡峭雪峰区，确保建在平坦/缓坡郊野草地
+            if (SampleTerrainHeight(cx, cz) > SafeCampPlateauY + 1.5f) return false;
+            if (IsNearAnyRoad(cx, cz, roadClearance)) return false;
+            if (IsInsideAnyBuilding(cx, cz, bldgClearance)) return false;
+
+            float hdx = cx - HelipadPoint.X;
+            float hdz = cz - HelipadPoint.Z;
+            if (hdx * hdx + hdz * hdz < helipadMinDistSq) return false;
+
+            if (existingShelters != null)
+            {
+                for (int i = 0; i < existingShelters.Count; i++)
+                {
+                    var sh = existingShelters[i];
+                    if (!sh.IsOperational) continue;
+                    float sdx = cx - sh.X;
+                    float sdz = cz - sh.Z;
+                    if (sdx * sdx + sdz * sdz < otherShelterMinDistSq) return false;
+                }
+            }
+            return true;
+        }
+
+        // 若当前位置本身已处于郊区/旷野开阔空地，直接就地开工
+        if (IsValidSite(nearX, nearZ, allowMountainFallback: false))
+            return (nearX, nearZ);
+
+        // 在全图郊区/旷野网格上全局检索距离建造者最近的合规开阔空地（步长 14m，兼顾精度与速度）
+        bool found = false;
+        float bestX = nearX, bestZ = nearZ;
+        float bestDistSq = float.MaxValue;
+
+        for (int pass = 0; pass < 2 && !found; pass++)
+        {
+            bool allowMountain = pass == 1;
+            for (float cz = -bound; cz <= bound; cz += 14f)
+            {
+                for (float cx = -bound; cx <= bound; cx += 14f)
+                {
+                    if (!IsValidSite(cx, cz, allowMountain)) continue;
+                    float dx = cx - nearX;
+                    float dz = cz - nearZ;
+                    float d2 = dx * dx + dz * dz;
+                    if (d2 < bestDistSq)
+                    {
+                        bestDistSq = d2;
+                        bestX = cx;
+                        bestZ = cz;
+                        found = true;
+                    }
+                }
+            }
+        }
+
+        return found ? (bestX, bestZ) : PushOutOfBuildings(Math.Clamp(nearX, -bound, bound), Math.Clamp(nearZ, -bound, bound), 6.0f);
     }
 
     public static float PointToSegmentDistSq(float px, float pz, float ax, float az, float bx, float bz)

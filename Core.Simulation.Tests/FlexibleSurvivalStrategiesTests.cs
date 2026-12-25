@@ -121,6 +121,66 @@ public sealed class FlexibleSurvivalStrategiesTests
     }
 
     [Fact]
+    public void BuiltShelter_PlacedInSuburbanOpenLand_HoldsOccupantsInside_AndEvacuatesOnlyWhenIntegrityDepleted()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 965, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        // 1. 即使建造者站在城中心马路上发起建地堡，地堡必须自动选址在郊区空旷草地，绝不占道、不穿建筑、不侵占停机坪！
+        var builder = engine.Agents[0];
+        builder.SuppliesDays = 4.5f;
+        builder.X = 0f;
+        builder.Z = engine.Layout.UrbanCenterZ + CityLayout.RoadTileSize * 2f; // 正处中央广场环道马路上
+        Assert.True(engine.ApplyShelterAction(builder, new ShelterActionOrder("build", "城郊地下掩体", ShelterKind.Bunker, null, 0f)));
+        Assert.Single(engine.BuiltShelters);
+
+        var sh = engine.BuiltShelters[0];
+        var zone = engine.Layout.ClassifyZone(sh.X, sh.Z);
+        Assert.True(zone is ZoneType.SuburbanRural or ZoneType.Wilderness, $"地堡应建在郊区/旷野空地，实际落区={zone}");
+        Assert.False(engine.Layout.IsNearAnyRoad(sh.X, sh.Z, extraPadding: 5.5f), "地堡绝不能建在马路或紧贴路缘上");
+        Assert.False(engine.Layout.IsInsideAnyBuilding(sh.X, sh.Z, padding: 5.5f), "地堡绝不能与建筑穿模");
+        Assert.Equal(sh.Id, builder.ShelteredInId);
+        Assert.Equal(sh.X, builder.X, precision: 2);
+        Assert.Equal(sh.Z, builder.Z, precision: 2);
+
+        // 2. 另一名市民进入地堡后，人就在内部空间里；只要地堡耐久未耗尽，即使室外着火且步进多帧，人员始终稳守内部不跑出来！
+        var guest = engine.Agents[1];
+        guest.VehicleId = null;
+        guest.SuppliesDays = 4.0f;
+        guest.Health = 1.0f;
+        guest.X = sh.X + 4.0f;
+        guest.Z = sh.Z;
+        Assert.True(engine.ApplyShelterAction(guest, new ShelterActionOrder("enter", null, ShelterKind.Bunker, sh.Id, 0f)));
+        Assert.Equal(sh.Id, guest.ShelteredInId);
+
+        int shCell = engine.Grid.ToCellIndex(sh.X, sh.Z);
+        for (int i = 0; i < 8; i++)
+        {
+            engine.Grid.FireIntensity[shCell] = 0.65f;
+            engine.Step(dtSec: 0.5f, simHoursPerSec: 0.02f);
+        }
+        Assert.True(sh.IsOperational);
+        Assert.Equal(sh.Id, builder.ShelteredInId);
+        Assert.Equal(sh.Id, guest.ShelteredInId);
+        Assert.Equal(sh.X, guest.X, precision: 2);
+        Assert.Equal(sh.Z, guest.Z, precision: 2);
+
+        // 3. 只有当地堡耐久被打空坍塌（Integrity <= 0.05），里面的所有人立刻被迫撤出到地堡废墟外围寻找新出路！
+        sh.Integrity = 0.06f;
+        for (int i = 0; i < 20 && sh.IsOperational; i++)
+        {
+            engine.Grid.FireIntensity[shCell] = 1.0f;
+            engine.Step(dtSec: 0.5f, simHoursPerSec: 0.02f);
+        }
+        Assert.False(sh.IsOperational);
+        Assert.Null(builder.ShelteredInId);
+        Assert.Null(guest.ShelteredInId);
+        float distOut = MathF.Sqrt((guest.X - sh.X) * (guest.X - sh.X) + (guest.Z - sh.Z) * (guest.Z - sh.Z));
+        Assert.True(distOut >= 3.0f, $"地堡坍塌后避难者应撤出废墟外围，当前距中心仅 {distOut:F2}m");
+        Assert.Equal(ActionType.Evacuate, guest.CurrentAction);
+    }
+
+    [Fact]
     public void RegionalEscape_RequiresDedicatedHelipadAircraft_NoFreeBorderEscape()
     {
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 962, maxKols: 5);

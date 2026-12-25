@@ -457,10 +457,18 @@ public sealed class SurvivorLineageStore
             carry.Add($"[亲历] {topMem}");
         }
 
-        var insightsCopy = agent.PersonalInsights
-            .Where(s => !string.IsNullOrWhiteSpace(s))
-            .Take(2)
-            .ToList();
+        var insightsCopy = new List<string>(2);
+        for (int i = 0; i < agent.PersonalInsights.Count && insightsCopy.Count < 2; i++)
+        {
+            string clean = NPCAgent.NormalizeInsightText(agent.PersonalInsights[i]);
+            if (clean.Length < 4) continue;
+            bool dup = false;
+            for (int j = 0; j < insightsCopy.Count; j++)
+            {
+                if (NPCAgent.AreInsightsTooSimilar(insightsCopy[j], clean)) { dup = true; break; }
+            }
+            if (!dup) insightsCopy.Add(clean);
+        }
 
         var disasters = new List<string>(4);
         if (!string.IsNullOrWhiteSpace(disaster)) disasters.Add(disaster);

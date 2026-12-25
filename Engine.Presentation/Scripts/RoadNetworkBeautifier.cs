@@ -176,7 +176,6 @@ public sealed class RoadNetworkBeautifier
 		var crossroadLnList  = new List<Transform3D>(24);
 		var endList          = new List<Transform3D>(16);
 		var squareList       = new List<Transform3D>(8);
-		var slantFlatList    = new List<Transform3D>(48);
 		var foundationList   = new List<Transform3D>(64);
 
 		var tiles = layout.RoadTiles;
@@ -218,9 +217,12 @@ public sealed class RoadNetworkBeautifier
 					Vector3 dirY = dirZ.Cross(dirX).Normalized();
 					float yMid = (yStart + yEnd) * 0.5f;
 
-					// 顺坡向微延 +0.16m（两端各 8cm 咬合），彻底封死平地/斜坡转折处的 12cm 厚度微小楔形缝
-					var slopeBasis = new Basis(dirX, dirY, dirZ)
-						.Scaled(new Vector3(slopeLen + 0.16f, FlatTileScaleY, tileSize));
+					// 爬坡直道改用微俯仰 road-straight.glb：使用局部三轴列向量缩放（严禁使用世界空间左乘 Basis.Scaled 导致 12 倍 Y 轴错切！），
+					// 长度按 1/cos(θ) 精确补偿并增加 0.25m 端面搭接彻底消缝，厚度与平路 100% 统一！
+					var slopeBasis = new Basis(
+						dirX * (slopeLen + 0.25f),
+						dirY * FlatTileScaleY,
+						dirZ * tileSize);
 					var slopeTf = new Transform3D(slopeBasis, new Vector3(cx, yMid + FlatTileBaseLift, cz));
 
 					if (t.IsCrosswalk && _roadCrossing != null)
@@ -228,10 +230,13 @@ public sealed class RoadNetworkBeautifier
 					else
 						straightList.Add(slopeTf);
 
-					// 同步倾斜的防悬空路基底座：顶面严格压在路面底面下方 -0.04m，绝不穿出路面！
-					const float fDepth = 1.8f;
-					var fBasis = new Basis(dirX, dirY, dirZ).Scaled(new Vector3(slopeLen + 0.12f, fDepth, tileSize * 0.99f));
-					Vector3 fCenter = new Vector3(cx, yMid + FlatTileBaseLift, cz) - dirY * (fDepth * 0.5f + 0.04f);
+					// 取消厚重深灰混凝土侧墙，仅在路面底面保留极薄 0.22m 防漏光垫层（局部三轴缩放，无错切）
+					const float fDepth = 0.22f;
+					var fBasis = new Basis(
+						dirX * (slopeLen + 0.16f),
+						dirY * fDepth,
+						dirZ * (tileSize * 0.96f));
+					Vector3 fCenter = new Vector3(cx, yMid + FlatTileBaseLift, cz) - dirY * (fDepth * 0.5f + 0.01f);
 					foundationList.Add(new Transform3D(fBasis, fCenter));
 
 					placedSlope = true;
@@ -242,13 +247,6 @@ public sealed class RoadNetworkBeautifier
 
 			// 2. 水平路块与平台路口格：直接绑定连续设计高程 SampleDesignRoadBaseY（与两侧斜坡首尾 0.000m 完美咬合！）
 			float flatBaseY = layout.SampleDesignRoadBaseY(cx, cz);
-			float minGroundY = MathF.Min(
-				layout.SampleTerrainHeight(cx - half * 0.8f, cz - half * 0.8f),
-				MathF.Min(
-					layout.SampleTerrainHeight(cx + half * 0.8f, cz + half * 0.8f),
-					MathF.Min(
-						layout.SampleTerrainHeight(cx - half * 0.8f, cz + half * 0.8f),
-						layout.SampleTerrainHeight(cx + half * 0.8f, cz - half * 0.8f))));
 
 			var (kind, rotDeg) = ResolveTileMeshAndRotation(t.BitMask, t.IsCrosswalk);
 			var tileBasis = Basis.FromEuler(new Vector3(0f, Mathf.DegToRad(rotDeg), 0f))
@@ -284,12 +282,12 @@ public sealed class RoadNetworkBeautifier
 					break;
 			}
 
-			// 若处于郊区/山地坡面平格（四角高差 > 0.12m），自动补一块顶面严格低于路块底面 -0.02m 的混凝土路基底座防悬空（绝不穿出路面！）
-			if (flatBaseY - minGroundY > 0.12f || flatBaseY > 0.25f)
+			// 仅在山顶平台或高程过渡格底面加极薄 0.22m 防漏光垫层（宽度收进路缘内侧 0.96，侧面绝不露出厚重深灰水泥墙）
+			if (flatBaseY > 0.25f)
 			{
-				float depth = MathF.Max(1.4f, (flatBaseY - minGroundY) + 1.0f);
-				var fBasis = Basis.Identity.Scaled(new Vector3(tileSize * 0.995f, depth, tileSize * 0.995f));
-				foundationList.Add(new Transform3D(fBasis, new Vector3(cx, flatBaseY + FlatTileBaseLift - depth * 0.5f - 0.02f, cz)));
+				const float thinDepth = 0.22f;
+				var fBasis = Basis.Identity.Scaled(new Vector3(tileSize * 0.96f, thinDepth, tileSize * 0.96f));
+				foundationList.Add(new Transform3D(fBasis, new Vector3(cx, flatBaseY + FlatTileBaseLift - thinDepth * 0.5f - 0.01f, cz)));
 			}
 		}
 
@@ -302,12 +300,11 @@ public sealed class RoadNetworkBeautifier
 		SpawnMeshBatch(staticWorldRoot, "Roads_CrossroadLine", _roadCrossroadLine, crossroadLnList);
 		SpawnMeshBatch(staticWorldRoot, "Roads_EndRound",      _roadEndRound ?? _roadEnd, endList);
 		SpawnMeshBatch(staticWorldRoot, "Roads_Square",        _roadSquare ?? _roadCrossroad, squareList);
-		SpawnMeshBatch(staticWorldRoot, "Roads_SlantFlat",     _roadSlantFlat,    slantFlatList);
 
 		if (foundationList.Count > 0)
 		{
 			var fMesh = new BoxMesh { Size = Vector3.One };
-			var fMat = new StandardMaterial3D { AlbedoColor = new Color(0.32f, 0.35f, 0.40f), Roughness = 0.92f };
+			var fMat = new StandardMaterial3D { AlbedoColor = new Color(0.50f, 0.54f, 0.52f), Roughness = 0.94f };
 			SpawnMeshBatch(staticWorldRoot, "Roads_SlopeFoundations", fMesh, foundationList, fMat);
 		}
 	}
@@ -449,10 +446,9 @@ public sealed class RoadNetworkBeautifier
 						float py = SampleOrthogonalTileSurfaceY(layout, cx, cz, onSidewalk: true);
 						// 龙门架两立柱沿局部 Z 轴跨度 1.0，对齐到 X 轴横跨 19.2m 稳落两侧人行道外缘，牌面朝南迎向北上车流！
 						var basis = new Basis(
-							new Vector3(0f, 0f, -1f),
-							Vector3.Up,
-							new Vector3(1f, 0f, 0f)
-						).Scaled(new Vector3(12.5f, 10.8f, 19.2f));
+							new Vector3(0f, 0f, -12.5f),
+							new Vector3(0f, 10.8f, 0f),
+							new Vector3(19.2f, 0f, 0f));
 						highwaySignList.Add(new Transform3D(basis, new Vector3(cx, py, cz)));
 						occupied.Add((cx - curbEdgeOff, cz));
 						occupied.Add((cx + curbEdgeOff, cz));
@@ -529,7 +525,7 @@ public sealed class RoadNetworkBeautifier
 		Vector3 zAxis = len > 0.001f ? new Vector3(-armDirX / len, 0f, -armDirZ / len) : Vector3.Back;
 		Vector3 yAxis = Vector3.Up;
 		Vector3 xAxis = yAxis.Cross(zAxis).Normalized();
-		var basis = new Basis(xAxis, yAxis, zAxis).Scaled(scale);
+		var basis = new Basis(xAxis * scale.X, yAxis * scale.Y, zAxis * scale.Z);
 		return new Transform3D(basis, new Vector3(x, y, z));
 	}
 

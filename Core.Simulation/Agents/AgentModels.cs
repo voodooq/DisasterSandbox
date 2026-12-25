@@ -233,10 +233,6 @@ public sealed class LLMDirective
     /// 绝境 NPC 自主选择的物理留痕/文明火种封存指令（会暂停移动逃生并消耗体力与时间）
     /// </summary>
     public Analytics.LegacyActionOrder? LegacyOrder { get; init; }
-    /// <summary>
-    /// 最后时刻 8 座应急直升机全民投票：AI 自主投票决定推举哪位市民获得 8 个稀缺登机席位之一（可投他人或自荐）
-    /// </summary>
-    public int? VoteHeliSeatNpcId { get; init; }
 }
 
 public sealed class NPCAgent
@@ -625,25 +621,122 @@ public sealed class NPCAgent
     }
 
     /// <summary>
-    /// 写入一条精炼个人学习心得（自动裁剪 <= 36 字、按语义前缀去重并硬截断最多 2 条，守护 8K 上下文预算）
+    /// 写入一条精炼个人学习心得：
+    /// 1) 自动裁剪 <= 36 字并清理首尾冗余空白/标点；
+    /// 2) 使用字符二元组相似度（Bigram Jaccard + Overlap）拦截近义句重复占槽，杜绝同义老梗锁死 2/2 槽位；
+    /// 3) 当 replaceIfSimilar=true（如本人刚研读新资料）且命中近义旧条时原地刷新置顶；
+    /// 4) 当语义不同且槽位已满 2 条时，采用 FIFO 自动顶掉最旧一条，实现跨代知识新陈代谢。
     /// </summary>
-    public bool PushPersonalInsight(string insight)
+    public bool PushPersonalInsight(string insight, bool replaceIfSimilar = false)
     {
         if (string.IsNullOrWhiteSpace(insight)) return false;
-        string clean = insight.Trim();
-        if (clean.Length > 36) clean = clean[..36];
+        string clean = NormalizeInsightText(insight);
+        if (clean.Length < 4) return false;
 
-        string prefix = clean.Length >= 10 ? clean[..10] : clean;
         for (int i = 0; i < PersonalInsights.Count; i++)
         {
-            if (PersonalInsights[i].Equals(clean, StringComparison.Ordinal) ||
-                PersonalInsights[i].StartsWith(prefix, StringComparison.Ordinal))
-                return false;
+            if (AreInsightsTooSimilar(PersonalInsights[i], clean))
+            {
+                if (!replaceIfSimilar || PersonalInsights[i].Equals(clean, StringComparison.Ordinal))
+                    return false;
+                PersonalInsights.RemoveAt(i);
+                PersonalInsights.Insert(0, clean);
+                return true;
+            }
         }
 
         PersonalInsights.Insert(0, clean);
         while (PersonalInsights.Count > 2)
             PersonalInsights.RemoveAt(PersonalInsights.Count - 1);
         return true;
+    }
+
+    public static string NormalizeInsightText(string insight)
+    {
+        string clean = insight.Trim().TrimStart('·', '•', '.', '-', ' ', '\t', '\u00A0');
+        if (clean.Length > 36) clean = clean[..36].TrimEnd('，', '、', '；', '：', ',');
+        return clean;
+    }
+
+    /// <summary>
+    /// 基于字符二元组（Bigram）判断两条抗灾心得是否属于同一模因的近义复述
+    /// </summary>
+    public static bool AreInsightsTooSimilar(string a, string b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        string ca = ExtractCoreInsightChars(a);
+        string cb = ExtractCoreInsightChars(b);
+        if (ca.Length == 0 || cb.Length == 0) return false;
+        if (ca.Equals(cb, StringComparison.Ordinal)) return true;
+
+        int minLen = Math.Min(ca.Length, cb.Length);
+        if (minLen >= 6 && (ca.Contains(cb, StringComparison.Ordinal) || cb.Contains(ca, StringComparison.Ordinal)))
+            return true;
+
+        if (minLen < 2) return false;
+        var setA = BuildBigrams(ca);
+        var setB = BuildBigrams(cb);
+        if (setA.Count == 0 || setB.Count == 0) return false;
+
+        int inter = 0;
+        foreach (var bg in setA)
+            if (setB.Contains(bg)) inter++;
+
+        int union = setA.Count + setB.Count - inter;
+        float bigramJaccard = union > 0 ? (float)inter / union : 0f;
+        float bigramOverlap = (float)inter / Math.Min(setA.Count, setB.Count);
+        if (bigramJaccard >= 0.25f || bigramOverlap >= 0.40f)
+            return true;
+
+        // 兜底处理“语序调换/插入虚词”的近义复述：要求同时满足一定连词重合与较高实词字重合，防止误伤不同策略
+        if (bigramOverlap >= 0.20f)
+        {
+            var charsA = BuildContentCharSet(ca);
+            var charsB = BuildContentCharSet(cb);
+            if (charsA.Count > 0 && charsB.Count > 0)
+            {
+                int cInter = 0;
+                foreach (char ch in charsA)
+                    if (charsB.Contains(ch)) cInter++;
+                int cUnion = charsA.Count + charsB.Count - cInter;
+                float charJaccard = cUnion > 0 ? (float)cInter / cUnion : 0f;
+                if (charJaccard >= 0.52f)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static HashSet<char> BuildContentCharSet(string core)
+    {
+        const string stopChars = "的了和与在可也能应要须是以对向从并及将把用需";
+        var set = new HashSet<char>(core.Length);
+        for (int i = 0; i < core.Length; i++)
+        {
+            char c = core[i];
+            if (stopChars.IndexOf(c) < 0)
+                set.Add(c);
+        }
+        return set;
+    }
+
+    private static string ExtractCoreInsightChars(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsLetterOrDigit(c))
+                sb.Append(char.ToLowerInvariant(c));
+        }
+        return sb.ToString();
+    }
+
+    private static HashSet<string> BuildBigrams(string core)
+    {
+        var set = new HashSet<string>(Math.Max(1, core.Length - 1), StringComparer.Ordinal);
+        for (int i = 0; i < core.Length - 1; i++)
+            set.Add(core.Substring(i, 2));
+        return set;
     }
 }

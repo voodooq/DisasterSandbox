@@ -88,10 +88,12 @@ public sealed class EvacuationHelipadTests
             });
         }
 
+        // 第 1 步两人协作把油从 35% 补满到 100% 且完成检修；油满检毕后第 2 步两人都完成登机
         engine.Step(0.5f, simHoursPerSec: 0.1f);
         Assert.Equal(100f, engine.Helipad.FuelPercent);
         Assert.True(engine.Helipad.IsInspected);
         Assert.Equal(EvacAircraftState.ReadyBoarding, engine.Helipad.State);
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
         Assert.Equal(2, engine.Helipad.BoardedNpcIds.Count);
         Assert.True(engine.Agents[0].IsBoardedEvacAircraft);
 
@@ -203,17 +205,25 @@ public sealed class EvacuationHelipadTests
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 8, seed: 6104, maxKols: 2);
         var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
 
-        var pax = engine.Agents[0];
-        pax.VehicleId = null;
-        pax.Health = 1.0f;
-        pax.X = engine.Helipad.X;
-        pax.Z = engine.Helipad.Z;
-        engine.ApplyAiActionDecision(pax, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+        // 在油满检毕前，即使市民冲到停机坪也不能先坐进去，必须先完成检修和加油！
+        var earlyPax = engine.Agents[0];
+        earlyPax.VehicleId = null;
+        earlyPax.Health = 1.0f;
+        earlyPax.X = engine.Helipad.X;
+        earlyPax.Z = engine.Helipad.Z;
+        engine.ApplyAiActionDecision(earlyPax, ActionType.Evacuate, "helipad", new AutonomousMovePlan
         {
             Mode = MoveMode.GotoLandmark, Landmark = "helipad"
         });
         engine.Step(0.2f, simHoursPerSec: 0.05f);
-        Assert.True(pax.IsBoardedEvacAircraft);
+        Assert.False(earlyPax.IsBoardedEvacAircraft, "未完成检修和加满油 100% 之前严禁登机");
+
+        // 油满检毕后顺利登机
+        engine.Helipad.FuelPercent = 100f;
+        engine.Helipad.IsInspected = true;
+        engine.Helipad.State = EvacAircraftState.ReadyBoarding;
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
+        Assert.True(earlyPax.IsBoardedEvacAircraft);
 
         // 在停机坪网格施加极端高危烈焰/冲击场，持续损耗机身直至报废
         int padCell = engine.Grid.ToCellIndex(engine.Helipad.X, engine.Helipad.Z);
@@ -225,110 +235,134 @@ public sealed class EvacuationHelipadTests
         }
 
         Assert.Equal(EvacAircraftState.Destroyed, engine.Helipad.State);
-        Assert.False(pax.IsBoardedEvacAircraft); // 强制下机，绝不变无敌掩体
-        Assert.False(pax.HasEscapedRegion);
-        Assert.True(pax.Health < 0.90f, $"毁机迫降应造成真实物理伤害，当前血量={pax.Health:F2}");
+        Assert.False(earlyPax.IsBoardedEvacAircraft); // 强制下机，绝不变无敌掩体
+        Assert.False(earlyPax.HasEscapedRegion);
+        Assert.True(earlyPax.Health < 0.90f, $"毁机迫降应造成真实物理伤害，当前血量={earlyPax.Health:F2}");
         Assert.Empty(engine.Helipad.BoardedNpcIds);
     }
 
     [Fact]
-    public async Task HelipadSeatVoting_ActivatesLateWhenUnresolved_ReservesTop8Seats_AndAllowsLastCallFallback()
+    public async Task Helipad_Final5HourWindow_RequiresRepairBeforeBoarding_AndBlocksKolsAndKeySolvers()
     {
-        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 6105, maxKols: 3);
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 6105, maxKols: 3);
         var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+        engine.InstallCrisisPlan(CrisisSolutionPlan.CreateRandomizedFallback("测试天灾", engine.Agents, 6105));
 
-        // 1. 开局倒计时 > 8h 时不自动开启船票投票
+        // 1. 倒计时 > 5.0h 时，最后 5 小时窗口尚未开放
         engine.Step(0.2f, simHoursPerSec: 0.05f);
-        Assert.True(engine.RemainingCountdownHours > EvacuationHelipad.SeatVotingCountdownThresholdHours);
-        Assert.False(engine.Helipad.SeatVotingActive);
+        Assert.True(engine.RemainingCountdownHours > EvacuationHelipad.BoardingWindowCountdownHours);
+        Assert.False(engine.Helipad.FinalWindowAnnounced);
 
-        // 2. 推进至倒计时 <= 8h 且危机未化解：自动激活 8 座直升机全民投票！
-        while (engine.RemainingCountdownHours > 7.5f)
+        // 2. 推进至倒计时 <= 5.0h 且危机仍未化解：开启最后 5.0h 自发抢修抢座窗口
+        while (engine.RemainingCountdownHours > 4.6f)
             engine.Step(1.0f, simHoursPerSec: 4.0f);
-        Assert.True(engine.Helipad.SeatVotingActive);
-        Assert.Contains("🗳️", engine.Helipad.GetShortHudLabel());
+        Assert.True(engine.Helipad.FinalWindowAnnounced);
 
-        // 3. 验证 DualTrackLLMClient 可正确解析 voteHeliSeatNpcId（并把 votingActive 透传进 user 载荷）
-        var mockHandler = new VoteSeatMockHandler(nomineeNpcId: 3);
+        // 3. 构造 3 类禁登机核心人物 + 1 位普通市民
+        var kol = engine.Agents[0];
+        kol.IsKol = true;
+
+        var contributor = engine.Agents[1];
+        contributor.CrisisContributionsCount = 1;
+
+        var keySpecialist = engine.Agents.First(a => a.Id > 1 && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+        keySpecialist.KnownClues.Clear();
+        keySpecialist.KnownClues.Add("线索1");
+        keySpecialist.KnownClues.Add("线索2");
+        keySpecialist.KnownClues.Add("线索3");
+
+        var ordinary = engine.Agents.First(a => a.Id > 1 && a.Id != keySpecialist.Id && !CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+
+        // 校验资格判定与 AI Prompt 注入内容
+        Assert.True(EvacuationHelipad.IsRestrictedFromBoarding(kol, crisisStillActive: true, out _));
+        Assert.True(EvacuationHelipad.IsRestrictedFromBoarding(contributor, crisisStillActive: true, out _));
+        Assert.True(EvacuationHelipad.IsRestrictedFromBoarding(keySpecialist, crisisStillActive: true, out _));
+        Assert.False(EvacuationHelipad.IsRestrictedFromBoarding(ordinary, crisisStillActive: true, out _));
+
+        var mockHandler = new HelipadBriefCaptureHandler();
         var client = new DualTrackLLMClient(
             new LLMTrackEndpoint { BaseUrl = "http://mock.local/v1", Model = "mock-local", Timeout = TimeSpan.FromSeconds(5) },
             new LLMTrackEndpoint(),
             mockHandler);
-        var spatialBrief = new { evacHub = engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, engine.Agents, 0) };
-        var dir = await client.DecideSingleStreamingAsync(
-            engine.Agents[0], "测试天灾", engine.ElapsedSimHours, LLMTrack.LocalHighFreq,
-            spatialBrief, null, null, null, null, null, engine.RemainingCountdownHours, 16, 3, null);
-        Assert.NotNull(dir);
-        Assert.Equal(3, dir!.VoteHeliSeatNpcId);
-        Assert.Contains("voteHeliSeatNpcId", mockHandler.LastRequestBody);
 
-        // 4. 模拟多位市民民主投票选出 8 位公选席位（ID 0 获得 2 票稳居榜首，ID 1..7 各获 1 票，ID 8..15 为 0 票未当选）
-        Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[0], 0, "自荐并愿带队撤离"));
-        Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[8], 0, "推举年轻学生坐直升机"));
-        for (int i = 1; i < 8; i++)
-            Assert.True(engine.ApplyHelipadSeatVote(engine.Agents[8 + i], i, $"推举 #{i} 上机"));
+        // 普通市民收到“最后5小时·停机坪抢修与抢座”及“必须先赶去检修并加满油100%才能登机”提示
+        var ordBrief = new { evacHub = engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, ordinary, crisisStillActive: true) };
+        await client.DecideSingleStreamingAsync(
+            ordinary, "测试天灾", engine.ElapsedSimHours, LLMTrack.LocalHighFreq,
+            ordBrief, null, null, null, null, null, engine.RemainingCountdownHours, 24, 3, null);
+        Assert.Contains("必须先赶去检修并加满油100%才能登机", mockHandler.LastRequestBody);
+        Assert.DoesNotContain("voteHeliSeatNpcId", mockHandler.LastRequestBody);
 
-        Assert.True(engine.Helipad.HasActiveElectionOrder);
-        Assert.Equal(8, engine.Helipad.ElectedSeatNpcIds.Count);
-        Assert.Equal(0, engine.Helipad.ElectedSeatNpcIds[0]); // 2 票稳居榜首
-        Assert.Equal(2, engine.Helipad.GetVotesFor(0));
-        for (int i = 0; i < 8; i++)
-            Assert.True(engine.Helipad.IsElectedForSeat(i));
-        Assert.False(engine.Helipad.IsElectedForSeat(10));
+        // KOL 收到“核心职责：禁止前往停机坪坐直升机”提示
+        var kolBrief = new { evacHub = engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, kol, crisisStillActive: true) };
+        await client.DecideSingleStreamingAsync(
+            kol, "测试天灾", engine.ElapsedSimHours, LLMTrack.LocalHighFreq,
+            kolBrief, null, null, null, null, null, engine.RemainingCountdownHours, 24, 3, null);
+        Assert.Contains("禁止前往停机坪坐直升机", mockHandler.LastRequestBody);
 
-        // 5. 常规登机期（非最后 0.45h 紧迫起飞窗口）：油满检毕但 8 位当选者都还在赶来途中，
-        //    未当选市民 #10 抢先冲到停机坪时应遵守公选预留秩序（无法侵占留给 Top-8 的全部 8 个席位）
-        engine.Helipad.FuelPercent = 100f;
-        engine.Helipad.IsInspected = true;
-        engine.Helipad.State = EvacAircraftState.ReadyBoarding;
-
-        var unelected = engine.Agents[10];
-        unelected.VehicleId = null;
-        unelected.X = engine.Helipad.X;
-        unelected.Z = engine.Helipad.Z;
-        engine.ApplyAiActionDecision(unelected, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+        // 4. 物理强校验：直升机未检修/未满油时，即使普通市民站在停机坪也不允许直接登机
+        ordinary.VehicleId = null;
+        ordinary.SuppliesDays = 0.1f; // 口粮不足以单人加满油
+        ordinary.X = engine.Helipad.X;
+        ordinary.Z = engine.Helipad.Z;
+        engine.ApplyAiActionDecision(ordinary, ActionType.Evacuate, "helipad", new AutonomousMovePlan
         {
             Mode = MoveMode.GotoLandmark, Landmark = "helipad"
         });
         engine.Step(0.2f, simHoursPerSec: 0.05f);
-        Assert.False(unelected.IsBoardedEvacAircraft, "常规登机期应为尚未到场的公选 Top-8 预留席位");
+        Assert.False(engine.Helipad.IsFuelAndCheckReady);
+        Assert.False(ordinary.IsBoardedEvacAircraft, "未检修且未满油 100% 时绝不允许提前坐上直升机");
 
-        // 公选当选者 #0 抵达停机坪 -> 立即优先登机！
-        var elected0 = engine.Agents[0];
-        elected0.VehicleId = null;
-        elected0.X = engine.Helipad.X + 2f;
-        elected0.Z = engine.Helipad.Z;
-        engine.ApplyAiActionDecision(elected0, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+        // 5. 由多位普通市民合力把油加满至 100% 并完成自检后：
+        //    KOL / 已解题功臣 / 持多条线索的关键专家即便亲赴停机坪也严禁登机，只有普通市民顺利登机！
+        var helpers = engine.Agents
+            .Where(a => a.Id != kol.Id && a.Id != contributor.Id && a.Id != keySpecialist.Id && a.Id != ordinary.Id && !EvacuationHelipad.CanInspectAircraft(a))
+            .Take(4)
+            .ToList();
+        Assert.Equal(4, helpers.Count);
+        foreach (var h in helpers)
         {
-            Mode = MoveMode.GotoLandmark, Landmark = "helipad"
-        });
-        engine.Step(0.2f, simHoursPerSec: 0.05f);
-        Assert.True(elected0.IsBoardedEvacAircraft);
-        Assert.False(unelected.IsBoardedEvacAircraft);
+            h.EquippedTool = null;
+            h.VehicleId = null;
+            h.SuppliesDays = 2.5f;
+            h.X = engine.Helipad.X + 2f;
+            h.Z = engine.Helipad.Z;
+            engine.ApplyAiActionDecision(h, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+            {
+                Mode = MoveMode.GotoLandmark, Landmark = "helipad"
+            });
+        }
+        foreach (var blocked in new[] { kol, contributor, keySpecialist })
+        {
+            blocked.VehicleId = null;
+            blocked.X = engine.Helipad.X - 2f;
+            blocked.Z = engine.Helipad.Z;
+            engine.ApplyAiActionDecision(blocked, ActionType.Evacuate, "helipad", new AutonomousMovePlan
+            {
+                Mode = MoveMode.GotoLandmark, Landmark = "helipad"
+            });
+        }
 
-        // 6. 进入起飞预热最后 <= 0.45h 紧迫时刻：剩余当选者仍未赶到 -> 在坪现场市民 #10 允许递补防空飞！
-        engine.Helipad.State = EvacAircraftState.WarmingUp;
-        engine.Helipad.WarmupElapsedHours = engine.Helipad.WarmupRequiredHours - 0.30f;
-        engine.Step(0.1f, simHoursPerSec: 0.02f);
-        Assert.True(unelected.IsBoardedEvacAircraft, "起飞预热最后 0.45h 应允许停机坪现场市民递补空座，避免浪费运力空飞");
+        engine.Step(0.2f, simHoursPerSec: 0.05f);
+        Assert.Equal(100f, engine.Helipad.FuelPercent);
+        Assert.True(engine.Helipad.IsInspected);
+        Assert.True(ordinary.IsBoardedEvacAircraft);
+        Assert.False(kol.IsBoardedEvacAircraft, "KOL 严禁乘坐直升机");
+        Assert.False(contributor.IsBoardedEvacAircraft, "已推进危机破解的关键功臣严禁乘坐直升机");
+        Assert.False(keySpecialist.IsBoardedEvacAircraft, "掌握多条线索的专业解题关键人物严禁乘坐直升机");
     }
 
-    private sealed class VoteSeatMockHandler : HttpMessageHandler
+    private sealed class HelipadBriefCaptureHandler : HttpMessageHandler
     {
-        private readonly int _nomineeNpcId;
         public string LastRequestBody { get; private set; } = string.Empty;
-
-        public VoteSeatMockHandler(int nomineeNpcId) => _nomineeNpcId = nomineeNpcId;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.Content != null)
                 LastRequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
 
-            string sse =
-                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"id\\\":0,\\\"monologue\\\":\\\"危机暂无解，投票推举年轻专家上直升机\\\",\\\"speech\\\":\\\"我把船票投给3号！\\\",\\\"chosenAction\\\":\\\"HelpOthers\\\",\\\"followKolId\\\":-1,\\\"voteHeliSeatNpcId\\\":" +
-                _nomineeNpcId +
-                ",\\\"sticker\\\":\\\"rally_speech\\\",\\\"movePlan\\\":{\\\"mode\\\":\\\"hold\\\",\\\"style\\\":\\\"road_orderly\\\",\\\"reason\\\":\\\"参与船票公决\\\"}}\"}}]}\n\n" +
+            const string sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"id\\\":0,\\\"monologue\\\":\\\"先去停机坪帮忙检修加油再抢座\\\",\\\"speech\\\":\\\"大家快去修直升机加油！\\\",\\\"chosenAction\\\":\\\"Evacuate\\\",\\\"followKolId\\\":-1,\\\"sticker\\\":\\\"car_go\\\",\\\"movePlan\\\":{\\\"mode\\\":\\\"goto_landmark\\\",\\\"landmark\\\":\\\"helipad\\\",\\\"style\\\":\\\"shortcut_offroad\\\",\\\"reason\\\":\\\"抢修加油抢座\\\"}}\"}}]}\n\n" +
                 "data: [DONE]\n\n";
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

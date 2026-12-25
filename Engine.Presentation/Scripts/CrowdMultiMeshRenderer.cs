@@ -223,7 +223,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		{
 			var npc = agents[i];
 			// 乘车、已登机待飞或已乘机离城的 NPC 均从地面步行渲染隐藏，避免穿模与起飞后滞留地面闪烁
-			if (npc.IsAlive && (npc.VehicleId != null || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
+			if (npc.IsAlive && (npc.VehicleId != null || npc.ShelteredInId.HasValue || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
 
 			var gene = genes[i];
 			float yaw = Mathf.Atan2(npc.HeadingX, npc.HeadingZ) + yawOffsetRad;
@@ -347,7 +347,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		for (int i = 0; i < count; i++)
 		{
 			var npc = agents[i];
-			if (npc.IsAlive && (npc.VehicleId != null || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
+			if (npc.IsAlive && (npc.VehicleId != null || npc.ShelteredInId.HasValue || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
 
 			var gene = genes[i];
 			float footY = WorldAndTrafficRenderer.SampleNpcFootY(npc, layout, navGrid);
