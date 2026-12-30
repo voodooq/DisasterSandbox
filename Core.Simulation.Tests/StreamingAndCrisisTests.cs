@@ -23,6 +23,8 @@ public sealed class StreamingAndCrisisTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method != HttpMethod.Post)
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
             string body = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : string.Empty;
             CapturedBodies.Add(body);
             return _responder(body);
@@ -208,35 +210,50 @@ public sealed class StreamingAndCrisisTests
         var h1 = engine.Agents[1];
         var h2 = engine.Agents[2];
         h0.EquippedTool = new CraftedTool { Name = "民用中立应答器", MobilityUtility = 0.8f };
+        h1.EquippedTool = new CraftedTool { Name = "频谱探测仪", BlastShielding = 0.6f };
+        h2.EquippedTool = new CraftedTool { Name = "备用电源箱", MobilityUtility = 0.6f };
         h0.IsKol = true;
         h0.FollowerCount = 3;
         h1.FollowingKolId = h0.Id;
         h2.FollowingKolId = h0.Id;
+        h0.X = 0f; h0.Z = 0f;
+        h1.X = 5f; h1.Z = 0f;
+        h2.X = 10f; h2.Z = 0f;
+        // 预先公开本局初始有效线索，满足每步 >40% 线索发掘前置门槛
+        foreach (var cl in plan.InitialClues)
+            if (!cl.IsNoise)
+                plan.TryAddPublicClue(cl.ClueText);
+        string[] distinctStepActions =
+        {
+            "核查异常源头数据与仪表读数",
+            "研制对症物理阻断与防护装备",
+            "统筹社区队伍开展协同封控部署",
+            "复核次生节点确保分流渠道畅通",
+            "完成多点联调验证并交付终局执行"
+        };
         for (int s = 0; s < plan.Steps.Count; s++)
         {
-            // 受单次进度上限(35%)、2.2h 硬核验冷却与实体工具/协作门槛约束，每步经 3 轮跨人接力验证推至 100%
-            engine.ApplyCrisisAttemptEvaluation(
-                h0,
-                $"初探第{s + 1}步关键协作",
-                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步初探推进", null, MatchedStepIndex: s + 1));
-            engine.Step(1.0f, simHoursPerSec: 2.5f);
-            engine.ApplyCrisisAttemptEvaluation(
-                h1,
-                $"复核第{s + 1}步关键协作",
-                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步复核推进", null, MatchedStepIndex: s + 1));
-            engine.Step(1.0f, simHoursPerSec: 2.5f);
-            bool done = engine.ApplyCrisisAttemptEvaluation(
-                h2,
-                $"完成第{s + 1}步关键协作",
-                new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步突破成功", null, MatchedStepIndex: s + 1));
+            // 具备线索、现场实体装备与跨人协作及 KOL 统一领队门槛：多人接力推进并触发最终物理部署倒计时
+            NPCAgent[] team = { h0, h1, h2, h0, h1 };
+            string stepAction = distinctStepActions[s % distinctStepActions.Length];
+            bool done = false;
+            for (int r = 0; r < team.Length && !done; r++)
+            {
+                done = engine.ApplyCrisisAttemptEvaluation(
+                    team[r],
+                    $"{stepAction}（接力环节{r + 1}）",
+                    new CrisisEvaluationResult(true, true, 100, $"第{s + 1}步推进{r + 1}", null, MatchedStepIndex: s + 1));
+            }
             Assert.True(done);
-            if (s < plan.Steps.Count - 1) engine.Step(1.0f, simHoursPerSec: 2.5f);
         }
 
-        // 最终步启动物理部署倒计时，推进模拟时间完成部署后宣告灾前化解大捷
+        // 最后一步方案敲定后必须进入真实物理部署倒计时，绝不 0 秒瞬间获胜！
         Assert.True(plan.FinalDeploymentActive);
-        for (int i = 0; i < 60 && !engine.IsCompleted; i++)
-            engine.Step(0.5f, simHoursPerSec: 0.25f);
+        Assert.Equal(SimulationEndState.Running, engine.EndState);
+
+        // 推进模拟时钟完成物理部署倒计时 -> 宣告灾前化解大捷！
+        for (int t = 0; t < 80 && !engine.IsCompleted; t++)
+            engine.Step(0.5f, simHoursPerSec: 0.4f);
 
         Assert.True(plan.IsFullySolved);
         Assert.Equal(SimulationEndState.DisasterAvertedVictory, engine.EndState);
@@ -244,7 +261,7 @@ public sealed class StreamingAndCrisisTests
 
         var report = engine.GenerateReport();
         Assert.Equal(SimulationEndState.DisasterAvertedVictory, report.EndState);
-        Assert.Equal(3, report.CrisisSolvedSteps);
+        Assert.Equal(plan.TotalStepCount, report.CrisisSolvedSteps);
         Assert.NotEmpty(report.CrisisSecretRevealLines);
     }
 

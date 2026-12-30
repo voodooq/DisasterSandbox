@@ -7,11 +7,14 @@ using Core.Simulation;
 using Core.Simulation.Agents;
 using Core.Simulation.Analytics;
 using Core.Simulation.BeliefSystem;
+using Core.Simulation.Broadcast;
 using Core.Simulation.Config;
 using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
+using Core.Simulation.Live;
 using Engine.Presentation.Camera;
 using Engine.Presentation.Crowd;
+using Engine.Presentation.Live;
 using Engine.Presentation.UI;
 using Engine.Presentation.World;
 using Godot;
@@ -29,7 +32,9 @@ public partial class MainSandboxController : Node3D
 	private GodCameraController _camera = null!;
 	private WorldAndTrafficRenderer _worldRenderer = null!;
 	private CrowdMultiMeshRenderer _crowdRenderer = null!;
+	private KaijuRenderer _kaijuRenderer = null!;
 	private SpeechBubblePool _bubblePool = null!;
+	private ThoughtBubblePool _thoughtBubblePool = null!;
 
 	private SimulationEngine _engine = null!;
 	private LLMScheduler _llmScheduler = null!;
@@ -73,6 +78,31 @@ public partial class MainSandboxController : Node3D
 	private NewsAlertEvent? _activeNews;
 	private float _newsTimerSec;
 
+	// 两侧抽屉与 P2 16:9 观演 HUD 双模切换（默认进入纯净观演模式，按 F2 无缝双向切换完整科研 UI）
+	private Control _researchHudRoot = null!;
+	private BroadcastHudController _broadcastHud = null!;
+	private readonly BroadcastEventBus _broadcastBus = new();
+	private readonly AutoDirector _autoDirector = new();
+	private readonly SubtitleQueue _subtitleQueue = new();
+	private List<BroadcastSuspectSlot> _broadcastSuspectSlots = new();
+	private bool _isBroadcastMode = true;
+	private float _broadcastClockSec;
+	private float _commentaryTimerSec = 2.0f;
+	private bool _commentaryInFlight;
+	private int _lastFocalSpeakerId = -1;
+	private float _directorDesiredYaw = 0.42f;
+	private float _directorDesiredPitch = MiniatureBattlefieldConfig.CameraPitchOverview;
+	private Vector3 _smoothedLeadOffset;
+	private float _occlusionRecheckAccum;
+	private float _celebrationOutroRemainSec;
+	private bool _victoryFinalized;
+	private bool _autoNextRoundEnabled = true;
+	private bool _autoNextOutroActive;
+	private float _autoNextRemainSec;
+	private const float AutoNextVictoryDurationSec = 12.0f;
+	private const float AutoNextDefeatDurationSec = 10.0f;
+	private const float PreloadHardTimeoutSec = 55.0f;
+
 	// 内嵌 HUD 控件引用（顶部通栏分组徽章 + 智能空态 KOL 榜 + 右侧卡片化分层透视）
 	private Label _lblTopDisaster = null!;
 	private Label _lblTopTimer = null!;
@@ -94,11 +124,45 @@ public partial class MainSandboxController : Node3D
 	private Label _lblNpcPanicVal = null!;
 	private RichTextLabel _rtNpcDetail = null!;
 	private OptionButton _optDisaster = null!;
+	private OptionButton _optIntensity = null!;
 	private OptionButton _optScale = null!;
+	private int? _customEnvPopulation;
+	private string _envDisasterTypeKey = string.Empty;
+	private bool _envDisasterTypeUsed;
 	private OptionButton _optMaxKols = null!;
+	private OptionButton _optSaboteurMode = null!;
+	private CheckBox _chkObserverRevealSaboteur = null!;
+	private VBoxContainer _saboteurRevealBox = null!;
+	private Label _lblSaboteurRevealHint = null!;
+	private const int MaxSaboteurUiSlots = 4;
+	private readonly Button[] _saboteurRevealButtons = new Button[MaxSaboteurUiSlots];
+	private readonly int[] _saboteurRevealNpcIds = new int[MaxSaboteurUiSlots];
+	private CheckBox _chkIdlePerformance = null!;
+	private bool _cloudCpuLiteMode;
 	private OptionButton _optLlmTrack = null!;
 	private OptionButton _optLlmRateLimit = null!;
+	private List<LlmPresetOption> _llmPresetOptions = new();
 	private bool _userSetRateLimitManually;
+
+	// 开局三阶段预热 Loading 遮罩层（自适应 A 方案：冻结模拟时钟，等待灾难 + 3步线索 + 首批核心 AI 灵魂觉醒后再正式开始）
+	private bool _isPreloading;
+	private int _preloadTargetAwakened;
+	private float _preloadElapsedSec;
+	private readonly List<string> _preloadRecentAwakenings = new(4);
+	private string _dataDir = string.Empty;
+	private RunTelemetryLogger? _telemetryLogger;
+	private readonly LivePkEngine _livePkEngine = new();
+	private LiveInteractionGateway? _liveGateway;
+	private float _liveStatePushAccum;
+	private ColorRect _loadingBackdrop = null!;
+	private Label _lblLoadingTitle = null!;
+	private Label _lblLoadingEngine = null!;
+	private Label _lblLoadingSteps = null!;
+	private ProgressBar _barLoadingProgress = null!;
+	private Label _lblLoadingPercent = null!;
+	private Label _lblLoadingLive = null!;
+	private Button _btnSkipLoading = null!;
+	private Button _btnLoadingSwitchMock = null!;
 	private float _uiScaleFactor = 1.0f;
 	private Button _btnPause = null!;
 	private Button _btnSpeed = null!;
@@ -143,17 +207,33 @@ public partial class MainSandboxController : Node3D
 
 	public override void _Ready()
 	{
+		ApplyStartupFullscreen();
 		_camera = GetNode<GodCameraController>("GodCamera");
 		_worldRenderer = GetNode<WorldAndTrafficRenderer>("WorldAndTraffic");
 		_crowdRenderer = GetNode<CrowdMultiMeshRenderer>("CrowdRenderer");
 		_camera.OnGroundClicked += HandleGroundClick;
-		_camera.OnManualPanStarted += () => _followSelectedNpc = false;
+		_camera.OnManualPanStarted += () =>
+		{
+			_followSelectedNpc = false;
+			_autoDirector.NotifyManualPanStarted();
+		};
 
-		EnableAtmosphericGlow();
+		_cloudCpuLiteMode = DetectCloudCpuLiteArg();
+		if (_cloudCpuLiteMode)
+		{
+			ApplyCloudCpuLiteRenderSettings();
+			_crowdRenderer.ApplyCloudCpuLiteMode();
+			GD.Print("[MainSandboxController] 已启用 --cloud-cpu-lite 纯 CPU 轻量渲染模式（关闭 MSAA/阴影/Glow/SSAO，保留地貌配色与 26° 构图）");
+		}
+		else
+		{
+			EnableAtmosphericGlow();
+		}
 		_worldRenderer.BindSceneAtmosphere(
 			GetNodeOrNull<WorldEnvironment>("WorldEnvironment"),
 			GetNodeOrNull<DirectionalLight3D>("SunLight"),
-			_camera);
+			_camera,
+			_cloudCpuLiteMode);
 
 		// 跨局持久化「城市抗灾资料馆」与「幸存者代际传承仓库」：
 		// - Windows 独立发布版存放在 exe 同级目录（绿色便携）；
@@ -162,6 +242,10 @@ public partial class MainSandboxController : Node3D
 		string dataDir = OS.HasFeature("standalone")
 			? (OS.HasFeature("macos") ? OS.GetUserDataDir() : OS.GetExecutablePath().GetBaseDir())
 			: ProjectSettings.GlobalizePath("res://..");
+		_dataDir = dataDir;
+		_kaijuRenderer = new KaijuRenderer { Name = "KaijuRenderer" };
+		AddChild(_kaijuRenderer);
+		_kaijuRenderer.Initialize(_dataDir, _cloudCpuLiteMode);
 		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
 		_relicBank = CivilizationRelicBank.LoadOrCreate(System.IO.Path.Combine(dataDir, "CivilizationRelicBank.json"));
 		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
@@ -174,8 +258,16 @@ public partial class MainSandboxController : Node3D
 
 		double initIntervalSec = 0.0;
 		string? envInterval = System.Environment.GetEnvironmentVariable("LLM_MIN_INTERVAL_SEC");
+		string? envLiveInterval = System.Environment.GetEnvironmentVariable("LLM_LIVE_THOUGHT_INTERVAL_SEC");
 		if (!string.IsNullOrWhiteSpace(envInterval) && double.TryParse(envInterval.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedIntv))
 			initIntervalSec = Math.Clamp(parsedIntv, 0.0, 60.0);
+		else if (!string.IsNullOrWhiteSpace(envLiveInterval) && double.TryParse(envLiveInterval.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedLiveIntv))
+			initIntervalSec = Math.Clamp(parsedLiveIntv, 0.0, 60.0);
+
+		double resolvedLiveIntervalSec = LlmRuntimeOptionResolver.ResolveLiveThoughtIntervalSeconds(
+			isLiveMode: true,
+			isCloudMode: true,
+			envOverride: envLiveInterval ?? envInterval);
 
 		_llmScheduler = new LLMScheduler(gateOptions: new TriggerGateOptions
 		{
@@ -193,14 +285,58 @@ public partial class MainSandboxController : Node3D
 			EnableVision = false,
 			UseStreamingSingleMode = true,
 			AutoGenerateCrisisPlan = true,
-			RequirePeerConsensusForKol = true
+			RequirePeerConsensusForKol = true,
+			LiveThoughtIntervalSec = resolvedLiveIntervalSec
 		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
 		_llmScheduler.OnDynamicDisasterInstalled += HandleDynamicDisasterInstalled;
 
 		BuildOverlayHud();
-		StartNewSimulation(GetSelectedPureAiPopulation(), disasterIdx: 0);
+
+		// P3 启动本地 HTTP 互动网关（127.0.0.1:18765，支持 /panel 直接打开 LiveTestPanel.html）
+		string rulesPath = System.IO.Path.Combine(_dataDir, "live_pk_rules.json");
+		_livePkEngine.ReloadRules(rulesPath);
+		string panelPath = System.IO.Path.Combine(_dataDir, "LiveTestPanel.html");
+		_liveGateway = new LiveInteractionGateway(panelPath);
+		_liveGateway.Start();
+		_autoNextRoundEnabled = ResolveAutoNextRoundFromEnv();
+
+		StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster?.Selected ?? 0);
+	}
+
+	/// <summary>
+	/// 检测启动参数是否包含 --cloud-cpu-lite（2核4G 无 GPU Linux 云端极简渲染开关）
+	/// </summary>
+	private static bool DetectCloudCpuLiteArg()
+	{
+		foreach (string arg in OS.GetCmdlineArgs())
+			if (string.Equals(arg.Trim(), "--cloud-cpu-lite", StringComparison.OrdinalIgnoreCase))
+				return true;
+		foreach (string arg in OS.GetCmdlineUserArgs())
+			if (string.Equals(arg.Trim(), "--cloud-cpu-lite", StringComparison.OrdinalIgnoreCase))
+				return true;
+		string? envLite = System.Environment.GetEnvironmentVariable("CLOUD_CPU_LITE");
+		return !string.IsNullOrWhiteSpace(envLite) && (envLite.Trim() == "1" || envLite.Trim().Equals("true", StringComparison.OrdinalIgnoreCase));
+	}
+
+	private void ApplyCloudCpuLiteRenderSettings()
+	{
+		var vp = GetViewport();
+		if (vp != null)
+		{
+			vp.Msaa3D = Viewport.Msaa.Disabled;
+			vp.ScreenSpaceAA = Viewport.ScreenSpaceAAEnum.Disabled;
+		}
+		var worldEnv = GetNodeOrNull<WorldEnvironment>("WorldEnvironment");
+		if (worldEnv?.Environment != null)
+		{
+			worldEnv.Environment.GlowEnabled = false;
+			worldEnv.Environment.SsaoEnabled = false;
+		}
+		var sunLight = GetNodeOrNull<DirectionalLight3D>("SunLight");
+		if (sunLight != null)
+			sunLight.ShadowEnabled = false;
 	}
 
 	/// <summary>
@@ -211,102 +347,345 @@ public partial class MainSandboxController : Node3D
 		var worldEnv = GetNodeOrNull<WorldEnvironment>("WorldEnvironment");
 		if (worldEnv?.Environment == null) return;
 		var env = worldEnv.Environment;
+		env.TonemapMode = Godot.Environment.ToneMapper.Aces;
 		env.GlowEnabled = true;
-		env.GlowIntensity = 0.75f;
-		env.GlowStrength = 0.90f;
-		env.GlowBloom = 0.18f;
-		env.GlowHdrThreshold = 1.05f;
+		env.GlowIntensity = 0.72f;
+		env.GlowStrength = 0.92f;
+		env.GlowBloom = 0.22f;
+		env.GlowHdrThreshold = MiniatureBattlefieldConfig.BloomHdrThreshold;
 		env.GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Additive;
+		env.SsaoEnabled = true;
+		env.SsaoRadius = MiniatureBattlefieldConfig.SsaoRadius;
+		env.SsaoIntensity = MiniatureBattlefieldConfig.SsaoIntensity;
 	}
 
 	public override void _ExitTree()
 	{
+		FinalizeTelemetryRun(manualAbort: _engine != null && !_engine.IsCompleted);
+		_liveGateway?.Dispose();
 		_llmScheduler?.Dispose();
 	}
 
 	public override void _Input(InputEvent @event)
 	{
-		// 危机/演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
-		if (@event is InputEventKey key && key.Pressed && !key.Echo && key.Keycode == Key.Escape)
+		if (@event is InputEventKey key && key.Pressed && !key.Echo)
 		{
-			if (_crisisBackdrop != null && _crisisBackdrop.Visible)
+			// F11 或 Alt+Enter：全屏 ↔ 窗口模式切换（默认启动即真全屏，无顶部标题栏与 Windows 任务栏）
+			if (key.Keycode == Key.F11 || (key.Keycode == Key.Enter && key.AltPressed))
 			{
-				_crisisBackdrop.Visible = false;
+				ToggleWindowFullscreen();
 				GetViewport().SetInputAsHandled();
 				return;
 			}
-			if (_evolutionBackdrop != null && _evolutionBackdrop.Visible)
+
+			// F2：16:9 纯净观演模式 ↔ 完整科研 UI 无缝双向切换
+			if (key.Keycode == Key.F2)
 			{
-				_evolutionBackdrop.Visible = false;
+				ToggleBroadcastMode();
 				GetViewport().SetInputAsHandled();
 				return;
 			}
-			if (_libraryBackdrop != null && _libraryBackdrop.Visible)
+
+			// 危机/演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
+			if (key.Keycode == Key.Escape)
 			{
-				_libraryBackdrop.Visible = false;
-				GetViewport().SetInputAsHandled();
-				return;
-			}
-			if (_endgameBackdrop != null && _endgameBackdrop.Visible)
-			{
-				_endgameBackdrop.Visible = false;
-				GetViewport().SetInputAsHandled();
+				if (_crisisBackdrop != null && _crisisBackdrop.Visible)
+				{
+					_crisisBackdrop.Visible = false;
+					GetViewport().SetInputAsHandled();
+					return;
+				}
+				if (_evolutionBackdrop != null && _evolutionBackdrop.Visible)
+				{
+					_evolutionBackdrop.Visible = false;
+					GetViewport().SetInputAsHandled();
+					return;
+				}
+				if (_libraryBackdrop != null && _libraryBackdrop.Visible)
+				{
+					_libraryBackdrop.Visible = false;
+					GetViewport().SetInputAsHandled();
+					return;
+				}
+				if (_endgameBackdrop != null && _endgameBackdrop.Visible)
+				{
+					_endgameBackdrop.Visible = false;
+					GetViewport().SetInputAsHandled();
+				}
 			}
 		}
+	}
+
+	private static void ApplyStartupFullscreen()
+	{
+		// 默认强制无边框真全屏（彻底覆盖顶部标题栏与底部 Windows 任务栏）；仅显式设 WINDOW_FULLSCREEN=0 时保留窗口化调试
+		string? raw = System.Environment.GetEnvironmentVariable("WINDOW_FULLSCREEN");
+		if (!string.IsNullOrWhiteSpace(raw) && raw.Trim().ToLowerInvariant() is "0" or "false" or "no" or "off")
+			return;
+
+		try
+		{
+			DisplayServer.WindowSetFlag(DisplayServer.WindowFlags.Borderless, true);
+			DisplayServer.WindowSetMode(DisplayServer.WindowMode.Fullscreen);
+			// 若处于多屏或系统缩放环境，确保窗口矩形完整贴满主屏幕像素
+			int screen = DisplayServer.WindowGetCurrentScreen();
+			var rect = DisplayServer.ScreenGetSize(screen);
+			var pos = DisplayServer.ScreenGetPosition(screen);
+			if (rect.X > 0 && rect.Y > 0 && DisplayServer.WindowGetMode() == DisplayServer.WindowMode.Windowed)
+			{
+				DisplayServer.WindowSetPosition(pos);
+				DisplayServer.WindowSetSize(rect);
+			}
+		}
+		catch (Exception ex)
+		{
+			GD.PushWarning($"[MainSandboxController] 设置全屏模式失败：{ex.Message}");
+		}
+	}
+
+	private static void ToggleWindowFullscreen()
+	{
+		try
+		{
+			bool isFull = DisplayServer.WindowGetMode() is DisplayServer.WindowMode.Fullscreen or DisplayServer.WindowMode.ExclusiveFullscreen;
+			if (isFull)
+			{
+				DisplayServer.WindowSetMode(DisplayServer.WindowMode.Windowed);
+				DisplayServer.WindowSetFlag(DisplayServer.WindowFlags.Borderless, false);
+				DisplayServer.WindowSetSize(new Vector2I(1440, 810));
+			}
+			else
+			{
+				DisplayServer.WindowSetFlag(DisplayServer.WindowFlags.Borderless, true);
+				DisplayServer.WindowSetMode(DisplayServer.WindowMode.Fullscreen);
+			}
+		}
+		catch (Exception ex)
+		{
+			GD.PushWarning($"[MainSandboxController] 切换全屏模式失败：{ex.Message}");
+		}
+	}
+
+	private void ToggleBroadcastMode()
+	{
+		_isBroadcastMode = !_isBroadcastMode;
+		ApplyBroadcastModeVisibility();
+		RefreshHudText();
+	}
+
+	private void ApplyBroadcastModeVisibility()
+	{
+		if (_researchHudRoot != null)
+			_researchHudRoot.Visible = !_isBroadcastMode;
+		if (_broadcastHud != null)
+			_broadcastHud.Visible = _isBroadcastMode && !_isPreloading;
+		if (_bubblePool != null)
+			_bubblePool.Visible = !_isBroadcastMode;
+		if (_thoughtBubblePool != null)
+			_thoughtBubblePool.Visible = _isBroadcastMode && !_isPreloading;
 	}
 
 	public override void _Process(double delta)
 	{
 		float dt = Mathf.Min((float)delta, 0.05f);
 
+		// 开局三阶段预热阶段：冻结模拟时钟（T-28.0h 不扣倒计时、不耗口粮），只全速推进 LLM 生成灾难、3步线索与首批核心 AI 觉醒！
+		if (_isPreloading)
+		{
+			_preloadElapsedSec += dt;
+			if (!_engine.IsCompleted)
+				_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
+
+			DrainWorldFeedToChatPlaza();
+			UpdatePreloadOverlay(dt);
+
+			_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, 0f, _engine.Layout, _engine.NavGrid);
+			_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt);
+			_camera.StepShake(dt);
+			_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
+
+			_uiRefreshAccum += dt;
+			if (_uiRefreshAccum >= 0.25f)
+			{
+				_uiRefreshAccum = 0f;
+				RefreshHudText();
+			}
+			return;
+		}
+
+		float renderAlpha = 1f;
+		const float fixedStep = 1f / 20f;
 		if (!_paused && !_engine.IsCompleted)
 		{
-			// 纯 AI 真实大模型模式下采用 32s=1h 的舒缓时钟（绝不加任何脚本托管），
-			// 且灾前若尚有未觉醒灵魂、或仍有高优情报/二次综合推演排队积压，柔和放缓步进至 0.55x，确保全城 50 人在灾前既能完成觉醒又能二次研判线索与推举！
+			// 认知配额双轨时钟 + 3D 柔和移动不冻帧：
+			// - 灾前启用 UseThoughtQuotaClock：倒计时/代谢/施工/预热严格跟随完成的 AI 主思考配额 Δh，线上与本地总思考次数严格相等；
+			// - 等待本地慢模型期间绝不冻住 3D 画面，仅按近期平均耗时柔和调速移动（本地 0.35x~0.85x，线上 1.0x）；
+			// - 灾爆后（T <= 0）自动切回真实物理时钟主导。
 			bool realPureAi = _engine.Config.PureAiMode && _llmScheduler.Mode != LLMRunMode.DemoMock;
-			float hoursPerSec = realPureAi ? SimulationEngine.PureAiSimHoursPerSec : SimulationEngine.DefaultSimHoursPerSec;
-			float paceScale = 1.0f;
-			if (realPureAi && _engine.RemainingCountdownHours > 0f && _llmScheduler.Gate.InFlightCount > 0)
+			_engine.UseThoughtQuotaClock = realPureAi;
+
+			double observedLatencySec = _llmScheduler.Client.LastLatencyMs > 100.0
+				? _llmScheduler.Client.LastLatencyMs / 1000.0
+				: 0.0;
+			float visualMoveScale = realPureAi && _engine.RemainingCountdownHours > 0f
+				? LlmRuntimeOptionResolver.ComputePreDisasterVisualMoveScale(_llmScheduler.Mode, observedLatencySec)
+				: 1.0f;
+			// 灾爆后（T <= 0）自动将倍速柔和钳制回 1x 并采用稳定物理时钟（1.0–1.5 模拟小时/现实分钟），
+			// 绝不因灾前误开 12x 或高速云端 API 导致 13 秒狂飙 4.08h 闪电团灭！
+			bool inPostDisaster = _engine.RemainingCountdownHours <= 0f;
+			if (inPostDisaster && _speedMultiplier > 1.0f)
 			{
-				bool needGentlePace = _llmScheduler.Gate.PendingCount >= 2;
-				if (!needGentlePace)
-				{
-					var agents = _engine.Agents;
-					for (int i = 0; i < agents.Count; i++)
-					{
-						if (agents[i].IsAlive && (agents[i].AiDecisionCount == 0 || (agents[i].KnownClues.Count >= 2 && agents[i].KnownClues.Count - agents[i].LastThoughtClueCount >= 2)))
-						{
-							needGentlePace = true;
-							break;
-						}
-					}
-				}
-				if (needGentlePace) paceScale = 0.55f;
+				_speedMultiplier = 1.0f;
+				if (_btnSpeed != null) _btnSpeed.Text = "1x";
 			}
 
-			_simAccum += dt * _speedMultiplier * paceScale;
-			const float fixedStep = 1f / 20f;
+			float hoursPerSec;
+			if (inPostDisaster)
+			{
+				hoursPerSec = LlmRuntimeOptionResolver.ComputePostDisasterSimHoursPerSec();
+			}
+			else if (realPureAi)
+			{
+				hoursPerSec = LlmRuntimeOptionResolver.ComputeAdaptiveSimHoursPerSec(
+					_llmScheduler.Mode,
+					observedLatencySec,
+					_llmScheduler.Gate.MinRequestIntervalSeconds,
+					_engine.Agents.Count,
+					hasPendingAwakening: false);
+			}
+			else
+			{
+				hoursPerSec = SimulationEngine.DefaultSimHoursPerSec;
+			}
+
+			float effectiveSpeedMul = inPostDisaster ? MathF.Min(_speedMultiplier, 1.0f) : _speedMultiplier;
+			_simAccum += dt * effectiveSpeedMul * visualMoveScale;
 			int maxSubSteps = 24;
 			while (_simAccum >= fixedStep && maxSubSteps-- > 0 && !_engine.IsCompleted)
 			{
+				// 步进前记录上一物理帧位置快照，供渲染帧做满帧率（60/120/144Hz）线性插值，彻底消除 20Hz 车辆抖动！
+				_worldRenderer.CapturePrevVisualSnapshot(_engine);
+				_crowdRenderer.CapturePrevVisualSnapshot(_engine.Agents);
 				_engine.Step(fixedStep, simHoursPerSec: hoursPerSec);
 				_simAccum -= fixedStep;
 			}
+			renderAlpha = Mathf.Clamp(_simAccum / fixedStep, 0f, 1f);
 		}
 
-		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯 + 底部广场实时死讯与争斗事件
+		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯 + 底部广场实时死讯与争斗事件 + 线索突破/大捷庆典演出事件 + 怪兽广播事件 + 全灾种登场演出
 		UpdateNewsBanner(dt);
 		DrainWorldFeedToChatPlaza();
+		DrainCelebrationEvents();
+		DrainKaijuBroadcastEvents();
+		ProcessDisasterOnsetCinematics(dt);
+		_broadcastHud?.TickMilestoneOverlay(dt);
 
-		// 检测到终局状态（全员覆灭灾难获胜 / 时间走完人类幸存）：自动弹出终局总结画面
+		// 检测到终局状态：
+		// - 观演直播模式（且 AUTO_NEXT_ROUND=1，默认开启）：全结局（胜利/失败/全灭）一律走动态落幕演出，
+		//   期间停止全部 LLM 调用（零额外 Token 浪费），倒计时结束自动无缝开启并加载下一场灾难！
+		// - F2 科研模式（或 AUTO_NEXT_ROUND=0）：保留原有静态总结大屏方便人工复盘。
 		if (_engine.IsCompleted && !_endgameShown)
 		{
-			_endgameShown = true;
-			_paused = true;
-			_btnPause.Text = "▶ 继续";
-			_btnShowEndgame.Visible = true;
-			RefreshHudText();
-			OpenEndgameSummary();
+			bool isVictory = _engine.EndState == SimulationEndState.DisasterAvertedVictory;
+			if (_isBroadcastMode && _autoNextRoundEnabled)
+			{
+				if (!_autoNextOutroActive)
+				{
+					_autoNextOutroActive = true;
+					_victoryFinalized = true;
+					_autoNextRemainSec = isVictory ? AutoNextVictoryDurationSec : AutoNextDefeatDurationSec;
+					_btnShowEndgame.Visible = true;
+					FinalizeTelemetryRun(manualAbort: false);
+					RefreshHudText();
+
+					int sabCount = _engine.Agents.Count(a => a.IsSaboteur);
+					int sabExpelled = _engine.Agents.Count(a => a.IsSaboteur && a.IsExposedOrExpelled);
+					int survivors = _engine.AliveCount;
+					int totalPop = _engine.Agents.Count;
+					float ratePct = totalPop > 0 ? survivors * 100f / totalPop : 0f;
+					string sabBrief = sabCount > 0
+						? $"内奸{sabCount}人(逐{sabExpelled})"
+						: "纯净局";
+					string kicker = isVictory
+						? $"VICTORY · 奇迹化解（第{_engine.GenerationNumber}轮）"
+						: $"ROUND OVER · 灾变落幕（第{_engine.GenerationNumber}轮）";
+					string headline = isVictory
+						? $"《{_activeDisasterTitle}》已被全城化解！"
+						: (survivors > 0
+							? $"《{_activeDisasterTitle}》结束 · {survivors}/{totalPop} 人幸存"
+							: $"《{_activeDisasterTitle}》吞没全城 · 0/{totalPop} 人幸存");
+					string summary = $"存活率 {ratePct:F0}% · {sabBrief}";
+					_broadcastHud?.ShowFinaleAutoNextOverlay(isVictory, kicker, headline, summary, _autoNextRemainSec);
+				}
+
+				_autoNextRemainSec -= dt;
+				_broadcastHud?.UpdateFinaleCountdownText(_autoNextRemainSec);
+
+				// 动态终局镜头：胜利聚焦广场欢庆烟花，失败慢拉全景缓缓环顾废墟与余烬
+				var ctr = _engine.Layout.CenterSquarePoint;
+				float gy = _engine.Layout.SampleTerrainHeight(ctr.X, ctr.Z);
+				float finaleZoom = isVictory
+					? MiniatureBattlefieldConfig.OverviewZoomMeters * 0.78f
+					: MiniatureBattlefieldConfig.OverviewZoomMeters * 0.98f;
+				float finaleYaw = _camera.Yaw + dt * (isVictory ? 0.08f : 0.055f);
+				_camera.SmoothApproachCinematic(
+					new Vector3(ctr.X, gy + 4f, ctr.Z),
+					finaleZoom,
+					MiniatureBattlefieldConfig.CameraPitchOverview,
+					finaleYaw,
+					dt,
+					focusSmoothTime: 1.0f,
+					zoomSmoothTime: 1.4f,
+					angleSmoothTime: 0.9f);
+
+				if (_autoNextRemainSec <= 0f)
+				{
+					// 全自动进入下一场灾难并自动触发预热开跑（24h 无人值守闭环）
+					StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
+					return;
+				}
+			}
+			else if (isVictory)
+			{
+				if (!_victoryFinalized)
+				{
+					_victoryFinalized = true;
+					_celebrationOutroRemainSec = 7.5f;
+					_btnShowEndgame.Visible = true;
+					FinalizeTelemetryRun(manualAbort: false);
+					RefreshHudText();
+				}
+				_celebrationOutroRemainSec -= dt;
+				var ctr = _engine.Layout.CenterSquarePoint;
+				float gy = _engine.Layout.SampleTerrainHeight(ctr.X, ctr.Z);
+				_camera.SmoothApproachCinematic(
+					new Vector3(ctr.X, gy + 4f, ctr.Z),
+					MiniatureBattlefieldConfig.OverviewZoomMeters * 0.78f,
+					MiniatureBattlefieldConfig.CameraPitchOverview,
+					_camera.Yaw,
+					dt,
+					focusSmoothTime: 0.9f,
+					zoomSmoothTime: 1.2f,
+					angleSmoothTime: 0.8f);
+				if (_celebrationOutroRemainSec <= 0f)
+				{
+					_endgameShown = true;
+					_paused = true;
+					_btnPause.Text = "▶ 继续";
+					RefreshHudText();
+					OpenEndgameSummary();
+				}
+			}
+			else
+			{
+				_endgameShown = true;
+				_paused = true;
+				_btnPause.Text = "▶ 继续";
+				_btnShowEndgame.Visible = true;
+				FinalizeTelemetryRun(manualAbort: false);
+				RefreshHudText();
+				OpenEndgameSummary();
+			}
 		}
 
 		// 异步 LLM 单人真流式调度每帧非阻塞推进（纯文本高速流式，不截取玩家视口画面浪费显存）
@@ -315,11 +694,20 @@ public partial class MainSandboxController : Node3D
 			_llmScheduler.Tick(_engine, _activeDisasterTitle, dt);
 		}
 
-		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid);
-		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt);
-		UpdateCameraFollow(dt);
+		// 严格同帧顺序：先按同一 renderAlpha 更新导播与跟随相机，再同步渲染人车/光环/名牌（零 1 帧相位差抖动！）
+		UpdateBroadcastDirectorAndHud(dt, renderAlpha);
+		if (!_isBroadcastMode || _autoDirector.IsYieldedToManual)
+			UpdateCameraFollow(dt, renderAlpha);
 		_camera.StepShake(dt);
-		_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
+
+		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid, renderAlpha);
+		bool showReveal = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
+		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt, revealSaboteurs: showReveal, renderAlpha: renderAlpha, showFocusNpcBadge: !_isBroadcastMode);
+		_kaijuRenderer?.Sync(_engine, _paused ? 0f : dt * _speedMultiplier);
+		if (!_isBroadcastMode)
+			_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
+		else if (_thoughtBubblePool != null)
+			_thoughtBubblePool.UpdateThoughts(_camera, _engine, dt, _selectedNpcId);
 
 		_uiRefreshAccum += dt;
 		if (_uiRefreshAccum >= 0.2f)
@@ -330,9 +718,374 @@ public partial class MainSandboxController : Node3D
 	}
 
 	/// <summary>
-	/// 镜头平滑跟拍锁定目标（步行与乘车高速行驶均丝滑跟踪，同时保持右键旋转与滚轮缩放自由）
+	/// P2 广播级事件队列、26° 长焦自动导播、大字幕与 25s 零扣时解说调度
 	/// </summary>
-	private void UpdateCameraFollow(float dt)
+	private void UpdateBroadcastDirectorAndHud(float dt, float renderAlpha)
+	{
+		if (_engine == null || _broadcastHud == null) return;
+		if (_isPreloading)
+		{
+			_broadcastHud.Visible = false;
+			return;
+		}
+		_broadcastHud.Visible = _isBroadcastMode;
+
+		_broadcastClockSec += dt;
+		_subtitleQueue.Tick(dt);
+
+		// 0. P3 安全消费 127.0.0.1:18765 本地 HTTP 互动网关入队指令 + 推进 60s 拔河/12s 神迹对冲
+		ProcessLiveGatewayAndPkTick(dt);
+
+		// 1. 按每秒最多 1 条从分级事件总线出队写入左中 Killfeed（S/A 级触发强制高光切镜）
+		if (_broadcastBus.TryDequeueNext(_broadcastClockSec, out var nextEvt))
+		{
+			_broadcastHud.PushKillfeedEvent(nextEvt);
+			if (nextEvt.ForceCameraCut && _isBroadcastMode)
+				_autoDirector.TriggerPriorityEventShot(nextEvt);
+		}
+
+		// 2. 自动导播推进（仅纯净观演模式且未手动接管、未进入终局动态落幕演出时启用）
+		if (_isBroadcastMode && !_paused && !_engine.IsCompleted && !_autoNextOutroActive)
+		{
+			bool switchedShot = _autoDirector.Tick(_engine, dt, _lastFocalSpeakerId, out var newShot) && newShot != null;
+			if (switchedShot && newShot != null)
+			{
+				if (newShot.TargetNpcId >= 0 && newShot.TargetNpcId < _engine.Agents.Count)
+					_selectedNpcId = newShot.TargetNpcId;
+
+				float sx = newShot.TargetX;
+				float sz = newShot.TargetZ;
+				float sy;
+				if (newShot.TargetNpcId >= 0 && newShot.TargetNpcId < _engine.Agents.Count)
+				{
+					var (ix, iz, fy, _) = _worldRenderer.SampleInterpolatedFocusTarget(_engine, newShot.TargetNpcId, renderAlpha);
+					sx = ix; sz = iz; sy = fy;
+				}
+				else
+				{
+					sy = _engine.Layout.SampleTerrainHeight(sx, sz);
+				}
+
+				float checkZoom = newShot.EndZoomDistanceMeters > 1f ? newShot.EndZoomDistanceMeters : newShot.ZoomDistanceMeters;
+				var (clearYaw, clearPitch, _) = AutoDirector.ComputeOptimalClearView(
+					_engine.Layout, sx, sz, sy, _camera.Yaw, checkZoom, newShot.PitchRad);
+				_directorDesiredYaw = clearYaw;
+				_directorDesiredPitch = clearPitch;
+				_occlusionRecheckAccum = 0f;
+			}
+
+			var curShot = _autoDirector.CurrentShot;
+			if (curShot != null && !_autoDirector.IsYieldedToManual)
+			{
+				Vector3 targetPos;
+				bool isTrackingMovingNpc = false;
+				if (curShot.TargetNpcId >= 0 && curShot.TargetNpcId < _engine.Agents.Count)
+				{
+					var npc = _engine.Agents[curShot.TargetNpcId];
+					var (ix, iz, fy, inVeh) = _worldRenderer.SampleInterpolatedFocusTarget(_engine, curShot.TargetNpcId, renderAlpha);
+					float ox = inVeh ? 0f : npc.VisualOffsetX;
+					float oz = inVeh ? 0f : npc.VisualOffsetZ;
+
+					// 电影感前导视线构图（Lead Room）：按移动速度微幅提前 0~3.2m，主角自然落在画面黄金后三分之一
+					Vector3 desiredLead = Vector3.Zero;
+					float speedSq = npc.VelX * npc.VelX + npc.VelZ * npc.VelZ;
+					if (speedSq > 0.25f)
+					{
+						float speed = MathF.Sqrt(speedSq);
+						float leadAmt = Math.Clamp(speed * 0.45f, 0.8f, MiniatureBattlefieldConfig.SoloPortraitLeadRoomMaxMeters);
+						desiredLead = new Vector3((npc.VelX / speed) * leadAmt, 0f, (npc.VelZ / speed) * leadAmt);
+					}
+					_smoothedLeadOffset = _smoothedLeadOffset.Lerp(desiredLead, 1f - Mathf.Exp(-3.0f * dt));
+					targetPos = new Vector3(ix + ox, fy + 1.0f, iz + oz) + _smoothedLeadOffset;
+					isTrackingMovingNpc = true;
+				}
+				else
+				{
+					_smoothedLeadOffset = _smoothedLeadOffset.Lerp(Vector3.Zero, 1f - Mathf.Exp(-4.0f * dt));
+					float gy = _engine.Layout.SampleTerrainHeight(curShot.TargetX, curShot.TargetZ);
+					targetPos = new Vector3(curShot.TargetX, gy + 0.8f, curShot.TargetZ);
+				}
+
+				// 电影滑轨推轨（Ease-In-Out Dolly）+ 摇臂俯仰压低落位（零无意义持续旋转防止眼晕）
+				float p = _autoDirector.ShotProgressRatio;
+				float smoothP = p * p * (3f - 2f * p);
+				float targetZoom = curShot.EndZoomDistanceMeters > 1f
+					? Mathf.Lerp(curShot.ZoomDistanceMeters, curShot.EndZoomDistanceMeters, smoothP)
+					: curShot.ZoomDistanceMeters;
+				float basePitchNow = curShot.EndPitchRad > 0.05f
+					? Mathf.Lerp(curShot.PitchRad, curShot.EndPitchRad, smoothP)
+					: curShot.PitchRad;
+
+				// 仅在目标确实被建筑/穹顶遮挡时才顺滑转向最近无遮挡角，视野清晰时绝不乱转
+				_occlusionRecheckAccum += dt;
+				if (_occlusionRecheckAccum >= 0.35f)
+				{
+					_occlusionRecheckAccum = 0f;
+					float curOcc = AutoDirector.ComputeOcclusionScore(
+						_engine.Layout, targetPos.X, targetPos.Z, targetPos.Y - 1.0f,
+						_directorDesiredYaw, _directorDesiredPitch, targetZoom);
+					if (curOcc > 1.0f)
+					{
+						var (cYaw, cPitch, _) = AutoDirector.ComputeOptimalClearView(
+							_engine.Layout, targetPos.X, targetPos.Z, targetPos.Y - 1.0f,
+							_directorDesiredYaw, targetZoom, basePitchNow);
+						_directorDesiredYaw = cYaw;
+						_directorDesiredPitch = cPitch;
+					}
+					else
+					{
+						float clearAtBase = AutoDirector.ComputeOcclusionScore(
+							_engine.Layout, targetPos.X, targetPos.Z, targetPos.Y - 1.0f,
+							_directorDesiredYaw, basePitchNow, targetZoom);
+						if (clearAtBase <= 0.1f)
+							_directorDesiredPitch = basePitchNow;
+					}
+				}
+
+				// 二阶 SmoothDamp 电影阻尼运镜：切换飞抵柔顺大气，跟踪主角平稳贴合零抖动
+				_camera.SmoothApproachCinematic(
+					targetPos, targetZoom, _directorDesiredPitch, _directorDesiredYaw, dt,
+					focusSmoothTime: isTrackingMovingNpc ? 0.42f : 0.72f,
+					zoomSmoothTime: 0.95f,
+					angleSmoothTime: 0.75f);
+			}
+		}
+
+		// 3. 每 25s 发起零扣时 AI 赛事解说（Cloud 复用 CloudApiKeyRing；Local/Mock 静默降级为规则模板旁白）
+		if (!_paused && !_engine.IsCompleted)
+		{
+			_commentaryTimerSec -= dt;
+			if (_commentaryTimerSec <= 0f && !_commentaryInFlight)
+			{
+				_commentaryTimerSec = 25.0f;
+				TriggerBroadcastCommentary();
+			}
+		}
+
+		// 4. 组装 L0 观演快照并刷新黄金五区 HUD
+		var snapshot = BroadcastStateBuilder.BuildSnapshot(
+			_engine,
+			_activeDisasterTitle,
+			_broadcastSuspectSlots,
+			_broadcastHud.FlipPageIndex,
+			DateTimeOffset.Now);
+
+		string focusTitle = "全城沙盘巡游";
+		string focusMeta = "26° 长焦观演 · 实时演算";
+		if (_autoDirector.CurrentShot?.Kind == DirectorShotKind.HelipadFocus)
+		{
+			focusTitle = "城郊应急停机坪";
+			focusMeta = $"登机 {_engine.Helipad.BoardedNpcIds.Count}/{_engine.Helipad.Capacity} · 油量 {_engine.Helipad.FuelPercent:F0}%";
+		}
+		else if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count && _autoDirector.CurrentShot?.Kind != DirectorShotKind.OverviewBreath)
+		{
+			var sel = _engine.Agents[_selectedNpcId];
+			focusTitle = sel.IsKol ? $"★ {sel.Name} · 领袖" : $"{sel.Name} · {sel.Occupation}";
+			focusMeta = $"生命 {sel.Health * 100f:F0}% · 口粮 {sel.SuppliesDays:F1}天 · {(sel.IsAlive ? "存活" : "已遇难")}";
+		}
+
+		var liveHudSnap = _livePkEngine.BuildHudSnapshot() with
+		{
+			CamHelipadVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Helipad),
+			CamLeaderVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Leader),
+			CamSuspectVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Suspect)
+		};
+		_broadcastHud.Tick(dt, snapshot, _autoDirector.CurrentShot, _autoDirector.ShotProgressRatio, focusTitle, focusMeta, _subtitleQueue.ActiveSubtitle, _autoDirector.ManualYieldRemainingSec, liveHudSnap);
+		bool showSaboteurMaskNow = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
+		_broadcastHud.TickAvatars(_engine, _genes, _selectedNpcId, showSaboteurMaskNow, dt);
+	}
+
+	private void ProcessLiveGatewayAndPkTick(float dt)
+	{
+		if (_engine == null) return;
+
+		if (_liveGateway != null)
+		{
+			while (_liveGateway.TryDequeueCommand(out var env) && env != null)
+			{
+				if (!string.IsNullOrWhiteSpace(env.ControlAction))
+				{
+					ApplyLiveControlAction(env.ControlAction);
+					continue;
+				}
+
+				if (!string.IsNullOrWhiteSpace(env.GiftTier))
+				{
+					var side = string.Equals(env.GiftSide, "red", StringComparison.OrdinalIgnoreCase) ? LiveSide.Red : LiveSide.Blue;
+					var tier = env.GiftTier.Trim().ToLowerInvariant() switch
+					{
+						"medium" => LiveGiftTier.Medium,
+						"high" => LiveGiftTier.High,
+						"title" => LiveGiftTier.Title,
+						_ => LiveGiftTier.Small
+					};
+					var gRes = _livePkEngine.SubmitGift(_engine, env.ViewerId, env.Nickname, side, tier);
+					if (gRes.Accepted)
+					{
+						_telemetryLogger?.LogLiveGift(
+							_engine.ElapsedSimHours,
+							_engine.RemainingCountdownHours,
+							side.ToString(),
+							tier.ToString(),
+							gRes.Code,
+							LivePkEngine.SanitizeViewerNickname(env.Nickname, env.ViewerId),
+							gRes.TargetNpcId,
+							gRes.PublicMessage);
+						HandleLiveActionSideEffects(gRes);
+					}
+					continue;
+				}
+
+				if (!string.IsNullOrWhiteSpace(env.Cmd))
+				{
+					var cRes = _livePkEngine.SubmitFreeCommand(_engine, _autoDirector, _broadcastSuspectSlots, env.ViewerId, env.Nickname, env.Cmd);
+					if (cRes.Accepted)
+					{
+						if (cRes.Code is "cheer_blue" or "cheer_red" or "vote_cam" or "mystery_voted" or "mystery_changed")
+						{
+							_broadcastBus.Publish(new BroadcastEvent(
+								BroadcastEventTier.B_Milestone, 55, cRes.Code, cRes.PublicMessage, -1, 0f, 0f, false, _broadcastClockSec));
+						}
+					}
+				}
+			}
+		}
+
+		var pkEvents = _livePkEngine.Tick(_engine, dt);
+		for (int i = 0; i < pkEvents.Count; i++)
+			HandleLiveActionSideEffects(pkEvents[i]);
+
+		_liveStatePushAccum += dt;
+		if (_liveGateway != null && _liveStatePushAccum >= 0.45f)
+		{
+			_liveStatePushAccum = 0f;
+			var ls = _livePkEngine.BuildHudSnapshot();
+			string stateJson = System.Text.Json.JsonSerializer.Serialize(new
+			{
+				ok = true,
+				disaster = _activeDisasterTitle,
+				countdownHours = MathF.Round(_engine.RemainingCountdownHours, 1),
+				alive = _engine.AliveCount,
+				total = _engine.Agents.Count,
+				helipadFuel = MathF.Round(_engine.Helipad.FuelPercent, 1),
+				tugBlue = ls.TugBlueVotes,
+				tugRed = ls.TugRedVotes,
+				tugRemainSec = MathF.Ceiling(ls.TugRemainSec),
+				mysteryLocked = ls.MysteryLocked,
+				mysteryLockReason = ls.MysteryLockReason,
+				suspects = _broadcastSuspectSlots.Select((s, idx) => new
+				{
+					slot = s.SlotNumber,
+					name = s.DisplayName,
+					job = s.Occupation,
+					votes = idx < ls.MysterySlotVotes.Count ? ls.MysterySlotVotes[idx] : 0
+				}).ToArray(),
+				activeClash = ls.ActiveClash.ToString(),
+				activeClashBanner = ls.ActiveClashBanner,
+				activeClashRemainSec = MathF.Ceiling(ls.ActiveClashRemainSec),
+				skyEyeActive = ls.SkyEyeActive,
+				skyEyeRemainSec = MathF.Ceiling(ls.SkyEyeRemainSec),
+				sponsored = ls.SponsoredCount,
+				sponsoredBlue = ls.BlueSponsoredCount,
+				sponsoredRed = ls.RedSponsoredCount
+			});
+			_liveGateway.UpdateStateSnapshotJson(stateJson);
+		}
+	}
+
+	private void HandleLiveActionSideEffects(LiveActionResult res)
+	{
+		if (_engine == null) return;
+		var tier = (res.GiftTier == LiveGiftTier.High || res.Code is "thunder_hit" or "intercept_thunder" or "intercept_skyeye")
+			? BroadcastEventTier.A_Drama
+			: BroadcastEventTier.B_Milestone;
+
+		float wx = _engine.Helipad.X;
+		float wz = _engine.Helipad.Z;
+		if (res.TargetNpcId >= 0 && res.TargetNpcId < _engine.Agents.Count)
+		{
+			var target = _engine.Agents[res.TargetNpcId];
+			wx = target.X;
+			wz = target.Z;
+			if (res.TriggerP0ZeroCost)
+				_llmScheduler.EnqueueLiveSponsorP0Response(target.Id, res.PublicMessage);
+			if (res.CutCameraCloseup && _isBroadcastMode)
+				_selectedNpcId = target.Id;
+		}
+
+		_broadcastBus.Publish(new BroadcastEvent(
+			tier, tier == BroadcastEventTier.A_Drama ? 88 : 65, res.Code, res.PublicMessage,
+			res.TargetNpcId, wx, wz, res.CutCameraCloseup, _broadcastClockSec));
+	}
+
+	private void ApplyLiveControlAction(string action)
+	{
+		switch (action.Trim().ToLowerInvariant())
+		{
+			case "resume_director":
+				_autoDirector.ResumeImmediately();
+				break;
+			case "pause_director":
+				_autoDirector.NotifyManualPanStarted();
+				break;
+			case "overview":
+				if (_engine != null)
+				{
+					_autoDirector.NotifyManualPanStarted();
+					_camera.ResetView(_engine.Config.MapSizeMeters);
+				}
+				break;
+			case "restart_run":
+				StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
+				break;
+		}
+	}
+
+	private void TriggerBroadcastCommentary()
+	{
+		if (_engine == null || _broadcastHud == null) return;
+		var recentEvents = _broadcastBus.RecentHighEvents;
+		string fallbackLine = BroadcastStateBuilder.BuildRuleBasedNarration(_engine, recentEvents);
+
+		// 本地/Mock 模式零开销规则模板旁白（严格 0 扣时，不占用本地单槽 KV Prefix Cache！）
+		if (_llmScheduler.Mode != LLMRunMode.CloudApi)
+		{
+			_broadcastHud.SetNarration(fallbackLine);
+			return;
+		}
+
+		_commentaryInFlight = true;
+		var snap = BroadcastStateBuilder.BuildSnapshot(_engine, _activeDisasterTitle, _broadcastSuspectSlots, 0, DateTimeOffset.Now);
+		var eventLines = recentEvents.Take(3).Select(e => e.FormattedHeadline).ToList();
+		string l0Summary = $"{snap.DisasterTitle} | {snap.SituationLineZh}";
+
+		_ = System.Threading.Tasks.Task.Run(async () =>
+		{
+			try
+			{
+				string? line = await _llmScheduler.Client.GenerateBroadcastCommentaryAsync(
+					l0Summary, eventLines, bilingual: false, LLMTrack.CloudHighQuality);
+				Callable.From(() =>
+				{
+					_commentaryInFlight = false;
+					_broadcastHud?.SetNarration(!string.IsNullOrWhiteSpace(line) ? line : fallbackLine);
+				}).CallDeferred();
+			}
+			catch
+			{
+				Callable.From(() =>
+				{
+					_commentaryInFlight = false;
+					_broadcastHud?.SetNarration(fallbackLine);
+				}).CallDeferred();
+			}
+		});
+	}
+
+	/// <summary>
+	/// 镜头平滑跟拍锁定目标（同帧插值零滞后锁定，乘车高速行驶同样丝滑如 144Hz 轨拍，同时保持右键旋转与滚轮缩放自由）
+	/// </summary>
+	private void UpdateCameraFollow(float dt, float renderAlpha)
 	{
 		if (!_followSelectedNpc || _engine == null) return;
 		if (_selectedNpcId < 0 || _selectedNpcId >= _engine.Agents.Count)
@@ -341,11 +1094,18 @@ public partial class MainSandboxController : Node3D
 			return;
 		}
 
-		var target = _engine.Agents[_selectedNpcId];
-		float groundY = WorldAndTrafficRenderer.SampleNpcFootY(target, _engine.Layout, _engine.NavGrid);
-		Vector3 desired = new(target.X, groundY + 0.8f, target.Z);
-		float alpha = 1f - Mathf.Exp(-12f * Mathf.Max(dt, 0.001f));
-		_camera.FocusTarget = _camera.FocusTarget.Lerp(desired, alpha);
+		var (ix, iz, groundY, _) = _worldRenderer.SampleInterpolatedFocusTarget(_engine, _selectedNpcId, renderAlpha);
+		Vector3 desired = new(ix, groundY + 0.8f, iz);
+		float planarDist = new Vector2(_camera.FocusTarget.X - desired.X, _camera.FocusTarget.Z - desired.Z).Length();
+		if (planarDist < 1.2f)
+		{
+			_camera.FocusTarget = desired;
+		}
+		else
+		{
+			float alpha = 1f - Mathf.Exp(-14f * Mathf.Max(dt, 0.001f));
+			_camera.FocusTarget = _camera.FocusTarget.Lerp(desired, alpha);
+		}
 		_camera.UpdateTransform();
 	}
 
@@ -368,8 +1128,17 @@ public partial class MainSandboxController : Node3D
 		_streamingMonologue = evt.PartialMonologue;
 		_streamingSpeech = evt.PartialSpeech;
 
-		// 1. 实时逐字更新该 NPC 3D 头顶气泡
-		_bubblePool.ShowStreamingBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, evt.PartialMonologue, evt.PartialSpeech);
+		// 1. 纯净观演模式下不在城景里弹 3D 大气泡（保持画面整洁）；科研 UI 模式下保留流式头顶气泡
+		if (!_isBroadcastMode)
+		{
+			_bubblePool.ShowStreamingBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, evt.PartialMonologue, evt.PartialSpeech);
+		}
+		else if (!string.IsNullOrWhiteSpace(evt.PartialMonologue) && evt.PartialMonologue.Trim().Length >= 4 && !evt.PartialMonologue.Contains("正在独立研判", StringComparison.Ordinal))
+		{
+			// 观演模式下流式思考完结或已有完整短念头时在头顶轻柔冒泡（不刷“正在研判”占位语）
+			if (evt.IsFinished)
+				_thoughtBubblePool?.ShowThought(evt.NpcId, evt.PartialMonologue, evt.NpcId == _selectedNpcId);
+		}
 
 		// 2. 实时逐字更新底部广场顶部的流式思考呼吸栏
 		if (_lblStreamThinkingBar != null)
@@ -388,11 +1157,34 @@ public partial class MainSandboxController : Node3D
 	private void HandleNpcSpeech(SpeechEventArgs evt)
 	{
 		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
-		_bubblePool.ShowBubble(
-			evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
-			evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount,
-			evt.Occupation, evt.DoctrineTitle, evt.ReplyToName, evt.StickerId);
+		_lastFocalSpeakerId = evt.NpcId;
+		if (!_isBroadcastMode)
+		{
+			_bubblePool.ShowBubble(
+				evt.NpcId, evt.NpcName, evt.Role, evt.SpeechBubble, isFocused,
+				evt.IsKol, evt.IsPlayerAppointedKol, evt.Ideology, evt.FollowerCount,
+				evt.Occupation, evt.DoctrineTitle, evt.ReplyToName, evt.StickerId);
+		}
+		else
+		{
+			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, evt.SpeechBubble);
+			if (!string.IsNullOrWhiteSpace(evt.InnerMonologue))
+				_thoughtBubblePool?.ShowThought(evt.NpcId, evt.InnerMonologue, isFocused);
+		}
 		AppendChatFeedRow(evt);
+
+		// 电影大字幕严格过滤：仅收录导播锁定焦点人物、KOL 或 P0 事件当事人发言，杜绝满屏字幕刷屏
+		bool subtitleEligible = isFocused || evt.IsKol || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
+		string speakerLabel = evt.IsKol ? $"★{evt.NpcName}" : evt.NpcName;
+		_subtitleQueue.TryEnqueue(evt.NpcId, speakerLabel, evt.SpeechBubble, subtitleEligible);
+
+		if (_isPreloading)
+		{
+			string line = $"✓ {evt.NpcName}({evt.Occupation})：「{evt.SpeechBubble}」";
+			_preloadRecentAwakenings.Insert(0, line);
+			if (_preloadRecentAwakenings.Count > 4)
+				_preloadRecentAwakenings.RemoveAt(_preloadRecentAwakenings.Count - 1);
+		}
 		if (evt.NpcId == _selectedNpcId)
 			RefreshHudText();
 	}
@@ -400,6 +1192,11 @@ public partial class MainSandboxController : Node3D
 	private void HandleDynamicDisasterInstalled(string disasterTitle, string coverageSummary)
 	{
 		_activeDisasterTitle = disasterTitle;
+		if (_engine != null)
+		{
+			// 动态原创灾难落定后立即切换全城地形/屋顶/路缘/车辆/天空雾效至对应微缩战场色系！
+			_worldRenderer.ApplyBiomeTheme(MiniatureBattlefieldConfig.ResolveBiomeTheme(_engine.Disasters));
+		}
 		if (_lblStreamThinkingBar != null)
 			_lblStreamThinkingBar.Text = $"🌍 本局原创灾变确立：【{disasterTitle}】({coverageSummary}) — 正在生成隐藏危机谜题...";
 		RefreshHudText();
@@ -407,10 +1204,22 @@ public partial class MainSandboxController : Node3D
 
 	private int GetSelectedPureAiPopulation() => _optScale?.Selected switch
 	{
-		0 => 24,
 		1 => 40,
-		_ => 50
+		2 => 50,
+		3 => _customEnvPopulation ?? 24,
+		_ => 24
 	};
+
+	/// <summary>
+	/// 从环境变量 POPULATION_COUNT 解析开局初始化人数（支持 10~50 任意整数；未设置或非法值返回 null 回退默认 24 人）
+	/// </summary>
+	private static int? ResolvePopulationCountFromEnv()
+	{
+		string? raw = System.Environment.GetEnvironmentVariable("POPULATION_COUNT");
+		if (string.IsNullOrWhiteSpace(raw)) return null;
+		if (!int.TryParse(raw.Trim(), out int parsed)) return null;
+		return Math.Clamp(parsed, 10, 50);
+	}
 
 	private int GetSelectedMaxKols() => _optMaxKols?.Selected switch
 	{
@@ -420,25 +1229,143 @@ public partial class MainSandboxController : Node3D
 		_ => 5
 	};
 
+	private DisasterIntensityPreset GetSelectedIntensityPreset() => _optIntensity?.Selected switch
+	{
+		1 => DisasterIntensityPreset.AbyssTier4,
+		2 => DisasterIntensityPreset.StandardEvolution,
+		3 => DisasterIntensityPreset.FullRandom,
+		_ => DisasterIntensityPreset.HighRiskApocalypse
+	};
+
+	private SaboteurMode GetSelectedSaboteurMode() => _optSaboteurMode?.Selected switch
+	{
+		1 => SaboteurMode.RandomOneToTwo,
+		2 => SaboteurMode.FixedTwo,
+		_ => SaboteurMode.Off
+	};
+
+	/// <summary>
+	/// 从环境变量 SABOTEUR_MODE 解析开局默认内奸模式（off / random / fixed2），免每次启动手动下拉选择
+	/// </summary>
+	private static int ResolveSaboteurModeIndexFromEnv()
+	{
+		string? raw = System.Environment.GetEnvironmentVariable("SABOTEUR_MODE");
+		if (string.IsNullOrWhiteSpace(raw)) return 0;
+		return raw.Trim().ToLowerInvariant() switch
+		{
+			"1" or "random" or "random1to2" or "randomonetotwo" or "1-2" or "1~2" => 1,
+			"2" or "fixed" or "fixed2" or "fixedtwo" => 2,
+			_ => 0
+		};
+	}
+
+	/// <summary>
+	/// 从环境变量 SABOTEUR_REVEAL 解析开局默认是否开启观察者透视身份剧透（1/true/yes/on）
+	/// </summary>
+	/// <summary>
+	/// 从环境变量 DISASTER_CATEGORY 解析启动默认灾害大类（mixed / natural / kaiju / other），免每次启动手动下拉选择
+	/// </summary>
+	private static int ResolveDisasterDropdownIndexFromEnv()
+	{
+		// 若指定了具体 DISASTER_TYPE，优先映射到下拉对应项方便 UI 同步展示
+		string? specific = System.Environment.GetEnvironmentVariable("DISASTER_TYPE");
+		if (!string.IsNullOrWhiteSpace(specific))
+		{
+			switch (specific.Trim().ToLowerInvariant())
+			{
+				case "fire": case "火灾": case "特大火灾": return 2;
+				case "plague": case "瘟疫": case "致命瘟疫": return 3;
+				case "zombie": case "丧尸": case "僵尸": case "僵尸潮": return 4;
+				case "alien": case "外星": case "外星人": case "外星入侵": return 5;
+				case "war": case "战争": case "轰炸": return 6;
+				case "fire_plague": case "火灾+瘟疫": return 7;
+				case "kaiju_titan": case "dino": case "巨蜥": case "核能巨蜥": return 9;
+				case "kaiju_ape": case "yeti": case "巨猿": case "泰坦巨猿": return 10;
+				case "kaiju_dragon": case "dragon": case "翼皇": case "灾厄翼皇": return 11;
+				case "kaiju_worm": case "worm": case "squidle": case "钻地兽": case "地脉钻地兽": return 12;
+				case "kaiju_brood": case "brood": case "armabee": case "母巢兽": case "深渊母巢兽": return 13;
+				case "kaiju_duo": case "duo": case "双兽": case "海空夹击": return 14;
+			}
+		}
+
+		var cat = RandomDisasterFactory.ParseCategoryFromEnv(System.Environment.GetEnvironmentVariable("DISASTER_CATEGORY"));
+		return cat switch
+		{
+			DisasterCategoryPreset.Natural => 15,
+			DisasterCategoryPreset.Kaiju => 8,
+			DisasterCategoryPreset.Other => 16,
+			_ => 0
+		};
+	}
+
+	private static int ResolveIntensityDropdownIndexFromEnv() =>
+		(int)RandomDisasterFactory.ParseIntensityFromEnv(System.Environment.GetEnvironmentVariable("DISASTER_INTENSITY"));
+
+	/// <summary>
+	/// 从环境变量 AUTO_NEXT_ROUND 解析观演直播模式是否自动动态结算并连播下一场灾难（默认 true；设 0/false/off 关闭）
+	/// </summary>
+	private static bool ResolveAutoNextRoundFromEnv()
+	{
+		string? raw = System.Environment.GetEnvironmentVariable("AUTO_NEXT_ROUND");
+		if (string.IsNullOrWhiteSpace(raw)) return true;
+		return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
+	}
+
+	private static bool ResolveSaboteurRevealFromEnv()
+	{
+		string? raw = System.Environment.GetEnvironmentVariable("SABOTEUR_REVEAL");
+		if (string.IsNullOrWhiteSpace(raw)) return false;
+		return raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
+	}
+
 	private void StartNewSimulation(int pureAiPopulation, int disasterIdx)
 	{
+		// 若上一局尚未终局便手动开新局，安全补写 ManualAbort 汇总行（0 次思考则内部自动忽略）
+		if (_engine != null && _telemetryLogger != null)
+			FinalizeTelemetryRun(manualAbort: !_engine.IsCompleted);
+
 		int seed = Random.Shared.Next(1000, 9999);
 		int maxKols = GetSelectedMaxKols();
-		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols);
+		var intensityPreset = GetSelectedIntensityPreset();
+		var saboteurMode = GetSelectedSaboteurMode();
+		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols, intensityPreset, saboteurMode);
+		cfg.EnableIdlePerformance = _chkIdlePerformance == null || _chkIdlePerformance.ButtonPressed;
 
 		bool useAiOriginalDisaster = disasterIdx == 0;
-		IDisasterModule[] modules = disasterIdx switch
+		IDisasterModule[] modules;
+		// 若 .bat 指定了 DISASTER_TYPE 具体灾种（如 tsunami / blizzard / nuke / kaiju_duo），启动首局直接精确锁定该灾种
+		if (!_envDisasterTypeUsed && !string.IsNullOrWhiteSpace(_envDisasterTypeKey)
+			&& RandomDisasterFactory.TryCreateBySpecificTypeKey(_envDisasterTypeKey, seed, intensityPreset, out var specificMods))
 		{
-			0 => RandomDisasterFactory.CreateRandomDisasterSet(seed, includeClassicDisasters: true, compoundProbability: 0.35f),
-			1 => RandomDisasterFactory.CreateRandomDisasterSet(seed, includeClassicDisasters: true, compoundProbability: 0.35f),
-			2 => new IDisasterModule[] { new FireDisasterModule() },
-			3 => new IDisasterModule[] { new PlagueDisasterModule() },
-			4 => new IDisasterModule[] { new ZombieDisasterModule() },
-			5 => new IDisasterModule[] { new AlienInvasionModule() },
-			6 => new IDisasterModule[] { new WarBombingModule() },
-			7 => new IDisasterModule[] { new FireDisasterModule(), new PlagueDisasterModule() },
-			_ => RandomDisasterFactory.CreateRandomDisasterSet(seed, includeClassicDisasters: true, compoundProbability: 0.35f)
-		};
+			_envDisasterTypeUsed = true;
+			useAiOriginalDisaster = false;
+			modules = specificMods;
+		}
+		else
+		{
+			modules = disasterIdx switch
+			{
+				0 => RandomDisasterFactory.CreateRandomDisasterSet(seed, intensityPreset, includeClassicDisasters: true),
+				1 => RandomDisasterFactory.CreateRandomDisasterSet(seed, intensityPreset, includeClassicDisasters: true),
+				2 => new IDisasterModule[] { new FireDisasterModule() },
+				3 => new IDisasterModule[] { new PlagueDisasterModule() },
+				4 => new IDisasterModule[] { new ZombieDisasterModule() },
+				5 => new IDisasterModule[] { new AlienInvasionModule() },
+				6 => new IDisasterModule[] { new WarBombingModule() },
+				7 => new IDisasterModule[] { new FireDisasterModule(), new PlagueDisasterModule() },
+				8 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: intensityPreset == DisasterIntensityPreset.AbyssTier4 || (intensityPreset == DisasterIntensityPreset.HighRiskApocalypse && seed % 2 == 0)) },
+				9 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: false, forcedArchetype: KaijuArchetypeId.BreathTitan) },
+				10 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: false, forcedArchetype: KaijuArchetypeId.ApexBrawler) },
+				11 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: false, forcedArchetype: KaijuArchetypeId.SkySovereign) },
+				12 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: false, forcedArchetype: KaijuArchetypeId.SubterraneanWorm) },
+				13 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: false, forcedArchetype: KaijuArchetypeId.BroodMatriarch) },
+				14 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: true, forcedArchetype: KaijuArchetypeId.BreathTitan, forcedSecondaryArchetype: KaijuArchetypeId.SkySovereign) },
+				15 => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Natural, includeClassicDisasters: true),
+				16 => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Other, includeClassicDisasters: true),
+				_ => RandomDisasterFactory.CreateRandomDisasterSet(seed, intensityPreset, includeClassicDisasters: true)
+			};
+			RandomDisasterFactory.ApplyIntensityPresetToModules(modules, intensityPreset, seed);
+		}
 		_llmScheduler.AutoGenerateDynamicDisaster = useAiOriginalDisaster;
 		_activeDisasterTitle = useAiOriginalDisaster
 			? "🤖AI构筑未知灾变中..."
@@ -450,8 +1377,12 @@ public partial class MainSandboxController : Node3D
 			RelicBank = _relicBank
 		};
 		_engine.LoadWorldRelicsFromBank();
+		_livePkEngine.ResetForNewRun();
+		_livePkEngine.ReloadRules(System.IO.Path.Combine(_dataDir, "live_pk_rules.json"));
 		_inspectedRelic = null;
 		WorldAndTrafficRenderer.ResetNpcFootSmoothing();
+		_worldRenderer.ResetVisualInterpolation();
+		_crowdRenderer.ResetVisualInterpolation();
 		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
 		_selectedNpcId = 0;
 		_followSelectedNpc = false;
@@ -473,6 +1404,7 @@ public partial class MainSandboxController : Node3D
 		_newsBannerPanel.Visible = false;
 
 		_bubblePool.ClearAll();
+		_thoughtBubblePool?.ClearAll();
 		if (_chatFeedList != null)
 		{
 			foreach (Node child in _chatFeedList.GetChildren())
@@ -486,38 +1418,232 @@ public partial class MainSandboxController : Node3D
 		_llmScheduler.ResetForNewSimulation(_engine);
 		ApplySelectedLlmTrack(_optLlmTrack.Selected);
 
+		var (modelName, providerMode) = ResolveTelemetryModelIdentity();
+		string logDir = string.IsNullOrWhiteSpace(_dataDir)
+			? System.IO.Path.Combine(ProjectSettings.GlobalizePath("res://.."), "test_logs")
+			: System.IO.Path.Combine(_dataDir, "test_logs");
+		_telemetryLogger = new RunTelemetryLogger(logDir, modelName, providerMode);
+		_engine.TelemetryLogger = _telemetryLogger;
+
 		_worldRenderer.RebuildStaticWorld(_engine);
+		_kaijuRenderer?.Reset();
 		_camera.ResetView(cfg.MapSizeMeters);
 
-		// 零玩家干预模式：开局完全交由全员多元轮询调度自然觉醒，绝不人为指定或强推任何 NPC
+		// 重置 P2 广播级事件总线、自动导播、大字幕与合规破案候选槽位
+		_broadcastBus.Reset();
+		_autoDirector.Reset();
+		_subtitleQueue.Reset();
+		_broadcastHud?.Reset();
+		_broadcastClockSec = 0f;
+		_commentaryTimerSec = 3.0f;
+		_commentaryInFlight = false;
+		_lastFocalSpeakerId = -1;
+		_directorDesiredYaw = _camera.Yaw;
+		_directorDesiredPitch = _camera.Pitch;
+		_occlusionRecheckAccum = 0f;
+		_celebrationOutroRemainSec = 0f;
+		_victoryFinalized = false;
+		_autoNextOutroActive = false;
+		_autoNextRemainSec = 0f;
+		_broadcastSuspectSlots = BroadcastStateBuilder.BuildMysterySuspectSlots(_engine);
+		_broadcastHud?.SetNarration(BroadcastStateBuilder.BuildRuleBasedNarration(_engine, Array.Empty<BroadcastEvent>()));
+
+		// 零玩家干预模式：进入时钟冻结的开局三阶段预热 Loading（灾难 + 3步线索 + 首批自适应核心灵魂觉醒后再正式开跑）
+		BeginPreloadPhase();
+		ApplyBroadcastModeVisibility();
 		RefreshHudText();
 	}
 
 	private void ApplySelectedLlmTrack(int idx)
 	{
-		switch (idx)
+		if (_llmPresetOptions.Count == 0)
+			_llmPresetOptions = LlmRuntimeOptionResolver.BuildFromCurrentEnvironment();
+
+		int safeIdx = Math.Clamp(idx, 0, _llmPresetOptions.Count - 1);
+		var preset = _llmPresetOptions[safeIdx];
+		_llmScheduler.Mode = preset.Mode;
+
+		switch (preset.Mode)
 		{
-			case 0:
-				// 本地大模型（支持 Qwen4-35B-A3B / llama-server / Ollama，自动读 LLM_LOCAL_BASE_URL 与 LLM_LOCAL_MODEL）
-				_llmScheduler.Mode = LLMRunMode.LocalOllama;
+			case LLMRunMode.LocalOllama:
 				_llmScheduler.Client.UpdateEndpoint(LLMTrack.LocalHighFreq, LLMTrackEndpoint.CreateLocalOllama());
 				break;
-			case 1:
-				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.5-flash-lite", timeoutMs: 12000));
-				break;
-			case 2:
-				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-3.1-flash-lite", timeoutMs: 12000));
-				break;
-			case 3:
-				_llmScheduler.Mode = LLMRunMode.CloudApi;
-				_llmScheduler.Client.UpdateEndpoint(LLMTrack.CloudHighQuality, LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: "gemini-4-hydrogen", timeoutMs: 15000));
+			case LLMRunMode.CloudApi:
+				_llmScheduler.Client.UpdateEndpoint(
+					LLMTrack.CloudHighQuality,
+					LLMTrackEndpoint.CreateCloudFromEnvironment(modelOverride: preset.CloudModelOverride, timeoutMs: preset.CloudTimeoutMs));
 				break;
 			default:
-				_llmScheduler.Mode = LLMRunMode.DemoMock;
+				if (_isPreloading)
+					FinishPreloadPhase(skipped: false);
 				break;
 		}
+		var (modelName, providerMode) = ResolveTelemetryModelIdentity();
+		_telemetryLogger?.UpdateRuntimeModel(modelName, providerMode);
+	}
+
+	private (string ModelName, string ProviderMode) ResolveTelemetryModelIdentity()
+	{
+		if (_llmScheduler == null) return ("unknown", "Local");
+		return _llmScheduler.Mode switch
+		{
+			LLMRunMode.LocalOllama => (_llmScheduler.Client.GetEndpoint(LLMTrack.LocalHighFreq).Model, "Local"),
+			LLMRunMode.CloudApi => (_llmScheduler.Client.GetEndpoint(LLMTrack.CloudHighQuality).Model, "Cloud"),
+			_ => ("demo-mock", "Mock")
+		};
+	}
+
+	private void FinalizeTelemetryRun(bool manualAbort)
+	{
+		if (_engine == null || _telemetryLogger == null) return;
+		string title = string.IsNullOrWhiteSpace(_activeDisasterTitle) ? _engine.GetDisasterSummary() : _activeDisasterTitle;
+		_telemetryLogger.FinalizeRun(_engine, manualAbort, title);
+	}
+
+	private void BeginPreloadPhase()
+	{
+		_preloadRecentAwakenings.Clear();
+		_preloadElapsedSec = 0f;
+		_preloadTargetAwakened = _llmScheduler.GetRecommendedPreloadAwakenTarget(_engine.Agents.Count);
+
+		// 离线演示 Mock 无需阻塞等待，直接瞬间进入沙盒
+		if (_llmScheduler.Mode == LLMRunMode.DemoMock || _preloadTargetAwakened <= 0)
+		{
+			_isPreloading = false;
+			_llmScheduler.SuppressCrisisEvaluation = false;
+			_llmScheduler.HoldPreDisasterClock = false;
+			if (_loadingBackdrop != null) _loadingBackdrop.Visible = false;
+			var (mockModel, mockProvider) = ResolveTelemetryModelIdentity();
+			_telemetryLogger?.BeginRun(_engine, mockModel, mockProvider, _activeDisasterTitle);
+			return;
+		}
+
+		_isPreloading = true;
+		// 预热冻结期禁止在 0.0s 市民尚未出门移动前就隔空解开危机阶段，也不提前扣减灾前思考配额与倒计时！
+		_llmScheduler.SuppressCrisisEvaluation = true;
+		_llmScheduler.HoldPreDisasterClock = true;
+		// 预热期间临时解除思考节拍限速，全速完成灾难 + 线索 + 首批种子灵魂觉醒；进场瞬间自动恢复用户所选节拍！
+		_llmScheduler.Gate.SetMinRequestInterval(0.0);
+		if (_loadingBackdrop != null)
+		{
+			_loadingBackdrop.Visible = true;
+			UpdatePreloadOverlay(0f);
+		}
+	}
+
+	private void UpdatePreloadOverlay(float dt)
+	{
+		if (!_isPreloading || _loadingBackdrop == null) return;
+
+		bool disasterReady = _llmScheduler.IsDynamicDisasterReady;
+		bool crisisReady = _llmScheduler.IsCrisisPlanReady(_engine);
+		int awakened = LLMScheduler.CountAwakenedAgents(_engine);
+		int target = Math.Max(1, _preloadTargetAwakened);
+
+		// 达成全部三阶段目标：自动淡出遮罩、恢复思考节拍并正式解冻模拟时钟！
+		if (disasterReady && crisisReady && awakened >= target)
+		{
+			FinishPreloadPhase(skipped: false);
+			return;
+		}
+
+		// 24h 无人值守防卡死护栏：若云端临时抽风/429 导致预热超时 >= 55s，自动进入沙盒后台异步续唤醒，绝不黑屏死锁直播！
+		if (_autoNextRoundEnabled && _isBroadcastMode && _preloadElapsedSec >= PreloadHardTimeoutSec)
+		{
+			GD.PushWarning($"[MainSandboxController] 预热已达 {PreloadHardTimeoutSec:F0}s 无人值守上限，自动进入沙盒并在后台继续唤醒剩余 AI。");
+			FinishPreloadPhase(skipped: true);
+			return;
+		}
+
+		int dots = ((int)(_preloadElapsedSec * 2.4f) % 3) + 1;
+		_lblLoadingTitle.Text = $"⏳ 沙盒世界预热中{new string('.', dots)}";
+
+		string presetName = (_optLlmTrack != null && _optLlmTrack.Selected >= 0 && _optLlmTrack.Selected < _llmPresetOptions.Count)
+			? _llmPresetOptions[_optLlmTrack.Selected].DisplayLabel
+			: (_llmScheduler.Mode == LLMRunMode.LocalOllama ? "本地大模型" : "云端 API");
+		string modeHint = _llmScheduler.Mode == LLMRunMode.CloudApi
+			? $"云端自适应预热：全速唤醒首批 {target} 位核心灵魂"
+			: $"本地自适应预热：优先唤醒首批 {target} 位持线索核心灵魂";
+		_lblLoadingEngine.Text = $"当前大脑：{presetName}  ·  {modeHint}  ·  已耗时 {_preloadElapsedSec:F0}s";
+
+		int planChars = _llmScheduler.CrisisPlanStreamChars;
+		double planElapsed = _llmScheduler.CrisisPlanElapsedSec;
+		string s1 = disasterReady
+			? $"✅ 1/3 灾难确立：【{_activeDisasterTitle}】"
+			: "⏳ 1/3 正在构筑本局原创灾难与空间覆盖形态...";
+		string s2 = !disasterReady
+			? "○ 2/3 等待灾难确立后流式生成隐藏线索蓝图"
+			: (crisisReady
+				? (_llmScheduler.CrisisPlanFallbackUsed
+					? $"✅ 2/3 危机蓝图就绪（超时已切本地灾种兜底）：{_engine.CrisisPlan?.DifficultySpec.TierLabel ?? "多步"} ({_engine.CrisisPlan?.TotalStepCount ?? 3}步) · {_engine.CrisisPlan?.InitialClues.Count ?? 0} 条线索已分发"
+					: $"✅ 2/3 危机蓝图就绪（耗时 {planElapsed:F1}s）：{_engine.CrisisPlan?.DifficultySpec.TierLabel ?? "多步"} ({_engine.CrisisPlan?.TotalStepCount ?? 3}步) · {_engine.CrisisPlan?.InitialClues.Count ?? 0} 条线索已秘密分发")
+				: $"⏳ 2/3 流式生成隐藏线索蓝图中（已耗时 {planElapsed:F0}s · 已接收 {planChars} 字）...");
+		string s3 = (!disasterReady)
+			? $"○ 3/3 等待首批核心 AI 灵魂觉醒（目标 {target} / {_engine.Agents.Count} 人）"
+			: (!crisisReady
+				? $"⚡ 3/3 并行先启唤醒基础灵魂：{awakened} / {target} 人（蓝图就绪后立即优先唤醒核心专家）"
+				: $"⏳ 3/3 正在唤醒首批核心 AI 灵魂：{awakened} / {target} 人（剩余 {_engine.Agents.Count - awakened} 人将在开局后持续觉醒）");
+		_lblLoadingSteps.Text = $"{s1}\n{s2}\n{s3}";
+
+		float crisisStreamFrac = crisisReady ? 1.0f : (disasterReady ? Math.Clamp(planChars / 900f, 0.08f, 0.92f) : 0f);
+		float progress = (disasterReady ? 0.15f : 0.05f)
+			+ 0.18f * crisisStreamFrac
+			+ 0.67f * Math.Clamp(awakened / (float)target, 0f, 1f);
+		_barLoadingProgress.Value = progress * 100f;
+		_lblLoadingPercent.Text = $"{progress * 100f:F0}%";
+
+		var liveSb = new System.Text.StringBuilder(256);
+		if (_streamingNpcId >= 0 && _streamingNpcId < _engine.Agents.Count)
+		{
+			var sn = _engine.Agents[_streamingNpcId];
+			string piece = !string.IsNullOrWhiteSpace(_streamingSpeech)
+				? $"「{_streamingSpeech}▍」"
+				: (!string.IsNullOrWhiteSpace(_streamingMonologue) ? $"{_streamingMonologue}▍" : "正在思考开局策略与路线▍");
+			liveSb.AppendLine($"⚡ 正在唤醒：{sn.Name}({sn.Occupation}) ▸ {piece}");
+		}
+		else if (_llmScheduler.Client.FailedRequests > 0 || _llmScheduler.Client.TimedOutRequests > 0)
+		{
+			liveSb.AppendLine($"⚠️ 引擎连接提示：{_llmScheduler.Client.LastStatus}（请确认本地服务已运行，或点击下方切至离线演示）");
+		}
+		else
+		{
+			liveSb.AppendLine("⚡ 模拟时钟已冻结在 T-28.0h（不耗口粮、不扣倒计时），预热完毕立刻开局...");
+		}
+
+		for (int i = 0; i < _preloadRecentAwakenings.Count; i++)
+			liveSb.AppendLine(_preloadRecentAwakenings[i]);
+		_lblLoadingLive.Text = liveSb.ToString().TrimEnd();
+
+		bool canSkipNow = (disasterReady && crisisReady && awakened >= Math.Min(3, target))
+			|| _preloadElapsedSec >= 12.0f
+			|| _llmScheduler.Client.FailedRequests >= 2;
+		_btnSkipLoading.Disabled = !canSkipNow;
+		_btnSkipLoading.Text = canSkipNow
+			? $"⚡ 立即进入沙盒（已觉醒 {awakened} 人，其余后台继续）"
+			: "⏳ 等待灾难、线索与首批核心灵魂就绪后可提前进入...";
+	}
+
+	private void FinishPreloadPhase(bool skipped)
+	{
+		if (!_isPreloading) return;
+		_isPreloading = false;
+		_llmScheduler.SuppressCrisisEvaluation = false;
+		_llmScheduler.HoldPreDisasterClock = false;
+		if (_loadingBackdrop != null) _loadingBackdrop.Visible = false;
+
+		// 立即恢复玩家原本选定的思考节拍限速
+		if (_optLlmRateLimit != null)
+			ApplySelectedLlmRateLimit(_optLlmRateLimit.Selected);
+
+		int awakened = LLMScheduler.CountAwakenedAgents(_engine);
+		var (runModel, runProvider) = ResolveTelemetryModelIdentity();
+		_telemetryLogger?.BeginRun(_engine, runModel, runProvider, _activeDisasterTitle);
+		int stepCount = _engine.CrisisPlan?.TotalStepCount ?? 3;
+		string tag = skipped
+			? $"🚀 已提前进入沙盒（首批 {awakened}/{_engine.Agents.Count} 位独立灵魂已觉醒，其余市民在后台继续高速觉醒）！"
+			: $"🚀 开局预热完成：灾难【{_activeDisasterTitle}】、{stepCount} 步危机蓝图与首批 {awakened} 位核心灵魂全部就位，T-28.0h 正式开始！";
+		_engine.PushWorldFeedEvent(WorldFeedKind.Milestone, "salute_rally", tag, -1, 0f, _engine.Layout.UrbanCenterZ);
+		RefreshHudText();
 	}
 
 	private void ApplySelectedLlmRateLimit(int idx)
@@ -525,11 +1651,14 @@ public partial class MainSandboxController : Node3D
 		double intervalSec = idx switch
 		{
 			1 => 2.5,
-			2 => 5.0,
+			2 => _llmScheduler != null ? Math.Clamp(_llmScheduler.LiveThoughtIntervalSec, 1.0, 60.0) : 5.0,
 			3 => 8.0,
 			4 => 12.0,
 			_ => 0.0
 		};
+		// 在线快模型即使选“不限速”，灾前也保底 1.5s 最低物理机动窗口（避免车还没动倒计时连跳 2h）
+		if (idx == 0 && _llmScheduler != null && _llmScheduler.Mode == LLMRunMode.CloudApi)
+			intervalSec = 1.5;
 		_llmScheduler?.Gate.SetMinRequestInterval(intervalSec);
 	}
 
@@ -584,7 +1713,7 @@ public partial class MainSandboxController : Node3D
 		if (bestId >= 0)
 		{
 			_inspectedRelic = null;
-			FocusNpcById(bestId, zoomDistance: Mathf.Min(_camera.Distance, 68f));
+			FocusNpcById(bestId, zoomDistance: Mathf.Min(_camera.Distance, MiniatureBattlefieldConfig.CloseupZoomMeters));
 		}
 	}
 
@@ -596,6 +1725,8 @@ public partial class MainSandboxController : Node3D
 		// 底层先挂载 15 槽位屏幕空间喊话气泡对象池（保证永远位于 HUD 面板下方且不拦截点击）
 		_bubblePool = new SpeechBubblePool { Name = "SpeechBubblePool" };
 		canvas.AddChild(_bubblePool);
+		_thoughtBubblePool = new ThoughtBubblePool { Name = "ThoughtBubblePool", Visible = _isBroadcastMode };
+		canvas.AddChild(_thoughtBubblePool);
 
 		// 统一 Deep Slate Tactical Glass 专业主题系统（彻底替换原生生硬灰框，统一圆角/悬浮态/细滚动条/对比度）
 		var hudTheme = BuildProHudTheme();
@@ -608,6 +1739,7 @@ public partial class MainSandboxController : Node3D
 			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
+		_researchHudRoot = hudRoot;
 		canvas.AddChild(hudRoot);
 
 		var rootMargin = new MarginContainer
@@ -751,6 +1883,11 @@ public partial class MainSandboxController : Node3D
 		};
 		topRow.AddChild(_btnToggleRightDrawer);
 
+		var btnEnterBroadcast = CreateCompactButton("🎬 F2观演", 12, new Color(1.0f, 0.82f, 0.36f));
+		btnEnterBroadcast.TooltipText = "切换至 16:9 纯净观演模式（快捷键 F2）";
+		btnEnterBroadcast.Pressed += ToggleBroadcastMode;
+		topRow.AddChild(btnEnterBroadcast);
+
 		// ==================== 2. 中间自适应三栏工作区（数学上 100% 永不重叠！） ====================
 		var workspaceRow = new HBoxContainer
 		{
@@ -761,9 +1898,9 @@ public partial class MainSandboxController : Node3D
 		workspaceRow.AddThemeConstantOverride("separation", 10);
 		outerVBox.AddChild(workspaceRow);
 
-		// ---------- 2A. 左侧设定抽屉（贴内容自适应高度，绝不拉通底部留空黑；超屏自动滚轮） ----------
+		// ---------- 2A. 左侧设定与全城总览抽屉（贴内容自适应高度，超屏自动滚轮） ----------
 		_leftDrawerPanel = CreateGlassPanel(hudTheme, alpha: 0.86f, padX: 8, padY: 8, radius: 10);
-		_leftDrawerPanel.CustomMinimumSize = new Vector2(236f, 0f);
+		_leftDrawerPanel.CustomMinimumSize = new Vector2(256f, 0f);
 		_leftDrawerPanel.SizeFlagsVertical = Control.SizeFlags.ShrinkBegin;
 		_leftDrawerPanel.ClipContents = true;
 		workspaceRow.AddChild(_leftDrawerPanel);
@@ -815,15 +1952,52 @@ public partial class MainSandboxController : Node3D
 		_optDisaster.AddItem("经典: 外星人入侵");
 		_optDisaster.AddItem("经典: 战争城区轰炸");
 		_optDisaster.AddItem("经典复合: 火灾 + 瘟疫");
-		_optDisaster.Selected = 0;
+		_optDisaster.AddItem("怪兽入侵（全谱系随机）");
+		_optDisaster.AddItem("怪兽: 深海核能巨蜥 (50m)");
+		_optDisaster.AddItem("怪兽: 泰坦巨猿 (42m)");
+		_optDisaster.AddItem("怪兽: 灾厄翼皇 (翼展62m)");
+		_optDisaster.AddItem("怪兽: 地脉钻地兽 (46m)");
+		_optDisaster.AddItem("怪兽: 深渊母巢兽 (35m)");
+		_optDisaster.AddItem("怪兽: Ⅳ级双兽海空夹击（巨蜥+翼皇）");
+		_optDisaster.AddItem("🌲 自然灾害（随机池 · 无怪兽）");
+		_optDisaster.AddItem("☢️ 其他灾害（瘟疫/丧尸/核战/外星/工业）");
+		_optDisaster.Selected = ResolveDisasterDropdownIndexFromEnv();
+		_envDisasterTypeKey = System.Environment.GetEnvironmentVariable("DISASTER_TYPE")?.Trim() ?? string.Empty;
 		cardExperiment.AddChild(_optDisaster);
+
+		_optIntensity = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_optIntensity.AddThemeFontSizeOverride("font_size", 12);
+		_optIntensity.AddItem("🌋 灾难烈度: 高危末日（仅 Ⅲ~Ⅳ 级 · 默认）");
+		_optIntensity.AddItem("🌋 灾难烈度: 灭世深渊（固定 Ⅳ 级）");
+		_optIntensity.AddItem("🌋 灾难烈度: 标准演化（Ⅱ~Ⅳ 级，无 Ⅰ 级）");
+		_optIntensity.AddItem("🌋 灾难烈度: 全谱随机（Ⅰ~Ⅳ 级）");
+		_optIntensity.Selected = ResolveIntensityDropdownIndexFromEnv();
+		cardExperiment.AddChild(_optIntensity);
 
 		_optScale = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optScale.AddThemeFontSizeOverride("font_size", 12);
-		_optScale.AddItem("24位独立AI (极速轮询)");
+		_optScale.AddItem("24位独立AI (默认·极速轮询)");
 		_optScale.AddItem("40位独立AI (均衡轮询)");
 		_optScale.AddItem("50位独立AI (完整小镇)");
-		_optScale.Selected = 2;
+		_customEnvPopulation = ResolvePopulationCountFromEnv();
+		if (_customEnvPopulation is int envPop)
+		{
+			if (envPop == 24)
+				_optScale.Selected = 0;
+			else if (envPop == 40)
+				_optScale.Selected = 1;
+			else if (envPop == 50)
+				_optScale.Selected = 2;
+			else
+			{
+				_optScale.AddItem($"{envPop}位独立AI (bat自定义)");
+				_optScale.Selected = 3;
+			}
+		}
+		else
+		{
+			_optScale.Selected = 0;
+		}
 		cardExperiment.AddChild(_optScale);
 
 		_optMaxKols = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -834,6 +2008,83 @@ public partial class MainSandboxController : Node3D
 		_optMaxKols.AddItem("KOL 上限: 12人");
 		_optMaxKols.Selected = 1;
 		cardExperiment.AddChild(_optMaxKols);
+
+		_optSaboteurMode = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_optSaboteurMode.AddThemeFontSizeOverride("font_size", 12);
+		_optSaboteurMode.AddItem("🕵️ 暗流破坏者: 关闭（纯净协作）");
+		_optSaboteurMode.AddItem("🕵️ 暗流破坏者: 随机 1~2 名");
+		_optSaboteurMode.AddItem("🕵️ 暗流破坏者: 固定 2 名");
+		_optSaboteurMode.Selected = ResolveSaboteurModeIndexFromEnv();
+		cardExperiment.AddChild(_optSaboteurMode);
+
+		_chkObserverRevealSaboteur = new CheckBox
+		{
+			Text = "👁️ 观察者透视身份（剧透）",
+			ButtonPressed = ResolveSaboteurRevealFromEnv(),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_chkObserverRevealSaboteur.AddThemeFontSizeOverride("font_size", 11);
+		_chkObserverRevealSaboteur.AddThemeColorOverride("font_color", new Color(0.95f, 0.72f, 0.72f));
+		_chkObserverRevealSaboteur.Toggled += _ =>
+		{
+			RefreshHudText();
+			SyncLeftDrawerHeight();
+		};
+		cardExperiment.AddChild(_chkObserverRevealSaboteur);
+
+		_chkIdlePerformance = new CheckBox
+		{
+			Text = "🎭 空档微动作表演（纯视觉零改逻辑）",
+			ButtonPressed = true,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_chkIdlePerformance.AddThemeFontSizeOverride("font_size", 11);
+		_chkIdlePerformance.AddThemeColorOverride("font_color", new Color(0.76f, 0.90f, 1.0f));
+		_chkIdlePerformance.Toggled += on =>
+		{
+			if (_engine != null)
+				_engine.Config.EnableIdlePerformance = on;
+		};
+		cardExperiment.AddChild(_chkIdlePerformance);
+
+		// 剧透一键直达名单（默认完全隐藏，仅勾选“观察者透视身份”后展开，点击按钮立刻选中并拉镜头跟拍内奸！）
+		_saboteurRevealBox = new VBoxContainer
+		{
+			Visible = false,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_saboteurRevealBox.AddThemeConstantOverride("separation", 3);
+		cardExperiment.AddChild(_saboteurRevealBox);
+
+		_lblSaboteurRevealHint = new Label
+		{
+			Text = "当前局无内奸（请先选模式并点“应用配置并开新局”）",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_lblSaboteurRevealHint.AddThemeFontSizeOverride("font_size", 11);
+		_lblSaboteurRevealHint.AddThemeColorOverride("font_color", new Color(0.95f, 0.72f, 0.56f));
+		_saboteurRevealBox.AddChild(_lblSaboteurRevealHint);
+
+		for (int si = 0; si < MaxSaboteurUiSlots; si++)
+		{
+			int slotIdx = si;
+			_saboteurRevealNpcIds[slotIdx] = -1;
+			var sBtn = CreateCompactButton(string.Empty, 11, new Color(1.0f, 0.56f, 0.62f));
+			sBtn.Visible = false;
+			sBtn.Alignment = HorizontalAlignment.Left;
+			sBtn.ClipText = true;
+			sBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+			sBtn.CustomMinimumSize = new Vector2(0, 24);
+			sBtn.TooltipText = "点击立刻选中该隐藏破坏者并拉镜头跟拍";
+			sBtn.Pressed += () =>
+			{
+				if (_saboteurRevealNpcIds[slotIdx] >= 0)
+					FocusNpcById(_saboteurRevealNpcIds[slotIdx], zoomDistance: 52f);
+			};
+			_saboteurRevealButtons[slotIdx] = sBtn;
+			_saboteurRevealBox.AddChild(sBtn);
+		}
 
 		// 全界面唯一高对比主 CTA 按钮
 		var btnApply = new Button
@@ -857,57 +2108,53 @@ public partial class MainSandboxController : Node3D
 		lblObserverRule.AddThemeColorOverride("font_color", new Color(0.62f, 0.84f, 0.72f));
 		cardExperiment.AddChild(lblObserverRule);
 
-		// 分组卡片 2：AI 决策大脑与按需局部看图
+		// 分组卡片 2：AI 决策大脑（严格按当前启动 .bat 环境变量动态列出可用模型，绝不塞入未配置的 Gemini 或其他模型！）
 		var cardBrain = CreateSubCard(_leftDrawerContent, "AI 决策大脑");
+		_llmPresetOptions = LlmRuntimeOptionResolver.BuildFromCurrentEnvironment();
 		_optLlmTrack = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optLlmTrack.AddThemeFontSizeOverride("font_size", 12);
-		string localModelLabel = System.Environment.GetEnvironmentVariable("LLM_LOCAL_MODEL") ?? "本地大模型";
-		_optLlmTrack.AddItem($"本地 ({localModelLabel})");
-		_optLlmTrack.AddItem("云端 Gemini 3.5 Flash-Lite");
-		_optLlmTrack.AddItem("云端 Gemini 3.1 Flash-Lite");
-		_optLlmTrack.AddItem("云端 Gemini 4 Hydrogen");
-		_optLlmTrack.AddItem("离线演示台词 (Mock)");
+		for (int pIdx = 0; pIdx < _llmPresetOptions.Count; pIdx++)
+			_optLlmTrack.AddItem(_llmPresetOptions[pIdx].DisplayLabel);
 
-		bool hasLocalEnv = !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("LLM_LOCAL_BASE_URL"));
-		bool hasCloudKey = !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("LLM_CLOUD_API_KEY"))
-						   || !string.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
-		_optLlmTrack.Selected = hasLocalEnv ? 0 : (hasCloudKey ? 1 : 0);
+		_optLlmTrack.Selected = 0;
 		_optLlmTrack.ItemSelected += idx =>
 		{
-			ApplySelectedLlmTrack((int)idx);
-			if (!_userSetRateLimitManually && _optLlmRateLimit != null)
+			int selIdx = (int)idx;
+			ApplySelectedLlmTrack(selIdx);
+			if (!_userSetRateLimitManually && _optLlmRateLimit != null && selIdx >= 0 && selIdx < _llmPresetOptions.Count)
 			{
-				// 云端在线 API 响应极快，默认自动切至舒适观察限速（2.5s/次）；本地慢模型默认不限速
-				int autoRateIdx = ((int)idx is 1 or 2 or 3) ? 1 : 0;
+				// 云端在线 API 响应极快，默认自动切至直播观演节奏（默认 5.0s/次，约 10~12.5 分钟灾前）；本地慢模型默认不限速
+				int autoRateIdx = _llmPresetOptions[selIdx].Mode == LLMRunMode.CloudApi ? 2 : 0;
 				_optLlmRateLimit.Selected = autoRateIdx;
-				ApplySelectedLlmRateLimit(autoRateIdx);
+				if (!_isPreloading) ApplySelectedLlmRateLimit(autoRateIdx);
 			}
 			RefreshHudText();
 		};
 		cardBrain.AddChild(_optLlmTrack);
 
-		// AI 思考节拍限速下拉框（实时生效，专治在线云端 API 响应太快刷屏/烧额度）
+		// AI 思考节拍限速下拉框（实时生效，专治在线云端 API 响应太快 3 分钟速通/烧额度）
 		_optLlmRateLimit = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optLlmRateLimit.AddThemeFontSizeOverride("font_size", 12);
-		_optLlmRateLimit.AddItem("⚡ 思考节拍: 不限速 (本地推荐)");
-		_optLlmRateLimit.AddItem("🎯 思考节拍: 每 2.5s 一次 (在线推荐)");
-		_optLlmRateLimit.AddItem("☕ 思考节拍: 每 5.0s 一次 (细品省流)");
+		_optLlmRateLimit.AddItem("⚡ 思考节拍: 不限速 (科研速测/本地推荐)");
+		_optLlmRateLimit.AddItem("🎯 思考节拍: 每 2.5s 一次 (快节奏在线)");
+		_optLlmRateLimit.AddItem($"📺 思考节拍: 每 {_llmScheduler.LiveThoughtIntervalSec:0.#}s 一次 (直播观演推荐)");
 		_optLlmRateLimit.AddItem("🐢 思考节拍: 每 8.0s 一次 (慢镜精读)");
 		_optLlmRateLimit.AddItem("🧊 思考节拍: 每 12.0s 一次 (极省模式)");
+		bool defaultIsCloud = _llmPresetOptions.Count > 0 && _llmPresetOptions[0].Mode == LLMRunMode.CloudApi;
 		int defaultRateIdx = _llmScheduler.Gate.MinRequestIntervalSeconds switch
 		{
 			>= 10.0 => 4,
 			>= 6.5  => 3,
 			>= 4.0  => 2,
 			>= 1.0  => 1,
-			_       => (_optLlmTrack.Selected is 1 or 2 or 3 ? 1 : 0)
+			_       => (defaultIsCloud ? 2 : 0)
 		};
 		_optLlmRateLimit.Selected = defaultRateIdx;
 		ApplySelectedLlmRateLimit(defaultRateIdx);
 		_optLlmRateLimit.ItemSelected += idx =>
 		{
 			_userSetRateLimitManually = true;
-			ApplySelectedLlmRateLimit((int)idx);
+			if (!_isPreloading) ApplySelectedLlmRateLimit((int)idx);
 			RefreshHudText();
 		};
 		cardBrain.AddChild(_optLlmRateLimit);
@@ -931,64 +2178,22 @@ public partial class MainSandboxController : Node3D
 		lblPureTextNote.AddThemeColorOverride("font_color", new Color(0.58f, 0.82f, 0.72f));
 		cardBrain.AddChild(lblPureTextNote);
 
-		// 分组卡片 3：纯视觉观察图层
-		var cardVisual = CreateSubCard(_leftDrawerContent, "观察图层（纯视觉）");
-		var viewLayerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		viewLayerRow.AddThemeConstantOverride("separation", 6);
-		var btnRings = CreateCompactButton("👁️ 状态光环", 12);
-		btnRings.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-		btnRings.Pressed += () => _crowdRenderer.ShowTacticalRings = !_crowdRenderer.ShowTacticalRings;
-		viewLayerRow.AddChild(btnRings);
-
-		var btnHeatmap = CreateCompactButton("🛣️ 路况热力", 12);
-		btnHeatmap.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-		btnHeatmap.Pressed += () => _worldRenderer.ShowFullRoadHeatmap = !_worldRenderer.ShowFullRoadHeatmap;
-		viewLayerRow.AddChild(btnHeatmap);
-		cardVisual.AddChild(viewLayerRow);
-
-		// ---------- 2B. 中央安全自由 3D 视窗列（顶部嵌快讯横幅 + 中间全透明透传 + 底部嵌动态广场，永不撞左右抽屉！） ----------
-		var centerColumn = new VBoxContainer
+		// 分组卡片 3：KOL 共决榜（从右侧迁移至左侧底部，均衡左右双栏高度并让右侧专注单人深度透视）
+		var kolCard = CreateSubCard(_leftDrawerContent, title: null);
+		var kolHeaderRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		kolHeaderRow.AddThemeConstantOverride("separation", 4);
+		_lblKolHeader = new Label
 		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
-			MouseFilter = Control.MouseFilterEnum.Ignore
+			Text = "👑 KOL 共决榜",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
 		};
-		centerColumn.AddThemeConstantOverride("separation", 8);
-		workspaceRow.AddChild(centerColumn);
+		_lblKolHeader.AddThemeFontSizeOverride("font_size", 12);
+		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.86f, 0.48f));
+		kolHeaderRow.AddChild(_lblKolHeader);
 
-		// 快讯横幅置于中央列顶部，宽度受中央列自动约束，绝不覆盖左右抽屉！
-		BuildNewsBanner(centerColumn, hudTheme);
-
-		// 中间完全透明留白，把 3D 视野与所有鼠标手势 100% 交给地图！
-		centerColumn.AddChild(new Control
-		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
-			MouseFilter = Control.MouseFilterEnum.Ignore
-		});
-
-		// 底部全城实时互动与流式思考广场：自动夹在左右抽屉之间动态伸缩，零重叠！
-		BuildLiveChatFeed(centerColumn, hudTheme);
-
-		// ---------- 2C. 右侧 KOL 共决榜 + 分层卡片化 NPC 透视抽屉（284px 优雅窄栏） ----------
-		_rightDrawerPanel = CreateGlassPanel(hudTheme, alpha: 0.88f, padX: 8, padY: 8, radius: 10);
-		_rightDrawerPanel.CustomMinimumSize = new Vector2(284f, 0f);
-		_rightDrawerPanel.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
-		_rightDrawerPanel.ClipContents = true;
-		workspaceRow.AddChild(_rightDrawerPanel);
-
-		var rightBox = new VBoxContainer
-		{
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-			SizeFlagsVertical = Control.SizeFlags.ExpandFill
-		};
-		rightBox.AddThemeConstantOverride("separation", 6);
-		_rightDrawerPanel.AddChild(rightBox);
-
-		var focusRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-		focusRow.AddThemeConstantOverride("separation", 4);
-		var btnFocusLeader = CreateCompactButton("👑 聚焦KOL", 12, new Color(1.0f, 0.88f, 0.52f));
-		btnFocusLeader.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		var btnFocusLeader = CreateCompactButton("👑 聚焦", 11, new Color(1.0f, 0.88f, 0.52f));
+		btnFocusLeader.TooltipText = "镜头聚焦至当前影响力最高的 KOL";
 		btnFocusLeader.Pressed += () =>
 		{
 			var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: 1);
@@ -998,42 +2203,8 @@ public partial class MainSandboxController : Node3D
 			if (target != null)
 				FocusNpcById(target.Id, zoomDistance: 58f);
 		};
-		focusRow.AddChild(btnFocusLeader);
-
-		var btnRandNpc = CreateCompactButton("🎲 随机NPC", 12);
-		btnRandNpc.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-		btnRandNpc.Pressed += () =>
-		{
-			var alive = _engine.Agents.Where(a => a.IsAlive).ToList();
-			if (alive.Count > 0)
-			{
-				int randId = alive[Random.Shared.Next(alive.Count)].Id;
-				FocusNpcById(randId, zoomDistance: 40f);
-			}
-		};
-		focusRow.AddChild(btnRandNpc);
-
-		var btnHideRight = CreateCompactButton("×", 12, new Color(0.68f, 0.76f, 0.88f));
-		btnHideRight.TooltipText = "收起右侧透视抽屉（可从顶部 👤透视 重新打开）";
-		btnHideRight.Pressed += () =>
-		{
-			_rightDrawerPanel.Visible = false;
-			UpdateDrawerToggleStyle(_btnToggleRightDrawer, false);
-		};
-		focusRow.AddChild(btnHideRight);
-		rightBox.AddChild(focusRow);
-
-		// 右侧卡片 1：KOL 共决榜（0 KOL 时自动折叠成 1 行优雅空态提示，绝不留黑洞！）
-		var kolCard = CreateSubCard(rightBox, title: null);
-		_lblKolHeader = new Label
-		{
-			Text = "KOL 共决榜",
-			AutowrapMode = TextServer.AutowrapMode.WordSmart,
-			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
-		};
-		_lblKolHeader.AddThemeFontSizeOverride("font_size", 12);
-		_lblKolHeader.AddThemeColorOverride("font_color", new Color(0.98f, 0.86f, 0.48f));
-		kolCard.AddChild(_lblKolHeader);
+		kolHeaderRow.AddChild(btnFocusLeader);
+		kolCard.AddChild(kolHeaderRow);
 
 		_lblKolEmptyHint = new Label
 		{
@@ -1073,7 +2244,79 @@ public partial class MainSandboxController : Node3D
 			kolListBox.AddChild(btn);
 		}
 
-		// 右侧卡片 2：NPC 身份、3 维直观彩色状态条 + 分色语义详情（占满剩余高度，自身丝滑滚轮无嵌套冲突！）
+		// ---------- 2B. 中央安全自由 3D 视窗列（顶部嵌快讯横幅 + 中间全透明透传 + 底部嵌动态广场，永不撞左右抽屉！） ----------
+		var centerColumn = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		centerColumn.AddThemeConstantOverride("separation", 8);
+		workspaceRow.AddChild(centerColumn);
+
+		// 快讯横幅置于中央列顶部，宽度受中央列自动约束，绝不覆盖左右抽屉！
+		BuildNewsBanner(centerColumn, hudTheme);
+
+		// 中间完全透明留白，把 3D 视野与所有鼠标手势 100% 交给地图！
+		centerColumn.AddChild(new Control
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		});
+
+		// 底部全城实时互动与流式思考广场：自动夹在左右抽屉之间动态伸缩，零重叠！
+		BuildLiveChatFeed(centerColumn, hudTheme);
+
+		// ---------- 2C. 右侧单人深度透视抽屉（272px 专注个人档案，与左侧 256px 视觉均衡） ----------
+		_rightDrawerPanel = CreateGlassPanel(hudTheme, alpha: 0.88f, padX: 8, padY: 8, radius: 10);
+		_rightDrawerPanel.CustomMinimumSize = new Vector2(272f, 0f);
+		_rightDrawerPanel.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
+		_rightDrawerPanel.ClipContents = true;
+		workspaceRow.AddChild(_rightDrawerPanel);
+
+		var rightBox = new VBoxContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ExpandFill
+		};
+		rightBox.AddThemeConstantOverride("separation", 6);
+		_rightDrawerPanel.AddChild(rightBox);
+
+		var focusRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		focusRow.AddThemeConstantOverride("separation", 4);
+		var lblRightTitle = new Label
+		{
+			Text = "👤 市民深度透视",
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		lblRightTitle.AddThemeFontSizeOverride("font_size", 13);
+		lblRightTitle.AddThemeColorOverride("font_color", new Color(0.92f, 0.96f, 1.0f));
+		focusRow.AddChild(lblRightTitle);
+
+		var btnRandNpc = CreateCompactButton("🎲 随机NPC", 12);
+		btnRandNpc.Pressed += () =>
+		{
+			var alive = _engine.Agents.Where(a => a.IsAlive).ToList();
+			if (alive.Count > 0)
+			{
+				int randId = alive[Random.Shared.Next(alive.Count)].Id;
+				FocusNpcById(randId, zoomDistance: 40f);
+			}
+		};
+		focusRow.AddChild(btnRandNpc);
+
+		var btnHideRight = CreateCompactButton("×", 12, new Color(0.68f, 0.76f, 0.88f));
+		btnHideRight.TooltipText = "收起右侧透视抽屉（可从顶部 👤透视 重新打开）";
+		btnHideRight.Pressed += () =>
+		{
+			_rightDrawerPanel.Visible = false;
+			UpdateDrawerToggleStyle(_btnToggleRightDrawer, false);
+		};
+		focusRow.AddChild(btnHideRight);
+		rightBox.AddChild(focusRow);
+
+		// 右侧卡片：NPC 身份、3 维直观彩色状态条 + 分色语义详情（占满全栏高度，自身丝滑滚轮无嵌套冲突！）
 		var npcCard = CreateSubCard(rightBox, title: null, expandVertical: true);
 
 		_lblNpcHeader = new Label
@@ -1123,11 +2366,146 @@ public partial class MainSandboxController : Node3D
 		UpdateDrawerToggleStyle(_btnToggleLeftDrawer, true);
 		UpdateDrawerToggleStyle(_btnToggleRightDrawer, true);
 
-		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏与保密危机线索观察窗（初始隐藏）
+		// 构建 P2 16:9 纯净观演 HUD（置于弹窗层下方，默认启用，支持 F2 无缝切换与一键恢复导播）
+		_broadcastHud = new BroadcastHudController(canvas, hudTheme, ToggleBroadcastMode, () => _autoDirector.ResumeImmediately(), npcId =>
+		{
+			if (_engine == null || npcId < 0 || npcId >= _engine.Agents.Count) return;
+			_selectedNpcId = npcId;
+			var target = _engine.Agents[npcId];
+			_followSelectedNpc = true;
+			_autoDirector.ResumeImmediately();
+			_autoDirector.TriggerPriorityEventShot(new BroadcastEvent(
+				BroadcastEventTier.A_Drama, 95, "avatar_click", $"特写 · {target.Name}", npcId, target.X, target.Z, true, _broadcastClockSec));
+			_llmScheduler.Gate.Enqueue(npcId, TriggerPriority.P0_PlayerSelected, "观众点击头像聚焦特写", _broadcastClockSec, bypassCooldown: true);
+			RefreshHudText();
+		});
+		ApplyBroadcastModeVisibility();
+
+		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏、保密危机线索观察窗与开局三阶段预热 Loading 罩层
 		BuildEndgameOverlay(canvas, hudTheme);
 		BuildArchiveLibraryOverlay(canvas, hudTheme);
 		BuildEvolutionOverlay(canvas, hudTheme);
 		BuildCrisisOverlay(canvas, hudTheme);
+		BuildPreloadOverlay(canvas, hudTheme);
+	}
+
+	private void BuildPreloadOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_loadingBackdrop = new ColorRect
+		{
+			Name = "PreloadLoadingBackdrop",
+			Visible = false,
+			Color = new Color(0.03f, 0.05f, 0.10f, 0.68f),
+			MouseFilter = Control.MouseFilterEnum.Stop
+		};
+		_loadingBackdrop.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+		canvas.AddChild(_loadingBackdrop);
+
+		var center = new CenterContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		center.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+		_loadingBackdrop.AddChild(center);
+
+		var card = CreateGlassPanel(hudTheme, alpha: 0.94f, padX: 24, padY: 20, radius: 14);
+		card.CustomMinimumSize = new Vector2(560f, 0f);
+		center.AddChild(card);
+
+		var vbox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		vbox.AddThemeConstantOverride("separation", 10);
+		card.AddChild(vbox);
+
+		_lblLoadingTitle = new Label
+		{
+			Text = "⏳ 沙盒世界预热中...",
+			HorizontalAlignment = HorizontalAlignment.Left
+		};
+		_lblLoadingTitle.AddThemeFontSizeOverride("font_size", 20);
+		_lblLoadingTitle.AddThemeColorOverride("font_color", new Color(0.95f, 0.98f, 1.0f));
+		vbox.AddChild(_lblLoadingTitle);
+
+		_lblLoadingEngine = new Label
+		{
+			Text = "正在初始化大模型引擎...",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblLoadingEngine.AddThemeFontSizeOverride("font_size", 12);
+		_lblLoadingEngine.AddThemeColorOverride("font_color", new Color(0.56f, 0.84f, 1.0f));
+		vbox.AddChild(_lblLoadingEngine);
+
+		var progRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		progRow.AddThemeConstantOverride("separation", 10);
+		_barLoadingProgress = new ProgressBar
+		{
+			MinValue = 0,
+			MaxValue = 100,
+			Value = 5,
+			ShowPercentage = false,
+			CustomMinimumSize = new Vector2(0, 14),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+		};
+		var fillStyle = new StyleBoxFlat { BgColor = new Color(0.22f, 0.74f, 0.98f, 1.0f) };
+		fillStyle.SetCornerRadiusAll(6);
+		var bgStyle = new StyleBoxFlat { BgColor = new Color(0.11f, 0.16f, 0.26f, 0.95f) };
+		bgStyle.SetCornerRadiusAll(6);
+		_barLoadingProgress.AddThemeStyleboxOverride("fill", fillStyle);
+		_barLoadingProgress.AddThemeStyleboxOverride("background", bgStyle);
+		progRow.AddChild(_barLoadingProgress);
+
+		_lblLoadingPercent = new Label { Text = "5%", CustomMinimumSize = new Vector2(44, 0), HorizontalAlignment = HorizontalAlignment.Right };
+		_lblLoadingPercent.AddThemeFontSizeOverride("font_size", 13);
+		_lblLoadingPercent.AddThemeColorOverride("font_color", new Color(0.75f, 0.92f, 1.0f));
+		progRow.AddChild(_lblLoadingPercent);
+		vbox.AddChild(progRow);
+
+		var stepsBox = CreateSubCard(vbox, "开局三阶段预热状态（冻结时钟 · 零倒计时损耗）");
+		_lblLoadingSteps = new Label
+		{
+			Text = "⏳ 正在准备...",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_lblLoadingSteps.AddThemeFontSizeOverride("font_size", 13);
+		_lblLoadingSteps.AddThemeColorOverride("font_color", new Color(0.88f, 0.93f, 0.98f));
+		stepsBox.AddChild(_lblLoadingSteps);
+
+		var liveBox = CreateSubCard(vbox, "实时觉醒动态");
+		_lblLoadingLive = new Label
+		{
+			Text = "⚡ 正在连接 AI 引擎...",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			CustomMinimumSize = new Vector2(0, 74)
+		};
+		_lblLoadingLive.AddThemeFontSizeOverride("font_size", 12);
+		_lblLoadingLive.AddThemeColorOverride("font_color", new Color(0.78f, 0.86f, 0.96f));
+		liveBox.AddChild(_lblLoadingLive);
+
+		var actionRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		actionRow.AddThemeConstantOverride("separation", 8);
+		_btnSkipLoading = new Button
+		{
+			Text = "⏳ 等待灾难、线索与首批核心灵魂就绪后可提前进入...",
+			Disabled = true,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			CustomMinimumSize = new Vector2(0, 34)
+		};
+		_btnSkipLoading.AddThemeFontSizeOverride("font_size", 12);
+		ApplyPrimaryCtaStyle(_btnSkipLoading);
+		_btnSkipLoading.Pressed += () => FinishPreloadPhase(skipped: true);
+		actionRow.AddChild(_btnSkipLoading);
+
+		_btnLoadingSwitchMock = CreateCompactButton("🎭 离线演示秒进", 12, new Color(0.86f, 0.90f, 0.96f));
+		_btnLoadingSwitchMock.CustomMinimumSize = new Vector2(118, 34);
+		_btnLoadingSwitchMock.Pressed += () =>
+		{
+			int mockIdx = _llmPresetOptions.FindIndex(p => p.Mode == LLMRunMode.DemoMock);
+			if (mockIdx >= 0 && _optLlmTrack != null)
+			{
+				_optLlmTrack.Selected = mockIdx;
+				ApplySelectedLlmTrack(mockIdx);
+			}
+			FinishPreloadPhase(skipped: false);
+		};
+		actionRow.AddChild(_btnLoadingSwitchMock);
+		vbox.AddChild(actionRow);
 	}
 
 	private void BuildLiveChatFeed(VBoxContainer parent, Theme hudTheme)
@@ -1235,6 +2613,116 @@ public partial class MainSandboxController : Node3D
 		TrimChatFeedRows();
 	}
 
+	private void DrainCelebrationEvents()
+	{
+		if (_engine == null || _engine.PendingCelebrationEvents.Count == 0) return;
+
+		bool hasGrand = false;
+		SimulationEngine.CelebrationEvent grandEvt = default;
+		for (int i = 0; i < _engine.PendingCelebrationEvents.Count; i++)
+		{
+			var ev = _engine.PendingCelebrationEvents[i];
+			if (ev.IsGrandVictory)
+			{
+				hasGrand = true;
+				grandEvt = ev;
+			}
+			else
+			{
+				_broadcastHud?.ShowCenterMilestone(false, ev.SolvedCount, ev.TotalCount, ev.Title, ev.SolverSummary);
+				_worldRenderer.TriggerCelebrationBurst(_engine, ev.X, ev.Z, isGrandVictory: false);
+				_broadcastBus.Publish(new BroadcastEvent(
+					BroadcastEventTier.A_Drama, 92, "clue_cleared",
+					$"线索突破({ev.SolvedCount}/{ev.TotalCount})：{ev.SolverSummary} 攻克【{ev.Title}】",
+					ev.LeadNpcId, ev.X, ev.Z, true, _broadcastClockSec));
+			}
+		}
+		_engine.PendingCelebrationEvents.Clear();
+
+		if (hasGrand)
+		{
+			_broadcastHud?.ShowCenterMilestone(true, grandEvt.SolvedCount, grandEvt.TotalCount, grandEvt.Title, $"{grandEvt.AliveCount}/{grandEvt.TotalAgents} 市民幸存");
+			_worldRenderer.StartGrandCelebrationShow(_engine, durationSec: 18.0f);
+		}
+	}
+
+	private void DrainKaijuBroadcastEvents()
+	{
+		if (_engine == null || _engine.PendingKaijuBroadcastEvents.Count == 0) return;
+
+		for (int i = 0; i < _engine.PendingKaijuBroadcastEvents.Count; i++)
+		{
+			var ev = _engine.PendingKaijuBroadcastEvents[i];
+			var tier = ev.IsCritical || ev.Kind != KaijuEventKind.Ability
+				? BroadcastEventTier.S_Cataclysm
+				: BroadcastEventTier.A_Drama;
+			int prio = tier == BroadcastEventTier.S_Cataclysm ? 98 : 88;
+			string category = $"kaiju_{ev.Kind.ToString().ToLowerInvariant()}";
+			_broadcastBus.Publish(new BroadcastEvent(
+				tier,
+				prio,
+				category,
+				$"{ev.ArchetypeName}：{ev.Detail}",
+				-1,
+				ev.WorldX,
+				ev.WorldZ,
+				ForceCameraCut: true,
+				_broadcastClockSec));
+
+			if (ev.Detail.Contains("登岸", StringComparison.Ordinal))
+				_worldRenderer.TriggerWaterSplashRing(_engine, ev.WorldX, ev.WorldZ, radius: 30f);
+		}
+		_engine.PendingKaijuBroadcastEvents.Clear();
+	}
+
+	/// <summary>
+	/// 全灾种统一登场与满破拦截演出编排：强锁 S 级运镜 + FOV 冲击脉冲 + 衰减震屏 + 3s 红金/蓝金告警标题带 + 撞击帧 P0 零扣时目击发言
+	/// </summary>
+	private void ProcessDisasterOnsetCinematics(float dt)
+	{
+		if (_engine == null) return;
+		var onset = _engine.OnsetDirector;
+		var startPlan = onset.ConsumePresentationStartPlan();
+		if (startPlan != null)
+		{
+			_autoDirector.TriggerOnsetCinematicShot(startPlan);
+			_broadcastHud?.ShowOnsetBanner(startPlan);
+			_worldRenderer.TriggerOnsetFamilyVfx(_engine, startPlan, _cloudCpuLiteMode);
+			if (!_cloudCpuLiteMode)
+			{
+				float trauma = startPlan.IsMitigated ? 0.9f
+					: (startPlan.Family is DisasterOnsetFamily.QuakeRift or DisasterOnsetFamily.MeteorVolcanoBomb ? 2.6f : 1.7f);
+				_camera.TriggerCameraTrauma(trauma, startPlan.IsMitigated ? 0.6f : 1.25f);
+				_camera.TriggerFovImpulse(23.5f, 0.95f);
+			}
+			_broadcastBus.Publish(new BroadcastEvent(
+				BroadcastEventTier.S_Cataclysm,
+				100,
+				startPlan.IsMitigated ? "onset_mitigated" : "onset_strike",
+				$"{startPlan.TitleText}：{startPlan.SubtitleText}",
+				-1, startPlan.FocusX, startPlan.FocusZ, ForceCameraCut: true, _broadcastClockSec));
+		}
+
+		while (_engine.PendingOnsetImpactWitnesses.Count > 0)
+		{
+			var w = _engine.PendingOnsetImpactWitnesses.Dequeue();
+			if (!_cloudCpuLiteMode)
+			{
+				_camera.TriggerCameraTrauma(2.1f, 0.85f);
+				_camera.TriggerFovImpulse(23.5f, 0.65f);
+			}
+			if (w.WitnessNpcId >= 0 && w.WitnessNpcId < _engine.Agents.Count)
+			{
+				var npc = _engine.Agents[w.WitnessNpcId];
+				string reaction = $"天啊！{w.Plan.TitleText}！快撤！";
+				_broadcastHud?.ShowImpactWitnessSubtitle34(npc.Name, reaction);
+				_llmScheduler.EnqueueLiveSponsorP0Response(npc.Id, $"[灾爆目击] {w.Plan.TitleText}");
+			}
+		}
+
+		_broadcastHud?.UpdateOnsetOverlay(dt, onset.State != DisasterOnsetCinematicState.None);
+	}
+
 	private void DrainWorldFeedToChatPlaza()
 	{
 		if (_engine == null || _chatFeedList == null) return;
@@ -1242,6 +2730,13 @@ public partial class MainSandboxController : Node3D
 		{
 			var evt = _engine.PendingUiFeedEvents.Dequeue();
 			AppendWorldEventRow(evt);
+			_broadcastBus.TryPublishClassified(
+				evt.Text,
+				evt.PrimaryNpcId,
+				evt.WorldX,
+				evt.WorldZ,
+				_broadcastClockSec,
+				isFeaturedHero: evt.PrimaryNpcId == _selectedNpcId);
 		}
 	}
 
@@ -1294,7 +2789,7 @@ public partial class MainSandboxController : Node3D
 				_followSelectedNpc = false;
 				float sy = _engine.Layout.SampleTerrainHeight(wx, wz);
 				_camera.FocusTarget = new Vector3(wx, sy + 1f, wz);
-				_camera.Distance = Mathf.Min(_camera.Distance, 70f);
+				_camera.Distance = Mathf.Min(_camera.Distance, MiniatureBattlefieldConfig.CloseupZoomMeters);
 				_camera.UpdateTransform();
 			}
 		};
@@ -1355,7 +2850,7 @@ public partial class MainSandboxController : Node3D
 			{
 				float sy = _engine.Layout.SampleTerrainHeight(evt.WorldX, evt.WorldZ);
 				_camera.FocusTarget = new Vector3(evt.WorldX, sy, evt.WorldZ);
-				_camera.Distance = Mathf.Min(_camera.Distance, 95f);
+				_camera.Distance = Mathf.Min(_camera.Distance, MiniatureBattlefieldConfig.MidZoomMeters);
 				_camera.UpdateTransform();
 			}
 		};
@@ -1722,9 +3217,10 @@ public partial class MainSandboxController : Node3D
 
 		if (cases.Count == 0)
 		{
+			int popCnt = _engine?.Agents.Count ?? GetSelectedPureAiPopulation();
 			var emptyLbl = new Label
 			{
-				Text = "📖 资料馆目前为空（尚未积累历史卷宗）。\n\n当本局演化结束时，系统会自动把高存活轮次的完整时间轴流程、单干/抱团存活对比、管用自制工具与避坑教训沉淀为典范案例存入本馆。\n后续新局中，50 位独立 AI 将能够自主选择前往市中心【城市抗灾资料馆】查阅前人经验，一代代学会如何抵御各类灾难！",
+				Text = $"📖 资料馆目前为空（尚未积累历史卷宗）。\n\n当本局演化结束时，生还者带出或发掘入库的文明记录与观察者复盘战报会沉淀于此。\n后续新局中，全城 {popCnt} 位独立 AI 将能够自主选择前往市中心【城市抗灾资料馆】查阅前代传世文献，一代代学会如何抵御各类灾难！",
 				AutowrapMode = TextServer.AutowrapMode.WordSmart
 			};
 			emptyLbl.AddThemeFontSizeOverride("font_size", 14);
@@ -2102,7 +3598,7 @@ public partial class MainSandboxController : Node3D
 
 		if (plan == null)
 		{
-			_lblCrisisSubtitle.Text = "正在由本地大模型结合本局灾难与 50 位 NPC 职业动态随机生成隐藏危机蓝图...";
+			_lblCrisisSubtitle.Text = $"正在结合本局灾难与 {_engine.Agents.Count} 位居民职业特性动态生成隐藏危机蓝图...";
 			_crisisBackdrop.Visible = true;
 			return;
 		}
@@ -2244,6 +3740,23 @@ public partial class MainSandboxController : Node3D
 			leftSb.AppendLine($"【🧩 本局隐藏化解方案真相揭晓 ({report.CrisisSolvedSteps}/{report.CrisisTotalSteps})】");
 			for (int i = 0; i < report.CrisisSecretRevealLines.Count; i++)
 				leftSb.AppendLine(report.CrisisSecretRevealLines[i]);
+			leftSb.AppendLine("");
+		}
+		if (report.SaboteurRevealLines.Count > 0)
+		{
+			leftSb.AppendLine("【🕵️ 暗流真相揭晓】");
+			for (int i = 0; i < report.SaboteurRevealLines.Count; i++)
+				leftSb.AppendLine(report.SaboteurRevealLines[i]);
+			var detectives = _livePkEngine.BuildTopDetectives(_engine, _broadcastSuspectSlots);
+			if (detectives.Count > 0)
+			{
+				leftSb.AppendLine("【🏆 本局慧眼神探榜 Top 5】");
+				for (int i = 0; i < detectives.Count; i++)
+				{
+					var d = detectives[i];
+					leftSb.AppendLine($"  #{i + 1} {d.MaskedNickname} — 锁定 #{d.SlotNumber}{d.TargetName}");
+				}
+			}
 			leftSb.AppendLine("");
 		}
 		leftSb.AppendLine($"【宏观与死因归因】北山高地:{report.SafeZoneSurvivors}人 · 🚁乘机脱离:{report.EscapedRegionSurvivors}人 · 掩体生还:{report.ShelteredSurvivors}人 | 峰值死锁路:{report.PeakRoadDeadlockPercent:F1}% | 弃车:{report.AbandonedVehicles}辆");
@@ -2424,7 +3937,7 @@ public partial class MainSandboxController : Node3D
 	/// <summary>
 	/// 纯观察者聚焦跟拍：仅移动并锁定观察镜头，绝不干涉该 NPC 的思考顺序或自主意志
 	/// </summary>
-	private void FocusNpcById(int npcId, float zoomDistance = 52f)
+	private void FocusNpcById(int npcId, float zoomDistance = MiniatureBattlefieldConfig.CloseupZoomMeters)
 	{
 		if (npcId < 0 || npcId >= _engine.Agents.Count) return;
 		var target = _engine.Agents[npcId];
@@ -2704,7 +4217,63 @@ public partial class MainSandboxController : Node3D
 			var cp = _engine.CrisisPlan;
 			_btnOpenCrisis.Text = cp != null ? $"🧩 线索({cp.SolvedStepCount}/{cp.TotalStepCount})" : "🧩 线索(生成中)";
 		}
-		_lblLlmStats.Text = $"{_llmScheduler.StatusSummary}\n在途: {_llmScheduler.Gate.InFlightCount} · 队列: {_llmScheduler.Gate.PendingCount}";
+		string quotaTag = _engine.UseThoughtQuotaClock && _engine.PreDisasterThoughtBudget > 0
+			? $" · 配额:{_engine.PreDisasterThoughtsCompleted}/{_engine.PreDisasterThoughtBudget}"
+			: string.Empty;
+		string stockTag = _engine.SupermarketInitialStockDays > 0f
+			? $" · 超市粮:{_engine.SupermarketStockDays:F0}"
+			: string.Empty;
+		_lblLlmStats.Text = $"{_llmScheduler.StatusSummary}\n在途: {_llmScheduler.Gate.InFlightCount} · 队列: {_llmScheduler.Gate.PendingCount}{quotaTag}{stockTag}";
+
+		if (_saboteurRevealBox != null)
+		{
+			bool revealOn = _chkObserverRevealSaboteur != null && _chkObserverRevealSaboteur.ButtonPressed;
+			bool prevVis = _saboteurRevealBox.Visible;
+			_saboteurRevealBox.Visible = revealOn;
+			if (revealOn)
+			{
+				int sSlot = 0;
+				for (int i = 0; i < _engine.Agents.Count && sSlot < MaxSaboteurUiSlots; i++)
+				{
+					var sa = _engine.Agents[i];
+					if (!sa.IsSaboteur) continue;
+					_saboteurRevealNpcIds[sSlot] = sa.Id;
+					string shortMotive = sa.HiddenMotive switch
+					{
+						SaboteurMotive.DoomsdayAcceleration => "加速派",
+						SaboteurMotive.SelfishMonopoly => "独占派",
+						SaboteurMotive.ParanoidDenier => "否认派",
+						_ => "暗流"
+					};
+					string stateTag = !sa.IsAlive ? "☠️亡"
+						: sa.HasEscapedRegion ? "🚁逃"
+						: sa.IsExposedOrExpelled ? "🚫逐"
+						: sa.ParanoidAwakenedAfterBurst ? "💡停手"
+						: $"破{sa.SabotageActionsExecuted}·{sa.SuspicionScore}/3票";
+					var sb = _saboteurRevealButtons[sSlot];
+					sb.Text = $"🕵️ {sa.Name}({sa.Occupation})·{shortMotive}·{stateTag}";
+					sb.Visible = true;
+					sSlot++;
+				}
+				for (int j = sSlot; j < MaxSaboteurUiSlots; j++)
+				{
+					_saboteurRevealNpcIds[j] = -1;
+					_saboteurRevealButtons[j].Visible = false;
+				}
+				_lblSaboteurRevealHint.Visible = sSlot == 0;
+				if (sSlot == 0)
+				{
+					_lblSaboteurRevealHint.Text = _optSaboteurMode?.Selected > 0
+						? "当前局无内奸：请点下方「应用配置并开新局」生效"
+						: "当前为纯净协作局（0 名内奸）";
+				}
+				if (!prevVis) SyncLeftDrawerHeight();
+			}
+			else if (prevVis)
+			{
+				SyncLeftDrawerHeight();
+			}
+		}
 
 		var topKols = KolSystem.GetTopKols(_engine.Agents, maxCount: _kolRankButtons.Length);
 		int totalKols = _engine.Agents.Count(a => a.IsAlive && a.IsKol);
@@ -2725,7 +4294,7 @@ public partial class MainSandboxController : Node3D
 		}
 		else
 		{
-			float desiredKolH = MathF.Min(126f, topKols.Count * 28f + 4f);
+			float desiredKolH = MathF.Min(156f, topKols.Count * 28f + 4f);
 			if (MathF.Abs(_kolScroll.CustomMinimumSize.Y - desiredKolH) > 1f)
 				_kolScroll.CustomMinimumSize = new Vector2(0f, desiredKolH);
 		}
@@ -2800,6 +4369,15 @@ public partial class MainSandboxController : Node3D
 			}
 			if (n.HasAnyDistress)
 				bb.AppendLine($"[color=#FCA5A5]🚨 危急困境：{EscapeBbcode(n.GetCompactDistressTag())}[/color]");
+			if (n.IsExposedOrExpelled)
+				bb.AppendLine("[color=#F87171]🚫 已被社区公决驱逐（逐出阵营·禁入地堡与停机坪）[/color]");
+			else if (n.SuspicionScore > 0)
+				bb.AppendLine($"[color=#FBBF24]⚠️ 遭公开质询：当前累积嫌疑 {n.SuspicionScore}/{SaboteurHelper.ExpulsionVoteThreshold} 票[/color]");
+			if (_chkObserverRevealSaboteur != null && _chkObserverRevealSaboteur.ButtonPressed && n.IsSaboteur)
+			{
+				string awakeTag = n.ParanoidAwakenedAfterBurst ? " · 已灾爆觉醒停手" : "";
+				bb.AppendLine($"[color=#FB7185]👁️ [上帝透视] 隐藏破坏者 · {EscapeBbcode(SaboteurHelper.GetMotiveLabel(n.HiddenMotive))}（已破坏{n.SabotageActionsExecuted}次 · 被目击{n.SabotageActionsWitnessed}次{awakeTag}）[/color]");
+			}
 			if (n.TimesHelpedOthers > 0 || n.TimesRescued > 0)
 				bb.AppendLine($"[color=#6EE7B7]❤️ 互助记录：施救同伴 {n.TimesHelpedOthers} 次 · 获救 {n.TimesRescued} 次[/color]");
 
@@ -2838,8 +4416,9 @@ public partial class MainSandboxController : Node3D
 			if (n.VehicleId is int vid && vid >= 0 && vid < _engine.Vehicles.Count)
 			{
 				var v = _engine.Vehicles[vid];
-				string vType = v.Type switch { VehicleType.EvacuationBus => "疏散大巴", VehicleType.EmergencyRescue => "救援车", VehicleType.OffRoad => "越野车", _ => "私家车" };
-				bb.AppendLine($"[color=#93C5FD]🚗 乘车：[/color]{vType} · 油{v.FuelRatio * 100:F0}% · {v.CurrentSpeedMps:F1}m/s");
+				string destTag = !string.IsNullOrWhiteSpace(v.DestinationLabel) ? $" → {EscapeBbcode(v.DestinationLabel)}" : string.Empty;
+				string roleTag = v.PassengerIds.Count > 0 && v.PassengerIds[0] == n.Id ? "驾车" : "乘车";
+				bb.AppendLine($"[color=#93C5FD]🚗 {roleTag}：[/color]{EscapeBbcode(v.ModelDisplayName)}({v.PassengerIds.Count}/{v.Capacity}人){destTag} · 油{v.FuelRatio * 100:F0}% · {v.CurrentSpeedMps:F1}m/s");
 			}
 
 			if (n.PersonalInsights.Count > 0)

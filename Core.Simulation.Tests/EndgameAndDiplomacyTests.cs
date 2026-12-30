@@ -228,12 +228,15 @@ public sealed class EndgameAndDiplomacyTests
         v.IsAbandoned = false;
         v.IsDestroyed = false;
         v.Fuel = 0.6f; // 极少余油，几秒内必然耗尽
-        var p = engine.Agents[5];
+        var p = engine.Agents.First(a => a.CanDriveVehicle);
         p.VehicleId = v.Id;
         v.PassengerIds.Add(p.Id);
 
         for (int i = 0; i < 16; i++)
+        {
             engine.Step(dtSec: 0.5f);
+            if (v.OutOfFuel) break;
+        }
 
         Assert.True(v.OutOfFuel, "载具行驶耗尽汽油后应标记 OutOfFuel");
         Assert.True(v.IsAbandoned, "没油抛锚后载具应停止行动");
@@ -248,16 +251,14 @@ public sealed class EndgameAndDiplomacyTests
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4244, maxKols: 3);
         var engine = new SimulationEngine(cfg, new FireDisasterModule());
 
-        // 模拟和平灾前期连续运行 120 秒（旧版本 70 秒内全城车辆几乎全烧干油变成弃车）
-        for (int i = 0; i < 240; i++)
+        // 1. 没人驾驶的车辆绝不自己跑、也不烧油抛锚
+        for (int i = 0; i < 60; i++)
             engine.Step(dtSec: 0.5f, simHoursPerSec: 0.01f);
 
-        int abandonedCount = engine.Vehicles.Count(v => v.IsAbandoned);
-        Assert.Equal(0, abandonedCount);
-        Assert.True(engine.Vehicles.Count(v => v.CurrentSpeedMps > 2.0f) >= engine.Vehicles.Count / 2,
-            "灾前和平期城市车流应保持通畅活跃，不应批量跑干油抛锚");
+        Assert.Equal(0, engine.Vehicles.Count(v => v.IsAbandoned));
+        Assert.All(engine.Vehicles, v => Assert.Equal(0f, v.CurrentSpeedMps));
 
-        // 构造双车道前车抛锚场景，验证后车自动变道超车绕行不被堵死
+        // 2. 构造双车道前车抛锚 + 后车由成年人驾驶场景，验证有人驾驶后车自动变道超车绕行不被堵死
         int twoLaneEdge = Enumerable.Range(0, engine.Roads.Edges.Count)
             .First(e => engine.Roads.Edges[e].Lanes >= 2 && engine.Roads.Edges[e].LengthMeters >= 40f);
         var blocker = engine.Vehicles[0];
@@ -272,15 +273,20 @@ public sealed class EndgameAndDiplomacyTests
         blocker.IsAbandoned = true;
         blocker.CurrentSpeedMps = 0f;
 
+        var driver = engine.Agents.First(a => a.CanDriveVehicle);
         follower.CurrentEdgeId = twoLaneEdge;
         follower.LaneSlot = 0;
         follower.EdgeProgress = 0.48f;
         follower.IsAbandoned = false;
         follower.Fuel = follower.MaxFuel;
+        follower.PassengerIds.Clear();
+        follower.TryBoardPassenger(driver.Id);
+        driver.VehicleId = follower.Id;
+        driver.CurrentAction = ActionType.LiveNormally;
 
         engine.Step(dtSec: 0.25f, simHoursPerSec: 0.01f);
         Assert.Equal(1, follower.LaneSlot);
-        Assert.True(follower.CurrentSpeedMps > 2.0f, "后车应自动切换至空车道绕开抛锚车辆");
+        Assert.True(follower.CurrentSpeedMps > 2.0f, "有人驾驶的后车应自动切换至空车道绕开抛锚车辆");
     }
 
     [Fact]
@@ -290,11 +296,16 @@ public sealed class EndgameAndDiplomacyTests
         var engine = new SimulationEngine(cfg, new ZombieDisasterModule());
 
         var v = engine.Vehicles[0];
+        var driver = engine.Agents.First(a => a.CanDriveVehicle && a.Id != 10);
         v.IsAbandoned = false;
         v.IsDestroyed = false;
         v.Fuel = v.MaxFuel;
         v.EdgeProgress = 0.25f;
         v.TurnBlend = 1f;
+        v.PassengerIds.Clear();
+        v.TryBoardPassenger(driver.Id);
+        driver.VehicleId = v.Id;
+        driver.CurrentAction = ActionType.LiveNormally;
         // 清理同路段前方近距离车辆，避免测试受特定随机种子偶发贴脸堵车干扰
         for (int i = 1; i < engine.Vehicles.Count; i++)
         {

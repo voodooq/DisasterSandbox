@@ -1,0 +1,44 @@
+{
+  "roster": [
+    {
+      "archetype": "BreathTitan",
+      "modelFile": "Big/Dino.gltf",
+      "minionModelFile": null,
+      "targetHeightMeters": 50.0,
+      "tintHex": "#3C5E5A",
+      "accentEmissionHex": "#26E6FF"
+    },
+    {
+      "archetype": "ApexBrawler",
+      "modelFile": "Big/Yeti.gltf",
+      "minionModelFile": null,
+      "targetHeightMeters": 42.0,
+      "tintHex": "#6E5A4F",
+      "accentEmissionHex": "#FF8C32"
+    },
+    {
+      "archetype": "SkySovereign",
+      "modelFile": "Flying/Dragon_Evolved.gltf",
+      "minionModelFile": null,
+      "targetHeightMeters": 38.0,
+      "tintHex": "#4F3B5E",
+      "accentEmissionHex": "#FF4D6D"
+    },
+    {
+      "archetype": "SubterraneanWorm",
+      "modelFile": "Flying/Squidle.gltf",
+      "minionModelFile": null,
+      "targetHeightMeters": 46.0,
+      "tintHex": "#5E4D3E",
+      "accentEmissionHex": "#EAB308"
+    },
+    {
+      "archetype": "BroodMatriarch",
+      "modelFile": "Flying/Armabee_Evolved.gltf",
+      "minionModelFile": "Flying/Armabee.gltf",
+      "targetHeightMeters": 35.0,
+      "tintHex": "#4A5A3A",
+      "accentEmissionHex": "#A3E635"
+    }
+  ]
+}

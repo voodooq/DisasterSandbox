@@ -51,9 +51,25 @@ public sealed class RoadNetworkBeautifier
 	private Mesh? _signWarning;
 	private Mesh? _constructionCone;
 
+	private readonly List<MultiMeshInstance3D> _spawnedBatches = new(24);
+	private Material? _weatherOverlayMat;
 	private bool _assetsLoaded;
 
 	public bool HasModularRoadAssets => _roadStraight != null && _roadBend != null && _roadIntersection != null && _roadCrossroad != null;
+
+	/// <summary>
+	/// 将全域风化与世界空间积雪/积沙覆盖层同步挂载至全部路面与街道小品 MultiMesh
+	/// </summary>
+	public void ApplyWeatherOverlay(Material? overlayMat)
+	{
+		_weatherOverlayMat = overlayMat;
+		for (int i = 0; i < _spawnedBatches.Count; i++)
+		{
+			var mmi = _spawnedBatches[i];
+			if (GodotObject.IsInstanceValid(mmi))
+				mmi.MaterialOverlay = overlayMat;
+		}
+	}
 
 	public void EnsureAssetsLoaded()
 	{
@@ -153,6 +169,7 @@ public sealed class RoadNetworkBeautifier
 	/// </summary>
 	public void Build(Node3D staticWorldRoot, CityLayout layout)
 	{
+		_spawnedBatches.Clear();
 		EnsureAssetsLoaded();
 
 		if (HasModularRoadAssets)
@@ -529,7 +546,7 @@ public sealed class RoadNetworkBeautifier
 		return new Transform3D(basis, new Vector3(x, y, z));
 	}
 
-	private static void SpawnMeshBatch(Node3D parent, string name, Mesh? mesh, List<Transform3D> transforms, Material? materialOverride = null)
+	private void SpawnMeshBatch(Node3D parent, string name, Mesh? mesh, List<Transform3D> transforms, Material? materialOverride = null)
 	{
 		if (mesh == null || transforms.Count == 0) return;
 		var mm = new MultiMesh
@@ -546,11 +563,13 @@ public sealed class RoadNetworkBeautifier
 		var mmi = new MultiMeshInstance3D
 		{
 			Name = name,
-			Multimesh = mm
+			Multimesh = mm,
+			MaterialOverlay = _weatherOverlayMat
 		};
 		if (materialOverride != null)
 			mmi.MaterialOverride = materialOverride;
 
 		parent.AddChild(mmi);
+		_spawnedBatches.Add(mmi);
 	}
 }

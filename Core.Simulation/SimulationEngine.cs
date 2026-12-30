@@ -70,6 +70,11 @@ public sealed class SimulationEngine
     /// </summary>
     public List<CivilizationRelic> CurrentRunCreatedRelics { get; } = new(16);
     public RelicSettlementSummary? LastRelicSettlement { get; private set; }
+    /// <summary>
+    /// 可选挂载的自动测试日志落盘器（默认 null，零额外开销且不影响仿真确定性）
+    /// </summary>
+    public RunTelemetryLogger? TelemetryLogger { get; set; }
+    private bool _disasterBurstTelemetryLogged;
     private float _relicStepTimerSec;
     /// <summary>
     /// 可选挂载的跨轮次「幸存者代际传承仓库」，用于老兵保留记忆复生、新人补满人口与多轮存活趋势分析
@@ -81,9 +86,25 @@ public sealed class SimulationEngine
     public GenerationRunMetric? LastGenerationMetric { get; private set; }
 
     /// <summary>
+    /// 线索突破与全城大捷庆祝演出事件（由表现层消费，驱动屏幕正中文字特写、全员欢呼与 3D 烟花彩带秀）
+    /// </summary>
+    public readonly record struct CelebrationEvent(
+        bool IsGrandVictory,
+        int SolvedCount,
+        int TotalCount,
+        string Title,
+        string SolverSummary,
+        int LeadNpcId,
+        float X,
+        float Z,
+        int AliveCount,
+        int TotalAgents);
+
+    /// <summary>
     /// 本局动态随机生成的隐藏灾前化解危机方案（局中保密，待 AI 交流摸索或终局揭晓）
     /// </summary>
     public CrisisSolutionPlan? CrisisPlan { get; private set; }
+    public List<CelebrationEvent> PendingCelebrationEvents { get; } = new(8);
     public List<ArchiveTimelineStep> TimelineLog { get; } = new(48);
     public ArchiveSaveOutcome? LastArchiveOutcome { get; private set; }
     public int ArchiveStudiesThisRun { get; private set; }
@@ -98,9 +119,105 @@ public sealed class SimulationEngine
     /// 城郊固定应急停机坪与 8 座应急直升机（每局 1 架次，唯一可彻底脱离受灾城市的特殊载具枢纽）
     /// </summary>
     public EvacuationHelipad Helipad { get; }
+    /// <summary>
+    /// 全灾种统一登场与满破拦截演出状态机（零改动 Engine.TimeScale）
+    /// </summary>
+    public DisasterOnsetDirector OnsetDirector { get; } = new();
+    /// <summary>
+    /// 撞击帧（~3.5s）落地瞬间待表现层以 P0 零扣时唤醒的最近目击存活市民队列
+    /// </summary>
+    public Queue<DisasterOnsetImpactEvent> PendingOnsetImpactWitnesses { get; } = new();
+    private bool[]? _onsetAliveGuardSnapshot;
+
+    /// <summary>
+    /// P1 NPC 动态增强器（步行三级卡住看门狗、抵达检测与视觉逻辑分离的空档表演层）
+    /// </summary>
+    public NpcLivelinessTracker Liveliness { get; } = new();
+    // 第二期「暗流」隐藏破坏者记录（终局「暗流真相揭晓」与黑匣子日志专用，局中绝不泄露身份！）
+    public List<SabotageEventRecord> SabotageHistory { get; } = new(32);
+    public List<AccusationRecord> AccusationHistory { get; } = new(32);
+    public List<string> RecentSabotageAlertHints { get; } = new(4);
     public int EscapedRegionCount { get; private set; }
     public const int MaxBuiltShelters = 12;
     public const float RegionalEscapeMinFoodDays = 1.2f;
+
+    // ---------- 第一期：认知配额双轨时钟与有限库存超市 ----------
+    /// <summary>
+    /// 是否启用「灾前认知配额双轨时钟」：仅在真实大模型纯 AI 模式下开启。
+    /// 开启后，灾前倒计时/代谢/施工/预热进度严格跟随完成的 AI 主思考次数 Δh 推进，
+    /// 保证线上 1.2s 与本地 18s 在灾前拥有严格等量总思考次数；灾爆后（T <= 0）自动切回真实物理时间！
+    /// </summary>
+    public bool UseThoughtQuotaClock { get; set; }
+    public int PreDisasterThoughtBudget { get; private set; }
+    public int PreDisasterThoughtsCompleted { get; private set; }
+    public int TotalAiDecisionsCount { get; set; }
+    public int CrisisEvalCallsCount { get; set; }
+    public int CrisisEvalSkippedCount { get; set; }
+    public float ThoughtDeltaHours => PreDisasterThoughtBudget > 0
+        ? MathF.Max(0.01f, Config.CountdownHours / PreDisasterThoughtBudget)
+        : 0.1f;
+
+    /// <summary>
+    /// 有限库存城市超市物资池（天粮）：按人口初始化，市民必须实地抵达超市 24m 内领取，抢空即止，杜绝凭空无限印粮！
+    /// </summary>
+    public float SupermarketInitialStockDays { get; private set; }
+    public float SupermarketStockDays { get; private set; }
+    public bool SupermarketEmptyAnnounced { get; private set; }
+
+    /// <summary>
+    /// 按人口自适应计算灾前统一认知配额总思考次数（单一数据源）：
+    /// - 24 人局：K = 5（共 120 次主思考）；
+    /// - 50 人局：K = 3（共 150 次主思考）；
+    /// - 24~50 人间线性平滑插值，确保本地灾前控制在 25~30 分钟区间。
+    /// </summary>
+    public static int ComputePreDisasterThoughtBudget(int populationCount)
+    {
+        int pop = Math.Max(1, populationCount);
+        if (pop <= 24) return Math.Max(24, pop * 5);
+        if (pop >= 50) return pop * 3;
+        double ratio = (pop - 24) / 26.0;
+        return (int)Math.Round(120.0 + ratio * 30.0);
+    }
+
+    /// <summary>
+    /// 在认知配额双轨时钟下，每完成 1 次真实 AI 主思考调用一次（裁判判卷严禁调用，保证判卷 0 扣时！）：
+    /// 推进固定的逻辑小时 Δh（倒计时、代谢、最终部署、停机坪预热）。
+    /// </summary>
+    public float AdvancePreDisasterThoughtClock()
+    {
+        TotalAiDecisionsCount++;
+        if (!UseThoughtQuotaClock || IsCompleted || RemainingCountdownHours <= 0f)
+            return 0f;
+
+        float dtHours = MathF.Min(RemainingCountdownHours, ThoughtDeltaHours);
+        PreDisasterThoughtsCompleted++;
+        ElapsedSimHours += dtHours;
+        RemainingCountdownHours = MathF.Max(0f, RemainingCountdownHours - dtHours);
+
+        // 触发前兆事件（若刚跨越前兆节点）
+        foreach (var d in Disasters)
+        {
+            if (RemainingCountdownHours > 0f)
+                d.OnPrecursorTick(Grid, Agents, RemainingCountdownHours, ElapsedSimHours);
+        }
+
+        // 同步代谢、口粮分配、最终部署与停机坪预热倒计时（dtSec=0f 确保不重复推动 3D 位置）
+        Kols.Step(Agents, _spatial, Grid, SocialChaosLevel, ElapsedSimHours, dtSec: 0f, dtHours, _rng, Config.PureAiMode);
+        StepCrisisDeploymentAndMitigation(dtHours);
+        if (Helipad.State == EvacAircraftState.WarmingUp && !IsCompleted)
+        {
+            float padHaz = Grid.SampleHazardAt(Helipad.X, Helipad.Z);
+            if (padHaz < 0.35f)
+            {
+                float speedMul = Helipad.BoardedNpcIds.Count >= Helipad.Capacity ? 1.25f : 1.0f;
+                Helipad.WarmupElapsedHours += dtHours * speedMul;
+                if (Helipad.WarmupElapsedHours >= Helipad.WarmupRequiredHours)
+                    ExecuteEvacAircraftDeparture();
+            }
+        }
+
+        return dtHours;
+    }
     /// <summary>
     /// 供表现层底部互动广场实时消费的事件队列（含 NPC 死因、争斗、抢粮、结盟、站队与造物）
     /// </summary>
@@ -169,8 +286,12 @@ public sealed class SimulationEngine
             _edgeVehicles[i] = new List<int>(8);
 
         RemainingCountdownHours = config.CountdownHours;
+        PreDisasterThoughtBudget = ComputePreDisasterThoughtBudget(config.PopulationCount);
+        SupermarketInitialStockDays = MathF.Round(config.PopulationCount * 2.8f, 1);
+        SupermarketStockDays = SupermarketInitialStockDays;
 
         Disasters.AddRange(disasters);
+        BindKaijuWorldContext();
         Kols = new KolSystem(config);
         Agents = SpawnAgents(config, lineageStore?.GetActiveVeteransSnapshot());
         _wasAlive = new bool[Agents.Count];
@@ -183,11 +304,86 @@ public sealed class SimulationEngine
         if (!config.PureAiMode)
             SeedInitialKols();
 
+        // 第二期「暗流」隐藏破坏者：仅在显式开启时按模式秘密抽取 1~2 名成年市民并分配动机（零广播、零泄露）
+        SeedHiddenSaboteurs();
+
         string lineageNote = StartingVeteranCount > 0
             ? $"第{GenerationNumber}轮({StartingVeteranCount}老兵+{StartingNewcomerCount}新人)"
             : $"第{GenerationNumber}轮(全员{Agents.Count}新人)";
         RecordTimelineStep("开局", $"{lineageNote}：{GetDisasterSummary()}（种子#{config.Seed}）");
     }
+
+    public KaijuInvasionModule? ActiveKaijuModule
+    {
+        get
+        {
+            for (int i = 0; i < Disasters.Count; i++)
+                if (Disasters[i] is KaijuInvasionModule km) return km;
+            return null;
+        }
+    }
+
+    public bool IsHelipadAirspaceBlockaded() =>
+        ActiveKaijuModule?.IsHelipadAirspaceBlockaded(Helipad.X, Helipad.Z) == true;
+
+    private void BindKaijuWorldContext()
+    {
+        for (int i = 0; i < Disasters.Count; i++)
+            if (Disasters[i] is KaijuInvasionModule km)
+                km.BindWorldContext(Layout, Helipad, BuiltShelters);
+    }
+
+    private int FindNearestLivingWitnessNpcId(float wx, float wz)
+    {
+        int bestId = -1;
+        float bestD2 = float.MaxValue;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft) continue;
+            float dx = a.X - wx;
+            float dz = a.Z - wz;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                bestId = a.Id;
+            }
+        }
+        return bestId;
+    }
+
+    private void DrainKaijuEvents()
+    {
+        var km = ActiveKaijuModule;
+        if (km == null || km.PendingEvents.Count == 0) return;
+
+        for (int i = 0; i < km.PendingEvents.Count; i++)
+        {
+            var ev = km.PendingEvents[i];
+            switch (ev.Kind)
+            {
+                case KaijuEventKind.Spawn:
+                    TelemetryLogger?.LogKaijuSpawn(ElapsedSimHours, RemainingCountdownHours, ev.KaijuId, ev.ArchetypeName, ev.WorldX, ev.WorldZ, km.Kaijus.FirstOrDefault(x => x.Id == ev.KaijuId)?.Spec.TargetHeightMeters ?? 42f);
+                    PushWorldFeedEvent(WorldFeedKind.Conflict, "skull_danger", $"巨兽降临：{ev.ArchetypeName} {ev.Detail}", -1, ev.WorldX, ev.WorldZ);
+                    break;
+                case KaijuEventKind.Ability:
+                    TelemetryLogger?.LogKaijuAbility(ElapsedSimHours, RemainingCountdownHours, ev.KaijuId, ev.ArchetypeName, ev.Detail, ev.WorldX, ev.WorldZ);
+                    PushWorldFeedEvent(WorldFeedKind.Conflict, "fire_panic", $"巨兽技能：{ev.ArchetypeName} {ev.Detail}", -1, ev.WorldX, ev.WorldZ);
+                    break;
+                case KaijuEventKind.Retreat:
+                    TelemetryLogger?.LogKaijuRetreat(ElapsedSimHours, RemainingCountdownHours, ev.KaijuId, ev.ArchetypeName, ev.Detail);
+                    PushWorldFeedEvent(WorldFeedKind.Alliance, "salute_rally", $"巨兽撤退：{ev.ArchetypeName} {ev.Detail}", -1, ev.WorldX, ev.WorldZ);
+                    break;
+            }
+        }
+        // 保留供外部表现层 BroadcastEventBus 消费的副本，由表现层自行清空或按需轮询
+        for (int i = 0; i < km.PendingEvents.Count; i++)
+            PendingKaijuBroadcastEvents.Add(km.PendingEvents[i]);
+        km.PendingEvents.Clear();
+    }
+
+    public List<KaijuTelemetryEvent> PendingKaijuBroadcastEvents { get; } = new(16);
 
     public string GetDisasterSummary() =>
         Disasters.Count > 0 ? string.Join(" + ", Disasters.Select(d => d.Name)) : "未知灾难";
@@ -209,6 +405,7 @@ public sealed class SimulationEngine
 
         Disasters.Clear();
         Disasters.AddRange(list);
+        BindKaijuWorldContext();
 
         // 同步主异变视觉雾色（取首个 ProceduralDisasterModule 的主题色）
         foreach (var d in Disasters)
@@ -366,6 +563,19 @@ public sealed class SimulationEngine
         // 灾爆后彻底关闭灾前危机裁决，防止灾后纯求生动作再被判为灾前受挫
         if (CrisisPlan == null || IsCompleted || !actor.IsAlive || RemainingCountdownHours <= 0f) return false;
 
+        // 若最终物理部署已在进行中，有效协作尝试仅提供适度物理加速（+0.18h），不再重复触发新方案评审
+        if (CrisisPlan.FinalDeploymentActive)
+        {
+            if (eval.Advanced || eval.StepCompleted || eval.ProgressDelta > 0)
+            {
+                CrisisPlan.FinalDeploymentElapsedHours += 0.18f;
+                actor.TriggerTaskPerformance(NpcTaskKind.Repair, 22.0f);
+                StepCrisisDeploymentAndMitigation(0f);
+                return true;
+            }
+            return false;
+        }
+
         var evaluable = CrisisPlan.GetEvaluableSteps();
         CrisisStep? step = null;
         if (eval.MatchedStepIndex is int mIdx)
@@ -378,105 +588,228 @@ public sealed class SimulationEngine
                     break;
                 }
             }
+
+            // 严格步骤顺序锁：若裁判返回了尚未解锁的后续步骤（前一步未达 80% / 未完成），严禁跳步抢跑！
+            if (step == null)
+            {
+                var lockedStep = CrisisPlan.Steps.FirstOrDefault(s => s.StepIndex == mIdx && !s.IsSolved);
+                if (lockedStep != null)
+                {
+                    string lockMsg = $"（严格步骤顺序锁：前序步骤尚未推进至80%/完成，不可跳步提前推进第{lockedStep.StepIndex}步）";
+                    var lockRec = new CrisisAttemptRecord(
+                        ElapsedSimHours, actor.Id, $"{actor.Occupation}{actor.Name}", lockedStep.StepIndex,
+                        approach.Length > 48 ? approach[..48] : approach, false, false, lockedStep.ProgressPercent,
+                        $"{eval.Feedback}{lockMsg}");
+                    CrisisPlan.AttemptHistory.Insert(0, lockRec);
+                    if (CrisisPlan.AttemptHistory.Count > 32)
+                        CrisisPlan.AttemptHistory.RemoveAt(CrisisPlan.AttemptHistory.Count - 1);
+                    TelemetryLogger?.LogCrisisEval(
+                        ElapsedSimHours, RemainingCountdownHours, actor.Id, $"{actor.Occupation}{actor.Name}",
+                        lockedStep.StepIndex, lockedStep.ProgressPercent, lockedStep.ProgressPercent, 0f,
+                        false, false, false, lockRec.Feedback);
+                    return false;
+                }
+            }
         }
-        step ??= CrisisPlan.GetCurrentActiveStep();
+        step ??= evaluable.Count > 0 ? evaluable[0] : CrisisPlan.GetCurrentActiveStep();
         if (step == null) return false;
+
+        int evalProgressBefore = step.ProgressPercent;
+        float evalCountdownBefore = RemainingCountdownHours;
 
         int rawDelta = Math.Clamp(eval.ProgressDelta, 0, 100);
         if (eval.StepCompleted && rawDelta < 60) rawDelta = 100;
 
-        // 物理执行摩擦 1：单次推进上限（Ⅰ~Ⅳ级 35%/30%/25%/22%）、硬核物理验证冷却（2.2h~4.0h 期间零蚂蚁搬家）与禁止同一人连刷自嗨！
-        int singleCap = Math.Clamp(CrisisPlan.DifficultySpec.SingleAttemptProgressCap, 20, 40);
+        // 协作与特殊能力者门槛（已取消人为时间冷却限制，100% 考验 AI 能否识别专业分工、现场携带实体装备并真正团队合作！）：
+        // 1) 单次推进上限（Ⅰ~Ⅳ级 24%/22%/20%/18%），杜绝 2~3 人传球 20 分钟速通灭城危机；
+        // 2) 禁止同一人连续独自推进同一步（换另一位同伴接力可立即推进，零时间等待）。
+        int singleCap = Math.Clamp(CrisisPlan.DifficultySpec.SingleAttemptProgressCap, 15, 30);
         int delta = (eval.Advanced || eval.StepCompleted || rawDelta > 0)
             ? Math.Min(Math.Max(rawDelta, eval.StepCompleted ? singleCap : 0), singleCap)
             : 0;
 
-        float cooldownHours = MathF.Max(1.0f, CrisisPlan.DifficultySpec.StepCooldownHours);
+        // 收口期防过度拒签保护（progress >= 90%）：
+        // 若本地裁判因“进度已达97%/已近完成/无新维度”过度抠门判 0 推进，但行动者已换人、方案切题有具体动作、
+        // 且评语未指出空喊/缺工具/偏题等硬伤，引擎给予收口保底增量（后续仍须通过 KOL/装备/人数门槛校验）。
+        bool closingRescueTriggered = false;
+        if (delta == 0
+            && evalProgressBefore >= 90
+            && step.LastContributorNpcId != actor.Id
+            && !string.IsNullOrWhiteSpace(approach)
+            && approach.Trim().Length >= 8
+            && IsOvercautiousClosingRefusal(eval.Feedback))
+        {
+            delta = Math.Max(1, 100 - evalProgressBefore);
+            closingRescueTriggered = true;
+        }
+
+        float cooldownHours = MathF.Max(0f, CrisisPlan.DifficultySpec.StepCooldownHours);
         string frictionNote = string.Empty;
         if (delta > 0 && step.ProgressPercent > 0)
         {
-            bool samePersonRepeat = step.LastContributorNpcId == actor.Id && (ElapsedSimHours - step.LastProgressSimHour < 3.5f);
-            bool verificationCooling = (ElapsedSimHours - step.LastProgressSimHour) < cooldownHours;
+            bool samePersonRepeat = step.LastContributorNpcId == actor.Id;
+            bool verificationCooling = cooldownHours > 0.001f && (ElapsedSimHours - step.LastProgressSimHour) < cooldownHours;
             if (samePersonRepeat)
             {
                 delta = 0;
-                frictionNote = "（需换其他同伴交叉验证/协作接力，同一人短时间内不可连续刷满进度）";
+                frictionNote = "（同一步骤不可由同一人连续独自推进，必须换另一位同伴协作接力验证）";
             }
             else if (verificationCooling)
             {
-                // 硬冷却防蚂蚁搬家：现场核验/实验未落地前不再白送 +8%（防止 7 人在 0.8h 内口头轮番堆满进度条）
                 float remCool = MathF.Max(0.1f, cooldownHours - (ElapsedSimHours - step.LastProgressSimHour));
                 delta = 0;
                 frictionNote = $"（现场核验尚在进行，还需约{remCool:F1}h落地后方可进入下一阶段推进）";
             }
         }
 
-        // 物理执行摩擦 1A：若裁判评语明确指出“缺乏/尚缺/未能/未涉及”等关键短板，50% 以上已进入实体落地期，不可靠重复半成品设想硬堆满 100%！
+        // 跨步骤复读硬拦截：严禁直接复制已攻克前序步骤的话术（如第4~6步仍复读第1步“排查图纸锁主阀”）蒙混过关！
+        if (delta > 0 && CrisisPlan.IsCrossStepRepeatedApproach(step.StepIndex, approach, out int repeatedFromStep))
+        {
+            delta = 0;
+            frictionNote = $"（跨步复读拦截：该方案与第{repeatedFromStep}步已采纳话术高度雷同，请围绕第{step.StepIndex}步专属目标提交新实操方案）";
+        }
+
+        // 若裁判评语明确指出“缺乏/尚缺/未能/未涉及”等关键短板，50% 以上已进入实体落地期，不可靠重复半成品设想硬堆满 100%！
+        bool hasPartialGapFeedback = HasPartialGapOrNoOnsiteFeedback(eval.Feedback);
         if (delta > 0 && step.ProgressPercent >= 50 && HasCriticalMissingGap(eval.Feedback))
         {
             delta = 0;
             frictionNote = "（方向已明但方案仍缺核心条件/实体措施，50%以上须补齐所缺环节方可继续推进）";
         }
+        else if (delta > 0 && hasPartialGapFeedback)
+        {
+            // 堵死裁判放水：评语已明确点出“未现场协同 / 无现场同伴 / 未涉及目标 / 缺核心维度”时，代码层强制压低增量（<=5%）并严禁收口至 100%！
+            delta = Math.Min(delta, 5);
+            frictionNote = "（裁判指出尚缺现场协同或关键维度，引擎已压低增量至<=5%且禁止收口至100%）";
+        }
 
         bool isFinalExecStep = CrisisPlan.Steps.Count > 0 && step.StepIndex == CrisisPlan.Steps[^1].StepIndex;
         bool completedNow = false;
         bool startedDeploymentNow = false;
+        bool recordedNewRelayContributor = false;
 
         if (delta > 0)
         {
             int projectedProgress = Math.Min(100, step.ProgressPercent + delta);
+            if (hasPartialGapFeedback && projectedProgress >= 100)
+            {
+                projectedProgress = Math.Min(95, Math.Max(step.ProgressPercent, 95));
+                delta = Math.Max(0, projectedProgress - step.ProgressPercent);
+            }
 
-            // 物理执行摩擦 1B：检查实体工具与「需 KOL 统一领导」硬门槛（外交步 / 最终全城同步执行步绝不能靠散兵游勇单打独斗完成！）
-            int cityActiveTools = 0;
-            for (int i = 0; i < Agents.Count; i++)
-                if (Agents[i].IsAlive && Agents[i].EquippedTool != null)
-                    cityActiveTools++;
+            // 特殊能力者与真实物理协作硬门槛（全靠真实线索发掘、现场 28m 实体协同、装备落地与团队/KOL 真正协作！）：
+            int reqPublicClues = CrisisPlan.GetRequiredPublicCluesForStep(step.StepIndex);
+            int reqKolFollowers = Math.Max(2, CrisisPlan.DifficultySpec.RequiredKolFollowers);
+            int reqFinalTools = Math.Max(1, CrisisPlan.DifficultySpec.RequiredFinalTools);
+            int reqResponders = Math.Max(2, CrisisPlan.DifficultySpec.MinExecutionResponders);
 
-            int qualifiedKolCount = CrisisSolutionPlan.CountQualifiedKols(Agents);
+            int qualifiedKolCount = CrisisSolutionPlan.CountQualifiedKols(Agents, reqKolFollowers);
             bool requiresKolLead = CrisisPlan.RequiresKolLeadership(step);
-            bool actorHasKolTeam = CrisisSolutionPlan.HasQualifiedKolBacking(actor, Agents);
+            bool actorHasKolTeam = CrisisSolutionPlan.HasQualifiedKolBacking(actor, Agents, reqKolFollowers);
+            int onsiteToolCount = CrisisSolutionPlan.CountOnsiteTools(actor, Agents, radiusMeters: 28f);
+            int teamOrOnsiteTools = CrisisSolutionPlan.CountTeamOrOnsiteTools(actor, Agents, radiusMeters: 28f);
+            bool actorHasSpecialistOrTool = actor.EquippedTool != null || CrisisSolutionPlan.IsSpecialistOccupation(actor.Occupation);
+            bool hasOnsiteSupport40 = actor.EquippedTool != null || CrisisSolutionPlan.HasOnsiteCollaborator(actor, Agents, radiusMeters: 28f);
 
+            bool needsMorePublicClues = reqPublicClues > 0
+                && projectedProgress > 40
+                && CrisisPlan.ValidPublicClueCount < reqPublicClues;
+            bool needsOnsiteSupportAt40 = projectedProgress > 40
+                && !hasOnsiteSupport40;
             bool needsKolLeadership = requiresKolLead
                 && projectedProgress > 50
                 && (qualifiedKolCount == 0 || !actorHasKolTeam);
-            bool needsPhysicalTool = (step.RequiresToolOrResearch || isFinalExecStep)
+            bool needsOnsitePhysicalTool = (step.RequiresToolOrResearch || isFinalExecStep)
                 && projectedProgress > 60
-                && actor.EquippedTool == null
-                && cityActiveTools == 0;
+                && (isFinalExecStep
+                    ? (teamOrOnsiteTools < reqFinalTools || onsiteToolCount < 1)
+                    : (onsiteToolCount < 1 || (step.RequiresToolOrResearch && !actorHasSpecialistOrTool)));
 
-            // 物理执行摩擦 1C：标明需要多人协作的步骤，单靠 1 位市民无法独自收口（须至少 2 位不同市民参与接力验证方可越过 75% 突破线）
-            bool wouldNeedSecondPartner = step.RequiresCollaboration
-                && projectedProgress > 75
-                && !step.ContributorNpcIds.Any(cid => cid != actor.Id);
+            // 多人接力阶梯放行（彻底消除 Ⅳ 级 75% 永久死锁）：
+            // - 单人独干（distinctWithActor <= 1）或还差 >= 2 位新同伴：阶梯上限 75%（但全新接力市民有效提交必记入 Contributors 且在已在 75% 时给 +2% 象征微增）；
+            // - 多人协作且仅差 1 位新同伴（distinctWithActor >= 2 && missing == 1）：阶梯放行至 85%；
+            // - 凑齐人数（missing == 0）：彻底解锁 100%！
+            bool isNewContributor = !step.ContributorNpcIds.Contains(actor.Id);
+            int distinctWithActor = isNewContributor
+                ? step.ContributorNpcIds.Count + 1
+                : step.ContributorNpcIds.Count;
+            int missingCollaborators = Math.Max(0, reqResponders - distinctWithActor);
+            int relayCap = (step.RequiresCollaboration || isFinalExecStep) && missingCollaborators > 0
+                ? (distinctWithActor >= 2 && missingCollaborators == 1 ? 85 : 75)
+                : 100;
+            bool wouldNeedMoreCollaborators = relayCap < 100 && projectedProgress > relayCap;
 
-            if (needsKolLeadership)
+            if (needsMorePublicClues)
+            {
+                projectedProgress = Math.Max(step.ProgressPercent, 40);
+                delta = projectedProgress - step.ProgressPercent;
+                frictionNote = $"（第{step.StepIndex}步推进超过40%需全城先公开至少{reqPublicClues}条有效线索，当前仅{CrisisPlan.ValidPublicClueCount}条，请先走访交流shareClue汇总情报）";
+            }
+            else if (needsOnsiteSupportAt40)
+            {
+                projectedProgress = Math.Max(step.ProgressPercent, 40);
+                delta = projectedProgress - step.ProgressPercent;
+                frictionNote = "（40%以上进入实地协同期，须在28m内与真实同伴面对面汇合或本人持有实体装备落地，不可隔空远程推进）";
+            }
+            else if (needsKolLeadership)
             {
                 projectedProgress = Math.Max(step.ProgressPercent, 50);
                 delta = projectedProgress - step.ProgressPercent;
                 frictionNote = qualifiedKolCount == 0
-                    ? "（该阶段须由正式KOL率领至少2名追随者统一指挥完成，当前全城尚无达标KOL，最高止步50%）"
-                    : "（该阶段须由达标KOL或其阵营成员统一协同完成，单打独斗无法独立突破50%）";
+                    ? $"（该阶段须由正式KOL率领至少{reqKolFollowers}名追随者统一指挥完成，当前全城尚无达标KOL，最高止步50%）"
+                    : $"（该阶段须由达标KOL(率>={reqKolFollowers}名追随者)或其阵营成员统一协同完成，单打独斗无法独立突破50%）";
             }
-            else if (needsPhysicalTool)
+            else if (needsOnsitePhysicalTool)
             {
                 projectedProgress = Math.Max(step.ProgressPercent, 60);
                 delta = projectedProgress - step.ProgressPercent;
-                frictionNote = "（理论方向已明但全城尚无实体自制工具/阻断装备支撑，最高止步60%，需先动手造物）";
+                frictionNote = isFinalExecStep && teamOrOnsiteTools < reqFinalTools
+                    ? $"（重灾最终执行须团队与现场累计汇聚至少{reqFinalTools}件实体装备，当前仅{teamOrOnsiteTools}件，最高止步60%，需先造装备并现场协同）"
+                    : onsiteToolCount < 1
+                        ? "（60%以上进入实地操作期，须本人持实体装备或与持装备专家在28m内面对面汇合，不可隔空空喊借用工具，最高止步60%）"
+                        : "（60%以上进入专业实操阶段，须由专业能力者或持实体装备的同伴接力突破）";
             }
-            else if (wouldNeedSecondPartner)
+            else if (wouldNeedMoreCollaborators)
             {
-                projectedProgress = Math.Max(step.ProgressPercent, 75);
+                if (isNewContributor)
+                {
+                    // 新市民有效接力：按阶梯上限放行（差2人→75%、差1人→85%），若当前已在封顶处仍给 +2% 象征推进且强制记入 Contributors 绝不死锁！
+                    int steppedTarget = step.ProgressPercent < relayCap
+                        ? Math.Min(relayCap, projectedProgress)
+                        : Math.Min(Math.Min(92, relayCap + 5), step.ProgressPercent + 2);
+                    projectedProgress = Math.Max(step.ProgressPercent, steppedTarget);
+                    delta = projectedProgress - step.ProgressPercent;
+                    recordedNewRelayContributor = true;
+                }
+                else
+                {
+                    projectedProgress = Math.Max(step.ProgressPercent, relayCap);
+                    delta = projectedProgress - step.ProgressPercent;
+                }
+                frictionNote = $"（该步按本局灾难烈度须至少{reqResponders}位不同市民接力验证，当前已汇集{distinctWithActor}位，阶梯封顶{relayCap}%，还差{missingCollaborators}位新同伴协同收口）";
+            }
+            else if (evalProgressBefore >= 90 && !hasPartialGapFeedback)
+            {
+                // 90%+ 收口期：已换人、满足全部线索/现场协同/人数/装备/KOL 门槛且评语无缺项硬伤，一次性补满至 100% 避免在 95%~99% 反复空转！
+                projectedProgress = 100;
                 delta = projectedProgress - step.ProgressPercent;
-                frictionNote = "（该步需至少2位同伴协作接力验证，当前已推进至75%，待另一位同伴协同收口）";
+                if (closingRescueTriggered)
+                    frictionNote = "（90%+收口期已换人完成有效复核，直接收口定型）";
             }
 
             step.ProgressPercent = projectedProgress;
-            if (delta > 0)
+            actor.TriggerTaskPerformance(InferCrisisTaskKind(step, actor), 22.0f);
+            if (delta > 0 || recordedNewRelayContributor)
             {
                 step.ContributorNpcIds.Add(actor.Id);
                 step.LastProgressSimHour = ElapsedSimHours;
                 step.LastContributorNpcId = actor.Id;
+                step.ConsecutiveFailureCount = 0;
+                step.LastBottleneckFeedback = string.Empty;
+                step.BottleneckMeetingAnnounced = false;
                 actor.CrisisContributionsCount++;
+                if (delta >= 12)
+                    CrisisPlan.RecordAcceptedStepApproach(step.StepIndex, approach);
             }
 
             if (step.ProgressPercent >= 100)
@@ -508,9 +841,66 @@ public sealed class SimulationEngine
                 }
             }
         }
+        else
+        {
+            // 若裁判明确指出引用线索矛盾/不实/误导，自动比对并证伪内奸假线索（标 [已证伪] 并降权）！
+            if (!string.IsNullOrWhiteSpace(eval.Feedback)
+                && (eval.Feedback.Contains("矛盾", StringComparison.Ordinal)
+                    || eval.Feedback.Contains("伪造", StringComparison.Ordinal)
+                    || eval.Feedback.Contains("虚假", StringComparison.Ordinal)
+                    || eval.Feedback.Contains("误导", StringComparison.Ordinal)
+                    || eval.Feedback.Contains("不实", StringComparison.Ordinal)
+                    || eval.Feedback.Contains("相悖", StringComparison.Ordinal)))
+            {
+                int discredited = CrisisPlan.DiscreditPoisonedClueMatching($"{approach} {eval.Feedback}");
+                if (discredited > 0)
+                {
+                    string disMsg = $"🔎 伪证识破：现场核验发现公共线索存在参数矛盾，已将 {discredited} 条可疑线索标注为[已证伪]，请警惕暗中误导者！";
+                    PushSabotagePublicHint(disMsg);
+                    PushWorldFeedEvent(WorldFeedKind.Milestone, "skeptic_eye", disMsg, actor.Id, actor.X, actor.Z);
+                }
+            }
 
-        // 彻底切断裁判元评语反向污染公共线索池：仅当真正取得显著进展或攻克步骤时，且通过洁净度校验才允许入池！
-        if (completedNow || startedDeploymentNow || (eval.Advanced && delta >= 25))
+            // 受挫归因沉淀为全城共享会诊状态：连续受挫 2 次即触发全城危机障碍会诊通报，
+            // 把到底卡缺什么核心人物/实体装备广而告之，让所有 AI 转向理性分析与筹备协作，绝不排着队暴力碰壁！
+            int cityToolsNow = 0;
+            for (int i = 0; i < Agents.Count; i++)
+                if (Agents[i].IsAlive && Agents[i].EquippedTool != null)
+                    cityToolsNow++;
+            int qualKolsNow = CrisisSolutionPlan.CountQualifiedKols(Agents);
+
+            step.ConsecutiveFailureCount++;
+            step.LastFailureCityToolsSnapshot = cityToolsNow;
+            step.LastFailureQualifiedKolsSnapshot = qualKolsNow;
+            string gapText = string.IsNullOrWhiteSpace(frictionNote) ? eval.Feedback : $"{eval.Feedback} {frictionNote}";
+            step.LastBottleneckFeedback = gapText.Length > 64 ? gapText[..64] : gapText;
+
+            if (step.ConsecutiveFailureCount >= 2 && !step.BottleneckMeetingAnnounced)
+            {
+                step.BottleneckMeetingAnnounced = true;
+                string shortGap = step.LastBottleneckFeedback.Length > 42
+                    ? step.LastBottleneckFeedback[..42]
+                    : step.LastBottleneckFeedback;
+                string meetingMsg = $"📢 全城会诊通报（第{step.StepIndex}步卡在{step.ProgressPercent}%）：已确认障碍「{shortGap}」— 停止各自盲试，请推举KOL统筹、由专家先造对症装备并驾车找核心人当面汇合攻坚！";
+                RecordTimelineStep("危机障碍会诊", meetingMsg);
+                PushWorldFeedEvent(WorldFeedKind.Milestone, "salute_rally", meetingMsg, actor.Id, actor.X, actor.Z);
+                Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, meetingMsg, actor.X, actor.Z));
+
+                // 同步通报给城内所有已觉醒/持线索/专业市民，让全城立刻知情并分析缺口分工协作
+                for (int i = 0; i < Agents.Count; i++)
+                {
+                    var peer = Agents[i];
+                    if (!peer.IsAlive || peer.HasEscapedRegion) continue;
+                    if (peer.AiDecisionCount > 0 || peer.KnownClues.Count > 0 || CrisisSolutionPlan.IsSpecialistOccupation(peer.Occupation) || peer.IsKol)
+                    {
+                        peer.PushMemory(ElapsedSimHours, $"[全城会诊通报] 第{step.StepIndex}步卡在{step.ProgressPercent}%，障碍：{shortGap}。勿盲试，先找核心专家/造对症装备/推举KOL协作！", 0.94f);
+                    }
+                }
+            }
+        }
+
+        // 彻底切断裁判元评语反向污染公共线索池：仅当真正取得显著进展（>=18%）或攻克步骤时，且通过洁净度校验才允许入池！
+        if (completedNow || startedDeploymentNow || (eval.Advanced && delta >= 18))
         {
             string unlocked = !string.IsNullOrWhiteSpace(eval.UnlockedClue)
                 ? eval.UnlockedClue.Trim()
@@ -550,6 +940,21 @@ public sealed class SimulationEngine
 
         actor.PushMemory(ElapsedSimHours, $"[化解尝试] {approach} → {record.Feedback}", (completedNow || startedDeploymentNow) ? 0.96f : 0.80f);
 
+        float evalCountdownDelta = evalCountdownBefore - RemainingCountdownHours;
+        TelemetryLogger?.LogCrisisEval(
+            ElapsedSimHours,
+            RemainingCountdownHours,
+            actor.Id,
+            $"{actor.Occupation}{actor.Name}",
+            step.StepIndex,
+            evalProgressBefore,
+            step.ProgressPercent,
+            evalCountdownDelta,
+            delta > 0,
+            completedNow,
+            startedDeploymentNow,
+            record.Feedback);
+
         if (startedDeploymentNow)
         {
             string depHeadline = $"🔧 最终物理部署启动：{actor.Occupation}{actor.Name} 敲定【{step.GoalTitle}】，全城需耗时 {CrisisPlan.FinalDeploymentRequiredHours:F1}h 完成现场部署（同伴协作与自制工具可加速）！";
@@ -563,6 +968,18 @@ public sealed class SimulationEngine
             RecordTimelineStep("危机突破", headline);
             PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", headline, actor.Id, actor.X, actor.Z);
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, actor.X, actor.Z));
+            PendingCelebrationEvents.Add(new CelebrationEvent(
+                IsGrandVictory: false,
+                SolvedCount: CrisisPlan.SolvedStepCount,
+                TotalCount: CrisisPlan.TotalStepCount,
+                Title: step.GoalTitle,
+                SolverSummary: $"{actor.Occupation}{actor.Name}",
+                LeadNpcId: actor.Id,
+                X: actor.X,
+                Z: actor.Z,
+                AliveCount: AliveCount,
+                TotalAgents: Agents.Count));
+            TriggerCityWideCelebration(isGrandVictory: false, durationSec: 9.0f);
         }
         else if (delta >= 12)
         {
@@ -598,11 +1015,73 @@ public sealed class SimulationEngine
     public static bool HasCriticalMissingGap(string? feedback)
     {
         if (string.IsNullOrWhiteSpace(feedback)) return false;
-        string[] gapTokens = { "缺乏", "尚缺", "仍缺", "缺少", "未能", "尚未", "未涉及", "不足以", "还差", "缺核心", "无全城" };
+        string[] gapTokens =
+        {
+            "缺乏", "尚缺", "仍缺", "缺少", "但缺", "未能", "尚未", "未涉及",
+            "不足以", "还差", "缺核心", "无全城", "未现场协同", "无现场同伴", "无现场协同"
+        };
         for (int i = 0; i < gapTokens.Length; i++)
             if (feedback.Contains(gapTokens[i], StringComparison.Ordinal))
                 return true;
         return false;
+    }
+
+    /// <summary>
+    /// 检测裁判评语是否出现“边指出未现场协同/缺核心维度/未涉及目标，边放水给高分或判100%”的特征
+    /// </summary>
+    public static bool HasPartialGapOrNoOnsiteFeedback(string? feedback)
+    {
+        if (string.IsNullOrWhiteSpace(feedback)) return false;
+        if (HasCriticalMissingGap(feedback)) return true;
+
+        string[] partialGapTokens =
+        {
+            "未汇合", "但未", "缺爆破", "缺装备", "缺配比", "缺原料", "缺协同", "维度未", "疏散维度"
+        };
+        for (int i = 0; i < partialGapTokens.Length; i++)
+            if (feedback.Contains(partialGapTokens[i], StringComparison.Ordinal))
+                return true;
+
+        // 匹配“相距77m未现场协同 / 187m未汇合”类远程未汇合评语
+        if (feedback.Contains("相距", StringComparison.Ordinal)
+            && (feedback.Contains("未", StringComparison.Ordinal) || feedback.Contains("无", StringComparison.Ordinal)))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// 识别 90%+ 收口阶段裁判常见的“进度已近完成/无新维度”过度拒签话术（同时排除空喊/偏题/缺装备等真实硬伤）
+    /// </summary>
+    public static bool IsOvercautiousClosingRefusal(string? feedback)
+    {
+        if (string.IsNullOrWhiteSpace(feedback)) return false;
+        if (HasCriticalMissingGap(feedback)) return false;
+        string[] hardRejectTokens = { "空喊", "偏离", "未命中", "无装备", "无工具", "无实体", "不相关", "无关", "非本步", "旁支" };
+        for (int i = 0; i < hardRejectTokens.Length; i++)
+            if (feedback.Contains(hardRejectTokens[i], StringComparison.Ordinal))
+                return false;
+
+        string[] closingStallTokens = { "已近完成", "已近收口", "近收口", "进度9", "已达9", "无新维度", "补充佐证", "重复溯源", "增量有限" };
+        for (int i = 0; i < closingStallTokens.Length; i++)
+            if (feedback.Contains(closingStallTokens[i], StringComparison.Ordinal))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 唤醒全城所有存活在场市民进入欢呼或盛大欢庆视觉演出态，并轻微抚平全城恐慌情绪（零修改逻辑坐标）
+    /// </summary>
+    public void TriggerCityWideCelebration(bool isGrandVictory, float durationSec)
+    {
+        float calmDelta = isGrandVictory ? 0.55f : 0.18f;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.HasEscapedRegion || a.IsZombie) continue;
+            a.Panic = MathF.Max(0f, a.Panic - calmDelta);
+            a.TriggerCelebration(isGrandVictory, durationSec);
+        }
     }
 
     private void CompleteDisasterAvertedVictory(NPCAgent? leadActor)
@@ -612,9 +1091,31 @@ public sealed class SimulationEngine
         Array.Clear(Grid.PathogenDensity, 0, Grid.PathogenDensity.Length);
         Array.Clear(Grid.AnomalyHazard, 0, Grid.AnomalyHazard.Length);
         EndState = SimulationEndState.DisasterAvertedVictory;
+        ActiveKaijuModule?.TriggerRetreat();
+        DrainKaijuEvents();
+        var mitigatedPlan = OnsetDirector.BeginMitigatedRepel(Disasters, Layout, ActiveKaijuModule?.Kaijus.FirstOrDefault());
+        TelemetryLogger?.LogDisasterOnset(
+            ElapsedSimHours, RemainingCountdownHours,
+            mitigatedPlan.State.ToString(), mitigatedPlan.Family.ToString(),
+            mitigatedPlan.TitleText, mitigatedPlan.FocusX, mitigatedPlan.FocusZ, isMitigated: true);
+        string solverSummary = leadActor != null
+            ? $"{leadActor.Occupation}{leadActor.Name}"
+            : (string.IsNullOrWhiteSpace(CrisisPlan.FinalDeploymentLeadSummary) ? "全城协同团队" : CrisisPlan.FinalDeploymentLeadSummary);
         string winHeadline = $"🌟 奇迹！全城齐心协力破解《{CrisisPlan.Title}》({CrisisPlan.DifficultySpec.TierLabel})，成功在灾难失控前化解危机（{AliveCount}/{Agents.Count} 生还）！";
         RecordTimelineStep("化解成功", winHeadline);
         PushWorldFeedEvent(WorldFeedKind.Alliance, "salute_rally", winHeadline, leadActor?.Id ?? -1, leadActor?.X ?? 0f, leadActor?.Z ?? 0f);
+        PendingCelebrationEvents.Add(new CelebrationEvent(
+            IsGrandVictory: true,
+            SolvedCount: CrisisPlan.TotalStepCount,
+            TotalCount: CrisisPlan.TotalStepCount,
+            Title: CrisisPlan.Title,
+            SolverSummary: solverSummary,
+            LeadNpcId: leadActor?.Id ?? -1,
+            X: leadActor?.X ?? Layout.CenterSquarePoint.X,
+            Z: leadActor?.Z ?? Layout.CenterSquarePoint.Z,
+            AliveCount: AliveCount,
+            TotalAgents: Agents.Count));
+        TriggerCityWideCelebration(isGrandVictory: true, durationSec: 45.0f);
         TryFinalizeArchive();
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, winHeadline, leadActor?.X ?? 0f, leadActor?.Z ?? 0f));
     }
@@ -667,24 +1168,38 @@ public sealed class SimulationEngine
         }
         else if (!CrisisPlan.IsPartialMitigationApplied)
         {
-            // 倒计时归零仍未完成最终部署：灾难照常爆发，但前期已完成破解步骤对初始灾场产生真实物理削弱（最多 35%）
+            // 倒计时归零仍未完成最终部署：灾难照常爆发，但按全部步骤（兼容 3~6 步）的连续综合完成度计算减灾率（最高 55%，最低保留 0.45 原始强度），
+            // 同时作用于初始网格场与全部灾难模块的 HazardIntensityScale 持续扩散倍率！
             CrisisPlan.IsPartialMitigationApplied = true;
             CrisisPlan.FinalDeploymentActive = false;
             float mitigation = CrisisPlan.ComputePreIgniteMitigationRatio();
-            if (mitigation >= 0.05f)
+            if (mitigation >= 0.04f)
             {
                 CrisisPlan.AppliedMitigationPercent = MathF.Round(mitigation * 100f, 1);
-                float keepFactor = 1.0f - mitigation;
+                float keepFactor = Math.Clamp(1.0f - mitigation, 0.45f, 1.0f);
+                foreach (var d in Disasters)
+                    d.HazardIntensityScale = MathF.Min(d.HazardIntensityScale, keepFactor);
                 for (int i = 0; i < Grid.FireIntensity.Length; i++)
                 {
                     Grid.FireIntensity[i] *= keepFactor;
                     Grid.PathogenDensity[i] *= keepFactor;
                     Grid.AnomalyHazard[i] *= keepFactor;
                 }
-                string mitMsg = $"⚡ 前期阻断虽未在灾爆前彻底完工，但已完成进度成功物理削弱初始灾场 {CrisisPlan.AppliedMitigationPercent:F0}%！";
-                RecordTimelineStep("部分削弱", mitMsg);
+                string mitMsg = $"⚡ 前期破解虽未全破，但连续成果成功将灾场初始与持续强度削弱 {CrisisPlan.AppliedMitigationPercent:F0}%（保留 {keepFactor * 100f:F0}% 原始烈度）！";
+                RecordTimelineStep("阶梯减灾", mitMsg);
                 PushWorldFeedEvent(WorldFeedKind.Milestone, "craft_idea", mitMsg, -1, 0f, 0f);
                 Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, mitMsg, 0f, 0f));
+            }
+            if (!_disasterBurstTelemetryLogged)
+            {
+                _disasterBurstTelemetryLogged = true;
+                TelemetryLogger?.LogDisasterBurst(
+                    ElapsedSimHours,
+                    RemainingCountdownHours,
+                    GetDisasterSummary(),
+                    CrisisPlan.ComputeOverallProgressRatio(),
+                    CrisisPlan.AppliedMitigationPercent,
+                    RunTelemetryLogger.ResolveEffectiveHazardScale(this));
             }
         }
     }
@@ -863,11 +1378,29 @@ public sealed class SimulationEngine
             }
             else
             {
-                role = i < 10 ? AgentRole.CommunityLeader
-                    : i % 15 == 0 ? AgentRole.Doctor
-                    : i % 17 == 0 ? AgentRole.Police
-                    : i % 19 == 0 ? AgentRole.Engineer
-                    : AgentRole.Civilian;
+                if (cfg.PopulationCount < 40)
+                {
+                    // 默认 24 人紧凑小镇按比例均衡分配职业（避免前 10 人全是社区领袖导致专业能力者稀缺）
+                    int leaderQuota = Math.Clamp(cfg.PopulationCount / 5, 3, 6);
+                    int specialistQuota = Math.Clamp(cfg.PopulationCount / 10, 2, 3);
+                    int docEnd = leaderQuota + specialistQuota;
+                    int polEnd = docEnd + specialistQuota;
+                    int engEnd = polEnd + specialistQuota;
+
+                    role = i < leaderQuota ? AgentRole.CommunityLeader
+                        : i < docEnd ? AgentRole.Doctor
+                        : i < polEnd ? AgentRole.Police
+                        : i < engEnd ? AgentRole.Engineer
+                        : AgentRole.Civilian;
+                }
+                else
+                {
+                    role = i < 10 ? AgentRole.CommunityLeader
+                        : i % 15 == 0 ? AgentRole.Doctor
+                        : i % 17 == 0 ? AgentRole.Police
+                        : i % 19 == 0 ? AgentRole.Engineer
+                        : AgentRole.Civilian;
+                }
                 (npcName, occupation, gender, age, build) = NpcIdentityGenerator.GenerateWithDemographics(demoRng, role, usedNames);
 
                 // 按年龄段注入温和的统计性格先验（保持高度个体多样性，而非刻板一致）
@@ -928,6 +1461,8 @@ public sealed class SimulationEngine
                 Build = build,
                 PersonaBio = personaBio,
                 SurvivedGenerations = vet?.SurvivedRounds ?? 0,
+                SponsorTitle = vet?.SponsorTitle ?? string.Empty,
+                SponsorNickname = vet?.SponsorNickname ?? string.Empty,
                 VeteranBestToolHint = vet?.BestToolHint ?? string.Empty,
                 X = sx, Z = sz, HomeX = sx, HomeZ = sz, TargetX = sx, TargetZ = sz,
                 HeadingX = dirX, HeadingZ = dirZ,
@@ -978,22 +1513,89 @@ public sealed class SimulationEngine
         if (pavedUrbanEdges.Count == 0)
             for (int i = 0; i < Roads.Edges.Count; i++) pavedUrbanEdges.Add(i);
 
+        // 真实城市场景多型号车队分布：每个型号自动核定自身最大核载人数（2~9人），初始静泊在路边等待成年市民驾驶
+        string[] modelCycle =
+        {
+            "van",          // 9座商务疏散中巴
+            "ambulance",    // 4座医疗救护车
+            "suv",          // 7座越野SUV
+            "sedan",        // 5座三厢轿车
+            "police",       // 4座巡逻警车
+            "taxi",         // 5座出租车
+            "firetruck",    // 6座消防救援车
+            "sedan-sports", // 2座双门跑车
+            "truck",        // 3座货运卡车
+            "sedan",        // 5座三厢轿车
+            "suv",          // 7座越野SUV
+            "taxi"          // 5座出租车
+        };
+
+        // 先在各核心任务地标附近战略预置待命载具（确保医院/资料馆/超市/广场/各郊区哨站开局都有车可开），
+        // 再将剩余车辆分散停泊于不重复的城市铺装道路边，严禁全部扎堆随机在偏角。
+        var hubAnchors = new (float X, float Z)[]
+        {
+            Layout.LibraryPoint,
+            Layout.HospitalPoint,
+            Layout.SupermarketPoint,
+            Layout.CenterSquarePoint,
+            (0f, Layout.HalfSize * 0.85f),
+            (-Layout.HalfSize * 0.85f, Layout.UrbanCenterZ),
+            (MathF.Min(Layout.HalfSize * 0.85f, Layout.BeltwayRadiusX + 18f), Layout.UrbanCenterZ),
+            (0f, (Layout.NorthRingGridZ + 1) * CityLayout.RoadTileSize)
+        };
+        var usedEdges = new HashSet<int>();
+        var plannedEdges = new List<int>(cfg.VehicleCount);
+
+        for (int h = 0; h < hubAnchors.Length && plannedEdges.Count < cfg.VehicleCount; h++)
+        {
+            var anchor = hubAnchors[h];
+            int bestEdge = -1;
+            float bestD2 = float.MaxValue;
+            for (int ei = 0; ei < pavedUrbanEdges.Count; ei++)
+            {
+                int eid = pavedUrbanEdges[ei];
+                if (usedEdges.Contains(eid)) continue;
+                var e = Roads.Edges[eid];
+                var na = Roads.Nodes[e.FromNodeId];
+                var nb = Roads.Nodes[e.ToNodeId];
+                float mx = (na.X + nb.X) * 0.5f;
+                float mz = (na.Z + nb.Z) * 0.5f;
+                float d2 = (mx - anchor.X) * (mx - anchor.X) + (mz - anchor.Z) * (mz - anchor.Z);
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    bestEdge = eid;
+                }
+            }
+            if (bestEdge >= 0)
+            {
+                plannedEdges.Add(bestEdge);
+                usedEdges.Add(bestEdge);
+            }
+        }
+
+        int safetySpin = 0;
+        while (plannedEdges.Count < cfg.VehicleCount && safetySpin++ < cfg.VehicleCount * 6)
+        {
+            int cand = pavedUrbanEdges[_rng.Next(pavedUrbanEdges.Count)];
+            if (usedEdges.Count < pavedUrbanEdges.Count && !usedEdges.Add(cand))
+                continue;
+            plannedEdges.Add(cand);
+        }
+
         for (int i = 0; i < cfg.VehicleCount; i++)
         {
-            var type = i % 25 == 0 ? VehicleType.EvacuationBus
-                : i % 20 == 0 ? VehicleType.EmergencyRescue
-                : i % 12 == 0 ? VehicleType.OffRoad
-                : VehicleType.PrivateCar;
+            string modelId = modelCycle[i % modelCycle.Length];
 
-            int edgeId = pavedUrbanEdges[_rng.Next(pavedUrbanEdges.Count)];
-            float progress = 0.12f + (float)_rng.NextDouble() * 0.76f;
+            int edgeId = i < plannedEdges.Count ? plannedEdges[i] : pavedUrbanEdges[_rng.Next(pavedUrbanEdges.Count)];
+            float progress = 0.14f + (float)_rng.NextDouble() * 0.72f;
             int laneSlot = i & 1;
             var (vx, vz, dirX, dirZ) = Roads.SampleVehiclePose(edgeId, progress, laneSlot);
 
-            var v = VehicleAgent.Create(i, type, vx, vz);
+            var v = VehicleAgent.CreateByModel(i, modelId, vx, vz);
             v.Fuel = v.MaxFuel * (v.HasPriorityRightOfWay
-                ? (0.55f + (float)_rng.NextDouble() * 0.40f)
-                : (0.38f + (float)_rng.NextDouble() * 0.57f));
+                ? (0.65f + (float)_rng.NextDouble() * 0.35f)
+                : (0.45f + (float)_rng.NextDouble() * 0.52f));
             v.CurrentEdgeId = edgeId;
             v.PreviousNodeId = Roads.Edges[edgeId].FromNodeId;
             v.LaneSlot = laneSlot;
@@ -1001,6 +1603,7 @@ public sealed class SimulationEngine
             v.HeadingX = dirX;
             v.HeadingZ = dirZ;
             v.TurnBlend = 1f;
+            v.CurrentSpeedMps = 0f;
             list.Add(v);
         }
         return list;
@@ -1012,9 +1615,17 @@ public sealed class SimulationEngine
 
         _tickSw.Restart();
 
-        float dtHours = dtSec * simHoursPerSec;
-        ElapsedSimHours += dtHours;
-        RemainingCountdownHours -= dtHours;
+        // 双轨时钟判定：
+        // - 灾前启用了 UseThoughtQuotaClock 时，逻辑小时量（倒计时/耗粮/部署/预热）严格挂钩完成的 AI 思考配额 Δh（本物理帧 dtHours=0f），
+        //   但 dtSec 照常流畅驱动 3D 人车位移、避障与社交，绝不让本地慢模型等思考时画面冻住！
+        // - 灾爆后（RemainingCountdownHours <= 0f）或未启用配额时钟时，严格走真实物理时钟。
+        bool quotaClockHoldingPreDisaster = UseThoughtQuotaClock && RemainingCountdownHours > 0f;
+        float dtHours = quotaClockHoldingPreDisaster ? 0f : (dtSec * simHoursPerSec);
+        if (dtHours > 0f)
+        {
+            ElapsedSimHours += dtHours;
+            RemainingCountdownHours -= dtHours;
+        }
 
         // 防止无头压测模式无人消费 VFX 与快讯队列导致无限增长
         if (Grid.PendingVfxEvents.Count > 48)
@@ -1022,22 +1633,96 @@ public sealed class SimulationEngine
         if (Grid.PendingNewsAlerts.Count > 48)
             Grid.PendingNewsAlerts.RemoveRange(0, Grid.PendingNewsAlerts.Count - 24);
 
-        // 1. 灾难前兆、引爆与网格扩散
+        // 1. 灾难前兆、引爆与网格扩散（+ 全灾种统一登场与拦截演出管线，零改动 TimeScale）
+        BindKaijuWorldContext();
+        bool justIgnitedAny = false;
         foreach (var d in Disasters)
         {
             if (RemainingCountdownHours > 0f)
                 d.OnPrecursorTick(Grid, Agents, RemainingCountdownHours, ElapsedSimHours);
             else if (!d.IsActive)
             {
+                // Ⅳ 级怪兽局且灾前破局 < 50% 时，动态召唤互补第二只巨兽夹击；破局 >= 50% 则成功压制增援
+                if (d is KaijuInvasionModule km && (Config.IntensityPreset == DisasterIntensityPreset.AbyssTier4
+                    || CrisisPlan?.ComplexityTier == CrisisComplexityTier.Tier4_Apocalypse))
+                {
+                    float preProg = CrisisPlan?.ComputeOverallProgressRatio() ?? 0f;
+                    km.TrySpawnComplementaryReinforcement(preProg, Layout.HalfSize, ElapsedSimHours);
+                }
                 d.OnIgnite(Grid, Agents, ElapsedSimHours);
+                justIgnitedAny = true;
                 RecordTimelineStep("灾难爆发", $"{d.Name}正式爆发，全城进入生死自救阶段");
             }
 
             d.OnGridTick(Grid, dtSec);
         }
 
+        if (justIgnitedAny && !OnsetDirector.HasPlayedInitialOnset)
+        {
+            var kmFirst = ActiveKaijuModule;
+            var firstKaiju = kmFirst?.Kaijus.FirstOrDefault();
+            var onsetPlan = OnsetDirector.BeginOnsetStrike(Disasters, Layout, firstKaiju);
+            if (kmFirst != null && kmFirst.Kaijus.Count >= 2)
+                OnsetDirector.ScheduleSecondKaijuStaggeredOnset(DisasterOnsetRouter.DefaultStaggerSecondKaijuSec);
+            TelemetryLogger?.LogDisasterOnset(
+                ElapsedSimHours, RemainingCountdownHours,
+                onsetPlan.State.ToString(), onsetPlan.Family.ToString(),
+                onsetPlan.TitleText, onsetPlan.FocusX, onsetPlan.FocusZ, isMitigated: false);
+        }
+
+        // 推进演出时间轴并在撞击帧（~3.5s）落地瞬间注入最近存活目击者记忆供 P0 零扣时发言
+        bool releaseSecondKaiju = OnsetDirector.Tick(dtSec);
+        var impactPlan = OnsetDirector.ConsumeImpactFrameEvent();
+        if (impactPlan != null && !impactPlan.IsMitigated)
+        {
+            int witnessId = FindNearestLivingWitnessNpcId(impactPlan.FocusX, impactPlan.FocusZ);
+            if (witnessId >= 0)
+            {
+                Agents[witnessId].PushMemory(ElapsedSimHours, $"[亲眼目击] {impactPlan.TitleText}：{impactPlan.SubtitleText}", 1.0f);
+                Agents[witnessId].Panic = MathF.Min(1.0f, Agents[witnessId].Panic + 0.35f);
+                PendingOnsetImpactWitnesses.Enqueue(new DisasterOnsetImpactEvent(impactPlan, witnessId));
+            }
+        }
+        if (releaseSecondKaiju && ActiveKaijuModule != null)
+        {
+            var secondK = ActiveKaijuModule.ReleaseStaggeredSecondKaiju(Layout.HalfSize, ElapsedSimHours);
+            if (secondK != null)
+            {
+                var p2 = OnsetDirector.BeginOnsetStrike(Disasters, Layout, secondK, isStaggeredSecond: true);
+                TelemetryLogger?.LogDisasterOnset(
+                    ElapsedSimHours, RemainingCountdownHours,
+                    p2.State.ToString(), p2.Family.ToString(),
+                    p2.TitleText, p2.FocusX, p2.FocusZ, isMitigated: false);
+            }
+        }
+
+        DrainKaijuEvents();
+
+        // 在 OnsetStrike 期间且 3.5s 撞击帧落地前暂缓首批视野外瞬杀致死结算
+        bool holdLethal = OnsetDirector.ShouldHoldLethalDamage;
+        if (holdLethal)
+        {
+            if (_onsetAliveGuardSnapshot == null || _onsetAliveGuardSnapshot.Length != Agents.Count)
+                _onsetAliveGuardSnapshot = new bool[Agents.Count];
+            for (int i = 0; i < Agents.Count; i++)
+                _onsetAliveGuardSnapshot[i] = Agents[i].IsAlive;
+        }
+
         // 1.5 推进最终物理部署倒计时；若灾爆时未完工则按已完成前序步骤比例对初始灾场施加真实物理削弱
         StepCrisisDeploymentAndMitigation(dtHours);
+        if (RemainingCountdownHours <= 0f)
+            CheckParanoidDenierAwakening();
+        if (!_disasterBurstTelemetryLogged && RemainingCountdownHours <= 0f && !IsCompleted)
+        {
+            _disasterBurstTelemetryLogged = true;
+            TelemetryLogger?.LogDisasterBurst(
+                ElapsedSimHours,
+                RemainingCountdownHours,
+                GetDisasterSummary(),
+                CrisisPlan?.ComputeOverallProgressRatio() ?? 0f,
+                CrisisPlan?.AppliedMitigationPercent ?? 0f,
+                RunTelemetryLogger.ResolveEffectiveHazardScale(this));
+        }
         if (IsCompleted)
         {
             _tickSw.Stop();
@@ -1141,7 +1826,8 @@ public sealed class SimulationEngine
         // 5. 行人默认沿人行道顺滑行进，近身遇火/遇尸灵活跨路切线逃生
         StepAgents(dtSec);
 
-        // 5.2 结算全城自建防空洞/庇护所防护、掩体耐久磨损与储粮配给，以及城郊固定停机坪应急直升机加油/检修/登机/起飞脱离
+        // 5.2 结算全城自建防空洞/庇护所防护、有限库存超市真实发粮，以及城郊固定停机坪应急直升机整备/登机/起飞脱离
+        StepSupermarketSupplies();
         StepSheltersAndRegionalEscape(dtSec, dtHours);
 
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
@@ -1151,11 +1837,29 @@ public sealed class SimulationEngine
         foreach (var d in Disasters)
             d.OnEntityTick(Grid, Agents, Vehicles, dtSec, ElapsedSimHours, _rng);
 
+        // 若处于 3.5s 撞击帧前的登场演出缓冲期，暂缓首批瞬杀致死（保留轻重伤张力，待撞击帧后恢复真实物理伤害）
+        if (holdLethal && _onsetAliveGuardSnapshot != null)
+        {
+            for (int i = 0; i < Agents.Count; i++)
+            {
+                if (_onsetAliveGuardSnapshot[i] && !Agents[i].IsAlive)
+                {
+                    Agents[i].Health = 0.14f;
+                    Agents[i].CurrentAction = ActionType.FleeDanger;
+                    Agents[i].CauseOfDeath = DeathCause.None;
+                }
+            }
+        }
+
         StepAfflictionsAndAccidents(dtSec);
         StepRelicExposureAndDiscovery(dtSec);
         StepFaceToFaceExchanges(dtSec);
         StepLootConflicts(dtSec);
         DetectAndBroadcastDeaths();
+
+        // P1 B 层空档表演层（严格视觉与逻辑分离：仅更新 VisualOffset/VisualHeading/VisualPose，绝不改逻辑坐标 X/Z）
+        Liveliness.UpdateIdlePerformance(
+            Agents, Layout, Config.EnableIdlePerformance, RemainingCountdownHours, Helipad, dtSec, _rng);
 
         EnforceZombieBuildingCollision();
         Roads.SampleMetrics();
@@ -1217,11 +1921,32 @@ public sealed class SimulationEngine
             if (v.CurrentEdgeId < 0 || v.CurrentEdgeId >= _edgeVehicles.Length) continue;
             _edgeVehicles[v.CurrentEdgeId].Add(i);
 
-            if (!v.IsAbandoned)
+            if (!v.IsAbandoned && !v.IsDestroyed)
             {
-                Roads.Edges[v.CurrentEdgeId].CurrentLoad += v.RoadLoadEquivalent;
-                if (!v.IsEvacuating && (v.PassengerIds.Count > 0 || cityWideEvac))
-                    v.IsEvacuating = true;
+                // 清理异常离线乘客并校验成年人驾驶资格（无成年司机则自动请下车并清空目的地）
+                if (v.PassengerIds.Count > 0)
+                {
+                    SyncVehicleDriverDestination(v);
+                }
+                else if (v.HasAssignedDestination)
+                {
+                    v.ClearDestination();
+                }
+
+                // 仅正在行驶（有成年人驾驶）的车辆计入道路动态车流负荷；无人停泊空车静停路侧，绝不人为制造拥堵
+                bool hasDriver = v.PassengerIds.Count > 0 && Agents[v.PassengerIds[0]].CanDriveVehicle;
+                if (hasDriver)
+                {
+                    Roads.Edges[v.CurrentEdgeId].CurrentLoad += v.RoadLoadEquivalent;
+                    if (!v.IsEvacuating && !v.HasAssignedDestination && cityWideEvac)
+                        v.IsEvacuating = true;
+                }
+                else
+                {
+                    v.CurrentSpeedMps = 0f;
+                    v.StuckSeconds = 0f;
+                    v.IsEvacuating = false;
+                }
             }
         }
 
@@ -1262,6 +1987,22 @@ public sealed class SimulationEngine
                     if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = 0f; }
                     else { frontProg1 = v.EdgeProgress; frontSpeed1 = 0f; }
                     v.CurrentSpeedMps = 0f;
+                    continue;
+                }
+
+                // 物理铁律：没人驾驶的车辆绝不能自己跑！无成年司机时静静停泊在路边（不移动、不耗油、不阻塞正常通行车道）
+                bool hasAdultDriver = v.PassengerIds.Count > 0
+                    && v.PassengerIds[0] >= 0
+                    && v.PassengerIds[0] < Agents.Count
+                    && Agents[v.PassengerIds[0]].CanDriveVehicle;
+                if (!hasAdultDriver)
+                {
+                    v.CurrentSpeedMps = 0f;
+                    v.StuckSeconds = 0f;
+                    // 即使停泊路边，若被烈火吞没仍遵循真实物理会烤爆油箱
+                    float parkedFire = Grid.FireIntensity[Grid.ToCellIndex(v.X, v.Z)];
+                    if (parkedFire > 0.55f && v.Fuel > 4f && _rng.NextDouble() < 0.10f * parkedFire * dtSec)
+                        DetonateVehicleByFire(v, edge);
                     continue;
                 }
 
@@ -1374,17 +2115,32 @@ public sealed class SimulationEngine
                 if (laneKey == 0) { frontProg0 = v.EdgeProgress; frontSpeed0 = maxSpeed; }
                 else { frontProg1 = v.EdgeProgress; frontSpeed1 = maxSpeed; }
 
+                bool arrivedNewNode = false;
+                int arrivedNodeId = -1;
                 if (v.EdgeProgress >= 1f)
                 {
                     int arrivedNode = edge.ToNodeId;
+                    arrivedNewNode = true;
+                    arrivedNodeId = arrivedNode;
                     var nb = Roads.Nodes[arrivedNode];
 
                     if (nb.IsSafeZoneExit && v.PassengerIds.Count > 0)
                     {
-                        foreach (int pid in v.PassengerIds)
+                        // 抵达北山安全区入口：送达准备进入北山安全区的乘客下车；若成年司机当前目标明确在城区（往返救人/接人），留在驾驶座掉头返城！
+                        for (int pi = v.PassengerIds.Count - 1; pi >= 0; pi--)
                         {
+                            int pid = v.PassengerIds[pi];
                             var p = Agents[pid];
+                            bool headingBackToCity = pi == 0
+                                && p.CanDriveVehicle
+                                && TryResolveAgentDesiredDestination(p, out _, out float backDestZ, out _, out _, out bool backNorth)
+                                && !backNorth
+                                && backDestZ > Layout.SafeZoneZ + 16f;
+                            if (headingBackToCity) continue;
+
+                            v.PassengerIds.RemoveAt(pi);
                             p.VehicleId = null;
+                            p.LastVehicleDisembarkSimHour = ElapsedSimHours;
                             p.X = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 10f;
                             p.Z = nb.Z - 4f - (float)_rng.NextDouble() * 10f;
                             p.TargetX = p.X;
@@ -1392,7 +2148,9 @@ public sealed class SimulationEngine
                             p.InSafeZone = true;
                             p.PushMemory(ElapsedSimHours, "乘车顺利穿越出城主干道抵达北山安全区", 0.9f);
                         }
-                        v.PassengerIds.Clear();
+
+                        // 若车内无人或已无成年人司机，清空剩余乘客与目的地
+                        SyncVehicleDriverDestination(v);
                     }
 
                     int nextEdgeId = SelectFireSafeVehicleEdge(v, arrivedNode, edge.FromNodeId, nb.IsSafeZoneExit);
@@ -1445,17 +2203,145 @@ public sealed class SimulationEngine
                 if (_aliveZombieIndices.Count > 0 && maxSpeed >= 3.0f)
                     RamNearbyZombies(v, maxSpeed);
 
-                foreach (int pid in v.PassengerIds)
+                for (int pi = v.PassengerIds.Count - 1; pi >= 0; pi--)
                 {
+                    int pid = v.PassengerIds[pi];
                     var p = Agents[pid];
-                    if (!p.IsAlive) continue;
+                    if (!p.IsAlive || p.HasEscapedRegion || p.IsBoardedEvacAircraft || p.ShelteredInId.HasValue)
+                    {
+                        p.VehicleId = null;
+                        v.PassengerIds.RemoveAt(pi);
+                        continue;
+                    }
+
                     p.X = v.X;
                     p.Z = v.Z;
                     p.HeadingX = v.HeadingX;
                     p.HeadingZ = v.HeadingZ;
+
+                    // 1) 若乘客明确切为原地驻守/加固/刻录留痕，立即安全靠边下车；
+                    // 2) 若乘客拥有明确目的地且已抵达附近（寻人20m / 地标24m），自动安全靠边下车执行现场操作！
+                    // （无明确新目的地但仍在乘车的乘客保持在车内继续行驶，不无故赶下车）
+                    bool wantsStopHere = p.CurrentAction == ActionType.FortifyShelter
+                        || p.MovePlan is { Mode: MoveMode.Hold }
+                        || p.AiTargetIntent.Equals("stay", StringComparison.OrdinalIgnoreCase)
+                        || p.LegacyActionLockTimer > 0f;
+                    if (wantsStopHere)
+                    {
+                        DisembarkSinglePassengerAtSidewalk(v, pi, "已切换为原地驻守/现场操作，靠边下车");
+                        continue;
+                    }
+
+                    if (TryResolveAgentDesiredDestination(p, out float ptx, out float ptz, out int? pTargetNpcId, out string pLabel, out _))
+                    {
+                        // 停机坪支路尽头距圆形停机坪中心约 40m（避开 16m 台面穿模），因此停机坪下车半径必须覆盖支路尽头（50m）；
+                        // 通用兜底：对郊区地堡/野地坐标等离路较远的目标，一旦车抵达“全路网局部最近路口”（再开只会掉头或越开越远），88m 内立即下车步行！
+                        bool isHelipadTarget = pLabel.Contains("停机坪", StringComparison.Ordinal)
+                            || ((ptx - Helipad.X) * (ptx - Helipad.X) + (ptz - Helipad.Z) * (ptz - Helipad.Z) <= 18f * 18f);
+                        float arriveRadius = isHelipadTarget ? 50f : (pTargetNpcId.HasValue ? 22f : 28f);
+                        float pdx = ptx - v.X;
+                        float pdz = ptz - v.Z;
+                        float pDistSq = pdx * pdx + pdz * pdz;
+                        bool atNearestRoadDropoff = arrivedNewNode
+                            && pDistSq <= 88f * 88f
+                            && IsAtClosestRoadNodeToTarget(arrivedNodeId, ptx, ptz, v.CanUseOffRoad);
+                        if (pDistSq <= arriveRadius * arriveRadius || atNearestRoadDropoff)
+                        {
+                            DisembarkSinglePassengerAtSidewalk(v, pi, $"驾车抵达{pLabel}附近下车执行操作");
+                        }
+                    }
+                }
+
+                if (v.PassengerIds.Count == 0 && v.HasAssignedDestination)
+                {
+                    v.ClearDestination();
+                    v.IsEvacuating = cityWideEvac;
+                }
+                else if (v.PassengerIds.Count > 0)
+                {
+                    // 乘客下车后若驾驶座不再是成年人，立即顺位交接或安排无司机乘客安全下车（严禁未成年人独自开车）
+                    SyncVehicleDriverDestination(v);
                 }
             }
         }
+    }
+
+    private void SyncVehicleDriverDestination(VehicleAgent v)
+    {
+        for (int i = v.PassengerIds.Count - 1; i >= 0; i--)
+        {
+            int pid = v.PassengerIds[i];
+            if (pid < 0 || pid >= Agents.Count || !Agents[pid].IsAlive || Agents[pid].HasEscapedRegion || Agents[pid].IsBoardedEvacAircraft || Agents[pid].ShelteredInId.HasValue)
+            {
+                if (pid >= 0 && pid < Agents.Count) Agents[pid].VehicleId = null;
+                v.PassengerIds.RemoveAt(i);
+            }
+        }
+
+        if (v.PassengerIds.Count == 0)
+        {
+            v.ClearDestination();
+            return;
+        }
+
+        // 严守交通铁律：驾驶座（PassengerIds[0]）必须是具备驾驶能力的成年人（Age >= 18）；若原司机下车则顺位寻找车内成年人接管
+        int adultDriverSlot = -1;
+        for (int i = 0; i < v.PassengerIds.Count; i++)
+        {
+            if (Agents[v.PassengerIds[i]].CanDriveVehicle)
+            {
+                adultDriverSlot = i;
+                break;
+            }
+        }
+
+        if (adultDriverSlot < 0)
+        {
+            // 车内无任何成年人可驾驶（例如只剩未成年人或重伤员），严禁车辆自行带走乘客，立刻安排靠边下车
+            DisembarkAllPassengers(v, "车内已无成年驾驶人，安全靠边下车");
+            return;
+        }
+
+        if (adultDriverSlot > 0)
+        {
+            int driverId = v.PassengerIds[adultDriverSlot];
+            v.PassengerIds.RemoveAt(adultDriverSlot);
+            v.PassengerIds.Insert(0, driverId);
+        }
+
+        var driver = Agents[v.PassengerIds[0]];
+        if (TryResolveAgentDesiredDestination(driver, out float dtx, out float dtz, out int? targetNpcId, out string label, out bool isNorthCampEvac))
+        {
+            v.DestinationX = dtx;
+            v.DestinationZ = dtz;
+            v.DestinationNpcId = targetNpcId;
+            v.DestinationLabel = label;
+            v.IsEvacuating = isNorthCampEvac;
+        }
+        else
+        {
+            v.ClearDestination();
+        }
+    }
+
+    private void DisembarkSinglePassengerAtSidewalk(VehicleAgent v, int passengerListIdx, string memoryNote)
+    {
+        int pid = v.PassengerIds[passengerListIdx];
+        v.PassengerIds.RemoveAt(passengerListIdx);
+        if (pid < 0 || pid >= Agents.Count) return;
+
+        var p = Agents[pid];
+        p.VehicleId = null;
+        p.LastVehicleDisembarkSimHour = ElapsedSimHours;
+        p.WalkEdgeId = -1;
+        p.WalkProgress = Math.Clamp(v.EdgeProgress, 0.02f, 0.98f);
+
+        // 平滑落到当前道路侧边人行道，并推离建筑避免穿模
+        var (sx, sz, _, _) = Roads.SampleSidewalkPose(v.CurrentEdgeId, p.WalkProgress, p.WalkLateralOffset);
+        (p.X, p.Z) = Layout.PushOutOfBuildings(sx, sz, radius: 0.75f);
+        p.VelX = 0f;
+        p.VelZ = 0f;
+        p.PushMemory(ElapsedSimHours, memoryNote, 0.78f);
     }
 
     private void DisembarkAllPassengers(VehicleAgent v, string memoryNote)
@@ -1466,11 +2352,13 @@ public sealed class SimulationEngine
             if (pid < 0 || pid >= Agents.Count) continue;
             var p = Agents[pid];
             p.VehicleId = null;
+            p.LastVehicleDisembarkSimHour = ElapsedSimHours;
             p.WalkEdgeId = v.CurrentEdgeId;
             p.WalkProgress = v.EdgeProgress;
             p.PushMemory(ElapsedSimHours, memoryNote, 0.86f);
         }
         v.PassengerIds.Clear();
+        v.ClearDestination();
     }
 
     private void DetonateVehicleByFire(VehicleAgent v, RoadEdge edge)
@@ -1520,7 +2408,11 @@ public sealed class SimulationEngine
     private int SelectFireSafeVehicleEdge(VehicleAgent v, int arrivedNode, int prevNode, bool isSafeExit)
     {
         int preferred = -1;
-        if (v.IsEvacuating && !isSafeExit)
+        if (v.HasAssignedDestination)
+        {
+            preferred = PickVehicleEdgeTowardPoint(v, arrivedNode, prevNode, v.DestinationX!.Value, v.DestinationZ!.Value);
+        }
+        if (preferred < 0 && v.IsEvacuating && !isSafeExit)
             preferred = Roads.GetEvacuationNextEdge(arrivedNode, v.CanUseOffRoad);
         if (preferred < 0)
             preferred = Roads.PickCruiseNextEdge(arrivedNode, prevNode, v.CanUseOffRoad, _rng);
@@ -1548,6 +2440,168 @@ public sealed class SimulationEngine
             }
         }
         return safest;
+    }
+
+    /// <summary>
+    /// 判断指定路口节点是否已是路网中距离目标点 (tx, tz) 的局部最近可达节点
+    /// （所有可通行出边终点都比当前节点更远或仅能掉头），用于郊区停机坪/地堡/野地目标到站立刻下车，彻底杜绝车辆绕圈兜风。
+    /// </summary>
+    private bool IsAtClosestRoadNodeToTarget(int nodeId, float tx, float tz, bool canUseOffRoad)
+    {
+        if (nodeId < 0 || nodeId >= Roads.Nodes.Count) return false;
+        var cur = Roads.Nodes[nodeId];
+        float curD2 = (cur.X - tx) * (cur.X - tx) + (cur.Z - tz) * (cur.Z - tz);
+        var outs = cur.OutgoingEdgeIds;
+        for (int i = 0; i < outs.Count; i++)
+        {
+            var e = Roads.Edges[outs[i]];
+            if (e.IsOffRoadOnly && !canUseOffRoad) continue;
+            if (e.Integrity <= 0.05f || e.Blockage >= 0.90f) continue;
+            var nb = Roads.Nodes[e.ToNodeId];
+            float nbD2 = (nb.X - tx) * (nb.X - tx) + (nb.Z - tz) * (nb.Z - tz);
+            if (nbD2 < curD2 - 16f)
+                return false;
+        }
+        return true;
+    }
+
+    private int PickVehicleEdgeTowardPoint(VehicleAgent v, int currentNode, int prevNode, float tx, float tz)
+    {
+        var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
+        int bestEdge = -1;
+        float bestScore = float.MaxValue;
+        int fallbackReverse = -1;
+
+        for (int i = 0; i < outs.Count; i++)
+        {
+            int candId = outs[i];
+            var ce = Roads.Edges[candId];
+            if (ce.IsOffRoadOnly && !v.CanUseOffRoad) continue;
+            if (ce.Integrity <= 0.05f || ce.Blockage >= 0.90f) continue;
+
+            var nb = Roads.Nodes[ce.ToNodeId];
+            float dx = nb.X - tx;
+            float dz = nb.Z - tz;
+            float d2 = dx * dx + dz * dz;
+            float hazardPenalty = SampleEdgeFire(candId) * 32000f;
+            float score = d2 + hazardPenalty;
+
+            if (ce.ToNodeId == prevNode && outs.Count > 1)
+            {
+                // 允许掉头但施加适度惩罚：仅当其他出边都背离目标时才平滑调头
+                if (fallbackReverse < 0) fallbackReverse = candId;
+                score += 1800f;
+            }
+
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestEdge = candId;
+            }
+        }
+        return bestEdge >= 0 ? bestEdge : fallbackReverse;
+    }
+
+    /// <summary>
+    /// 统一提取市民当前明确想去的目的地坐标（涵盖找同伴协作、去医院/超市/资料馆/停机坪、自由坐标与撤离），
+    /// 供「远距离优先驾车直达 → 抵达附近自动下车操作」机制与车辆导航共享。
+    /// </summary>
+    private bool TryResolveAgentDesiredDestination(
+        NPCAgent npc,
+        out float tx,
+        out float tz,
+        out int? targetNpcId,
+        out string label,
+        out bool isNorthCampEvac)
+    {
+        tx = 0f;
+        tz = 0f;
+        targetNpcId = null;
+        label = string.Empty;
+        isNorthCampEvac = false;
+
+        if (npc.IsTrapped || npc.IsShockFrozen || npc.LegacyActionLockTimer > 0f || npc.CurrentAction == ActionType.FortifyShelter)
+            return false;
+
+        if (npc.MovePlan is { } plan)
+        {
+            if (plan.Mode == MoveMode.Hold)
+                return false;
+
+            if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive && !Agents[tid].HasEscapedRegion)
+            {
+                tx = Agents[tid].X;
+                tz = Agents[tid].Z;
+                targetNpcId = tid;
+                label = $"寻访{Agents[tid].Name}";
+                return true;
+            }
+
+            if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
+            {
+                (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, lx, lz, plan.Landmark);
+                label = AutonomousMovePlan.FormatLandmarkName(plan.Landmark);
+                isNorthCampEvac = plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
+                return true;
+            }
+
+            if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
+            {
+                tx = plan.TargetX.Value;
+                tz = plan.TargetZ.Value;
+                label = $"坐标({tx:F0},{tz:F0})";
+                return true;
+            }
+
+            if (plan.Mode == MoveMode.Evade)
+            {
+                (tx, tz) = FindSafestEscapeTarget(npc.X, npc.Z);
+                label = tz <= Layout.SafeZoneZ + 12f ? "北山安全区" : "安全避险方向";
+                isNorthCampEvac = tz <= Layout.SafeZoneZ + 12f;
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(npc.AiTargetIntent))
+        {
+            if (npc.AiTargetIntent.Equals("stay", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (npc.AiTargetIntent.Equals("follow_kol", StringComparison.OrdinalIgnoreCase)
+                && npc.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count && Agents[kid].IsAlive && !Agents[kid].HasEscapedRegion)
+            {
+                tx = Agents[kid].X;
+                tz = Agents[kid].Z;
+                targetNpcId = kid;
+                label = $"汇合{Agents[kid].Name}";
+                return true;
+            }
+
+            if (TryResolveLandmarkPoint(npc.AiTargetIntent, out float ix, out float iz))
+            {
+                (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, ix, iz, npc.AiTargetIntent);
+                label = AutonomousMovePlan.FormatLandmarkName(npc.AiTargetIntent);
+                isNorthCampEvac = npc.AiTargetIntent.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
+                return true;
+            }
+        }
+
+        if (npc.CurrentAction == ActionType.HoardSupplies)
+        {
+            (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, "supermarket");
+            label = "东区超市";
+            return true;
+        }
+
+        if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
+        {
+            (tx, tz) = FindSafestEscapeTarget(npc.X, npc.Z);
+            label = tz <= Layout.SafeZoneZ + 12f ? "北山安全区" : "安全避险方向";
+            isNorthCampEvac = tz <= Layout.SafeZoneZ + 12f;
+            return true;
+        }
+
+        return false;
     }
 
     private float SampleEdgeFire(int edgeId)
@@ -1659,45 +2713,139 @@ public sealed class SimulationEngine
             panicSum += npc.Panic;
             if (npc.CurrentAction == ActionType.LootSupplies) looters++;
 
-            // 尚未进入安全区的撤离者尝试在路边就近搭车（18m 内，仅限有油正常车辆，且车行方向不能与 AI 明确选定的逃离方向相悖！）
-            if (!npc.InSafeZone && npc.VehicleId == null && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
+            // 远距离目的地智能乘车（支持城内办事、出城救援、往返北山安全区接送）：
+            // - 必须是成年人（CanDriveVehicle: Age >= 18 且清醒未流血/被困）才能接管空车驾驶，严禁未成年人开车；
+            // - 未成年人、流血伤员与普通同伴可搭乘已有成年人驾驶的同目的地/救援/北山安全区顺风车快速转移；
+            // - 位于北山安全区的成年救援者若要去城区救人/接人（目标远离安全区），也可在北山出入口就近开车下山往返接驳！
+            bool wantsLeaveSafeZone = !npc.InSafeZone;
+            bool hasApproachVehicle = false;
+            float approachVehX = 0f, approachVehZ = 0f;
+            if (npc.VehicleId == null
+                && !npc.IsTrapped
+                && !npc.IsShockFrozen
+                && (ElapsedSimHours - npc.LastVehicleDisembarkSimHour) >= 0.12f
+                && TryResolveAgentDesiredDestination(npc, out float destX, out float destZ, out int? destNpcId, out string destLabel, out bool isNorthEvac))
             {
-                bool hasExplicitGoal = false;
-                float gdx = 0f, gdz = 0f;
-                if (npc.MovePlan is { Mode: MoveMode.GotoLandmark } mp && TryResolveLandmarkPoint(mp.Landmark, out float gx, out float gz))
-                {
-                    gdx = gx - npc.X; gdz = gz - npc.Z; hasExplicitGoal = true;
-                }
-                else if (npc.MovePlan is { Mode: MoveMode.GotoPoint } mp2 && mp2.TargetX.HasValue && mp2.TargetZ.HasValue)
-                {
-                    gdx = mp2.TargetX.Value - npc.X; gdz = mp2.TargetZ.Value - npc.Z; hasExplicitGoal = true;
-                }
-                else if (npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb" && TryResolveLandmarkPoint(npc.AiTargetIntent, out float ex, out float ez))
-                {
-                    gdx = ex - npc.X; gdz = ez - npc.Z; hasExplicitGoal = true;
-                }
+                if (npc.InSafeZone && !isNorthEvac && destZ > Layout.SafeZoneZ + 16f)
+                    wantsLeaveSafeZone = true;
 
-                float gLen = hasExplicitGoal ? MathF.Sqrt(gdx * gdx + gdz * gdz) : 0f;
-                bool blockNorthOnlyCar = hasExplicitGoal && gLen > 5f && (gdz / gLen) > -0.25f;
+                float gdx = destX - npc.X;
+                float gdz = destZ - npc.Z;
+                float gDistSq = gdx * gdx + gdz * gdz;
+                bool isHelipadDest = destLabel.Contains("停机坪", StringComparison.Ordinal)
+                    || ((destX - Helipad.X) * (destX - Helipad.X) + (destZ - Helipad.Z) * (destZ - Helipad.Z) <= 18f * 18f);
+                float minBoardDist = isHelipadDest ? 56f : 40f;
 
-                for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
+                if (wantsLeaveSafeZone && gDistSq >= minBoardDist * minBoardDist)
                 {
-                    var v = Vehicles[vIdx];
-                    if (v.IsAbandoned || v.IsDestroyed || v.OutOfFuel || v.Fuel <= 3f || v.PassengerIds.Count >= v.Capacity) continue;
-                    float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
-                    if (d2 >= 324f) continue;
+                    float gLen = MathF.Sqrt(gDistSq);
+                    float dirGoalX = gdx / gLen;
+                    float dirGoalZ = gdz / gLen;
+                    bool canDrive = npc.CanDriveVehicle;
 
-                    // 若市民明确要去南/东/西出口，绝不被默认北撤车辆强行拐走；仅在车头方向与目标一致时搭顺风车
-                    if (blockNorthOnlyCar)
+                    VehicleAgent? bestVehicle = null;
+                    float bestScore = float.MaxValue;
+                    VehicleAgent? bestApproachVehicle = null;
+                    float bestApproachScore = float.MaxValue;
+                    // 即时登车半径：北山 48m / 城区 36m；主动寻车走近半径：北山 105m / 城区 95m（绝不瞬移，必须先走过去拉门！）
+                    float boardRadius = npc.InSafeZone ? 48f : 36f;
+                    float boardRadiusSq = boardRadius * boardRadius;
+                    float approachRadius = npc.InSafeZone ? 105f : 95f;
+                    float approachRadiusSq = approachRadius * approachRadius;
+
+                    for (int vIdx = 0; vIdx < Vehicles.Count; vIdx++)
                     {
-                        float dot = (v.HeadingX * (gdx / gLen)) + (v.HeadingZ * (gdz / gLen));
-                        if (dot < 0.45f) continue;
+                        var v = Vehicles[vIdx];
+                        if (v.IsAbandoned || v.IsDestroyed || v.OutOfFuel || v.Fuel <= 5f || v.PassengerIds.Count >= v.Capacity) continue;
+                        float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
+                        if (d2 >= approachRadiusSq) continue;
+
+                        if (v.PassengerIds.Count == 0)
+                        {
+                            // 空车只能由成年人驾驶！未成年人或重伤流血者绝不可自己开空车或走向空车
+                            if (!canDrive) continue;
+                            float headingDot = v.HeadingX * dirGoalX + v.HeadingZ * dirGoalZ;
+                            // 救援/应急车与大巴在执行救援或北山接驳时略微加分（更适合快速接人）
+                            float utilityBonus = (v.Type is VehicleType.EmergencyRescue or VehicleType.EvacuationBus) ? -90f : 0f;
+                            float score = d2 - headingDot * 120f + utilityBonus;
+                            if (d2 < boardRadiusSq)
+                            {
+                                if (score < bestScore) { bestScore = score; bestVehicle = v; }
+                            }
+                            else if (score < bestApproachScore)
+                            {
+                                bestApproachScore = score;
+                                bestApproachVehicle = v;
+                            }
+                        }
+                        else
+                        {
+                            // 车上必须已有成年人驾驶，才允许未成年人、伤员或普通市民搭乘顺风车/救援接驳车
+                            int drvId = v.PassengerIds[0];
+                            if (drvId < 0 || drvId >= Agents.Count || !Agents[drvId].CanDriveVehicle) continue;
+
+                            bool compatible = false;
+                            if (v.HasAssignedDestination)
+                            {
+                                float ddx = v.DestinationX!.Value - destX;
+                                float ddz = v.DestinationZ!.Value - destZ;
+                                compatible = (ddx * ddx + ddz * ddz) <= 48f * 48f;
+                            }
+                            else if (isNorthEvac && v.IsEvacuating)
+                            {
+                                compatible = (v.HeadingX * dirGoalX + v.HeadingZ * dirGoalZ) >= 0.40f;
+                            }
+
+                            if (compatible)
+                            {
+                                float score = d2 + 220f;
+                                if (d2 < boardRadiusSq)
+                                {
+                                    if (score < bestScore) { bestScore = score; bestVehicle = v; }
+                                }
+                                else if (v.CurrentSpeedMps <= 2.5f && score < bestApproachScore)
+                                {
+                                    bestApproachScore = score;
+                                    bestApproachVehicle = v;
+                                }
+                            }
+                        }
                     }
 
-                    v.PassengerIds.Add(npc.Id);
-                    npc.VehicleId = v.Id;
-                    v.IsEvacuating = true;
-                    break;
+                    if (bestVehicle != null && bestVehicle.RemainingSeats > 0)
+                    {
+                        bool becameDriver = bestVehicle.PassengerIds.Count == 0;
+                        if (bestVehicle.TryBoardPassenger(npc.Id))
+                        {
+                            npc.VehicleId = bestVehicle.Id;
+                            npc.InSafeZone = false;
+                            if (becameDriver)
+                            {
+                                bestVehicle.DestinationX = destX;
+                                bestVehicle.DestinationZ = destZ;
+                                bestVehicle.DestinationNpcId = destNpcId;
+                                bestVehicle.DestinationLabel = destLabel;
+                                bestVehicle.IsEvacuating = isNorthEvac;
+                                npc.PushMemory(ElapsedSimHours, $"驾驶{bestVehicle.ModelDisplayName}赶往{destLabel}（抵达后下车操作）", 0.72f);
+                            }
+                            else
+                            {
+                                string drvName = Agents[bestVehicle.PassengerIds[0]].Name;
+                                npc.PushMemory(ElapsedSimHours, $"搭乘{drvName}驾驶的{bestVehicle.ModelDisplayName}快速前往{destLabel}", 0.74f);
+                            }
+                        }
+                    }
+                    else if (bestApproachVehicle != null)
+                    {
+                        // 仅当目标比车辆更远时才绕去取车（杜绝人在终点边反而倒走 50m 去开车）
+                        float vDist = MathF.Sqrt((bestApproachVehicle.X - npc.X) * (bestApproachVehicle.X - npc.X) + (bestApproachVehicle.Z - npc.Z) * (bestApproachVehicle.Z - npc.Z));
+                        if (vDist < gLen * 0.75f)
+                        {
+                            hasApproachVehicle = true;
+                            approachVehX = bestApproachVehicle.X;
+                            approachVehZ = bestApproachVehicle.Z;
+                        }
+                    }
                 }
             }
 
@@ -1734,6 +2882,34 @@ public sealed class SimulationEngine
                 bool immediateDanger = localHazard > 0.20f || aheadHazard > 0.28f || zombieClose;
 
                 bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
+                // P1 A 层步行无进展三级看门狗（6s 切向直步 / 12s 强推离建筑+±45°绕障 / 22s 标记 0 扣时认知重决策）与抵达检测
+                float wGoalX = 0f, wGoalZ = 0f;
+                int? wGoalNpcId = null;
+                string wGoalLabel = string.Empty;
+                bool hasWalkGoal = !holdByPlan
+                    && !npc.InSafeZone
+                    && TryResolveAgentDesiredDestination(npc, out wGoalX, out wGoalZ, out wGoalNpcId, out wGoalLabel, out _);
+                string wGoalKey = wGoalNpcId.HasValue ? $"npc:{wGoalNpcId.Value}" : $"pt:{wGoalLabel}:{(int)wGoalX}:{(int)wGoalZ}";
+                float wArriveRadius = wGoalNpcId.HasValue
+                    ? 10f
+                    : (wGoalLabel.Contains("停机坪", StringComparison.Ordinal) ? 10f : 12f);
+                var (forceWatchdogDirect, wdSteerX, wdSteerZ, forceWatchdogPushOut) = Liveliness.UpdateWalkingProgress(
+                    npc,
+                    hasWalkGoal,
+                    wGoalKey,
+                    wGoalLabel,
+                    wGoalX,
+                    wGoalZ,
+                    wArriveRadius,
+                    dtSec,
+                    ElapsedSimHours,
+                    _rng);
+
+                if (forceWatchdogPushOut)
+                {
+                    (npc.X, npc.Z) = Layout.PushOutOfBuildings(npc.X, npc.Z, radius: 1.4f);
+                }
+
                 if (npc.LegacyActionLockTimer > 0f || npc.IsTrapped || npc.IsShockFrozen)
                 {
                     // 正在刻录/封存文明遗物（真实承担暂停移动逃生的机会成本），或被废墟压困/急性惊恐僵直
@@ -1746,9 +2922,31 @@ public sealed class SimulationEngine
                     desiredVx = 0f;
                     desiredVz = 0f;
                 }
-                else if (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz))
+                else if ((MathF.Abs(wdSteerX) > 0.01f || MathF.Abs(wdSteerZ) > 0.01f) && !immediateDanger)
                 {
-                    // AI 自主选择抄近道（shortcut_offroad）或抵达自由坐标/目标人物 28m 内精准走位！
+                    // L2 脱困：按随机 ±45° 侧向绕障向量平稳脱离卡点
+                    desiredVx = wdSteerX * MathF.Max(speedMps, 1.85f);
+                    desiredVz = wdSteerZ * MathF.Max(speedMps, 1.85f);
+                    npc.WalkEdgeId = -1;
+                }
+                else if (hasApproachVehicle && !immediateDanger)
+                {
+                    // 主动快步走向附近 95m 内合法可用的车辆（空车仅限成年人；未成年人仅限成年司机顺风车）
+                    float avDx = approachVehX - npc.X;
+                    float avDz = approachVehZ - npc.Z;
+                    float avDist = MathF.Sqrt(avDx * avDx + avDz * avDz);
+                    if (avDist > 0.5f)
+                    {
+                        float walkToCarSpd = MathF.Max(2.35f, speedMps);
+                        desiredVx = (avDx / avDist) * walkToCarSpd;
+                        desiredVz = (avDz / avDist) * walkToCarSpd;
+                        npc.WalkEdgeId = -1;
+                    }
+                }
+                else if (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz)
+                         || (forceWatchdogDirect && hasWalkGoal && TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out autoVx, out autoVz)))
+                {
+                    // AI 自主选择抄近道（shortcut_offroad）或抵达自由坐标/目标人物 28m 内精准走位（或 L1 看门狗切向脱困直步）！
                     desiredVx = autoVx;
                     desiredVz = autoVz;
                     npc.WalkEdgeId = -1;
@@ -1797,9 +2995,9 @@ public sealed class SimulationEngine
                         npc.WalkEdgeId = -1;
                     }
                 }
-                else if (npc.InSafeZone)
+                else if (npc.InSafeZone && !HasActiveMoveOutOfSpot(npc))
                 {
-                    // 已抵达北山安全区：缓步走到自己的营地落脚点后安静停留
+                    // 已抵达北山安全区且无其他外出/转移路线：缓步走到自己的营地落脚点后安静停留
                     float dx = npc.TargetX - npc.X;
                     float dz = npc.TargetZ - npc.Z;
                     float dist = MathF.Sqrt(dx * dx + dz * dz);
@@ -1828,7 +3026,7 @@ public sealed class SimulationEngine
                         int arrived = wEdge.ToNodeId;
                         var nb = Roads.Nodes[arrived];
 
-                        if (nb.IsSafeZoneExit && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger))
+                        if (nb.IsSafeZoneExit && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger) && !HasActiveMoveOutOfSpot(npc))
                         {
                             // 抵达北山营地：分配个人散开落脚点避免扎堆撞击
                             npc.TargetX = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 26f;
@@ -1838,6 +3036,12 @@ public sealed class SimulationEngine
                         else
                         {
                             int nextEdge = SelectNextWalkEdge(npc, arrived, wEdge.FromNodeId);
+                            if (nextEdge < 0 && nb.OutgoingEdgeIds.Count > 0)
+                            {
+                                // 断头路/单出边兜底允许调头，绝不永久卡死在 0.98f！
+                                nextEdge = nb.OutgoingEdgeIds[0];
+                            }
+
                             if (nextEdge >= 0)
                             {
                                 npc.WalkPrevNodeId = arrived;
@@ -1846,12 +3050,12 @@ public sealed class SimulationEngine
                             }
                             else
                             {
-                                npc.WalkProgress = 0.98f;
+                                npc.WalkEdgeId = -1;
                             }
                         }
                     }
 
-                    if (!npc.InSafeZone)
+                    if (npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
                     {
                         var (targetX, targetZ, _, _) = Roads.SampleSidewalkPose(npc.WalkEdgeId, npc.WalkProgress, npc.WalkLateralOffset);
                         float dx = targetX - npc.X;
@@ -1955,6 +3159,23 @@ public sealed class SimulationEngine
 
         float avgPanic = alive > 0 ? panicSum / alive : 0f;
         SocialChaosLevel = Math.Clamp(avgPanic * 0.65f + (looters / MathF.Max(1f, alive)) * 1.4f, 0f, 1f);
+    }
+
+    private bool TryComputeWatchdogDirectStep(NPCAgent npc, float tx, float tz, float speedMps, out float vx, out float vz)
+    {
+        float dx = tx - npc.X;
+        float dz = tz - npc.Z;
+        float dist = MathF.Sqrt(dx * dx + dz * dz);
+        if (dist <= 1.0f)
+        {
+            vx = 0f;
+            vz = 0f;
+            return false;
+        }
+        float stepSpeed = MathF.Max(speedMps, 1.85f * npc.MoveSpeedMultiplier);
+        vx = (dx / dist) * stepSpeed;
+        vz = (dz / dist) * stepSpeed;
+        return true;
     }
 
     private bool TryGetNearestZombieEscape(float x, float z, out float escX, out float escZ)
@@ -2144,32 +3365,57 @@ public sealed class SimulationEngine
         return bestEdge;
     }
 
-    private bool TryResolveLandmarkPoint(string landmark, out float x, out float z)
+    private bool TryResolveLandmarkPoint(string landmark, out float x, out float z) =>
+        Layout.TryResolveLandmarkPoint(landmark, out x, out z, Helipad.X, Helipad.Z, hasHelipad: true);
+
+    /// <summary>
+    /// 按 npc.Id 的确定性黄金角螺旋为前往同一任务地标的多位市民分配分散工位（7m~16m，停机坪 5m~10m），
+    /// 彻底杜绝一群人叠站成一团；严格经 PushOutOfBuildings 与深水区校验。
+    /// </summary>
+    public (float X, float Z) ComputeDispersedLandmarkPoint(int npcId, float baseX, float baseZ, string landmark)
     {
-        // 严格与 StepSheltersAndRegionalEscape 的 borderThreshold = 0.93 * half 及四向窄走廊闸口对齐（落在 0.95 * half，确保真正选出口者准确跨线、普通北山避难者绝不误脱离）
-        float half = Config.MapSizeMeters * 0.5f;
-        switch ((landmark ?? string.Empty).Trim().ToLowerInvariant())
-        {
-            case "library":
-            case "center":
-                x = Layout.LibraryPoint.X; z = Layout.LibraryPoint.Z; return true;
-            case "hospital":
-                x = Layout.HospitalPoint.X; z = Layout.HospitalPoint.Z; return true;
-            case "supermarket":
-                x = Layout.SupermarketPoint.X; z = Layout.SupermarketPoint.Z; return true;
-            case "helipad":
-                x = Helipad.X; z = Helipad.Z; return true;
-            case "north_camp":
-                x = 0f; z = Layout.SafeZoneZ - 24f; return true;
-            case "south_gate":
-                x = 0f; z = half * 0.85f; return true;
-            case "east_suburb":
-                x = half * 0.85f; z = Layout.UrbanCenterZ; return true;
-            case "west_suburb":
-                x = -half * 0.85f; z = Layout.UrbanCenterZ; return true;
-            default:
-                x = 0f; z = 0f; return false;
-        }
+        bool isPad = string.Equals(landmark, "helipad", StringComparison.OrdinalIgnoreCase);
+        bool isLibrary = string.Equals(landmark, "library", StringComparison.OrdinalIgnoreCase);
+        float minR = isPad ? 4.5f : (isLibrary ? 11.4f : 7.0f);
+        float maxR = isPad ? 10.5f : (isLibrary ? 15.8f : 16.5f);
+        float goldenAngle = 2.39996323f; // ~137.508°
+        int slot = Math.Abs(npcId) % 12;
+        float frac = (slot + 0.5f) / 12.0f;
+        float r = minR + (maxR - minR) * MathF.Sqrt(frac);
+        float ang = slot * goldenAngle;
+
+        float half = Config.MapSizeMeters * 0.48f;
+        float cx = Math.Clamp(baseX + MathF.Cos(ang) * r, -half, half);
+        float cz = Math.Clamp(baseZ + MathF.Sin(ang) * r, -half, half);
+        (cx, cz) = Layout.PushOutOfBuildings(cx, cz, radius: 1.0f);
+        if (Layout.IsInDeepWater(cx, cz))
+            return (baseX, baseZ);
+        return (cx, cz);
+    }
+
+    private static NpcTaskKind InferCrisisTaskKind(CrisisStep step, NPCAgent actor)
+    {
+        string text = $"{step.GoalTitle}{step.VenueHint}";
+        if (text.Contains("医", StringComparison.Ordinal) || text.Contains("药", StringComparison.Ordinal)
+            || text.Contains("血清", StringComparison.Ordinal) || text.Contains("疫", StringComparison.Ordinal)
+            || text.Contains("样本", StringComparison.Ordinal) || text.Contains("hospital", StringComparison.OrdinalIgnoreCase))
+            return NpcTaskKind.Medical;
+        if (step.RequiresDiplomacy || text.Contains("共识", StringComparison.Ordinal)
+            || text.Contains("统筹", StringComparison.Ordinal) || text.Contains("谈判", StringComparison.Ordinal)
+            || text.Contains("停火", StringComparison.Ordinal))
+            return NpcTaskKind.Command;
+        if (step.RequiresToolOrResearch || text.Contains("研制", StringComparison.Ordinal)
+            || text.Contains("组装", StringComparison.Ordinal) || text.Contains("围堰", StringComparison.Ordinal)
+            || text.Contains("抢修", StringComparison.Ordinal) || text.Contains("阻燃", StringComparison.Ordinal))
+            return NpcTaskKind.Repair;
+        if (text.Contains("排查", StringComparison.Ordinal) || text.Contains("破译", StringComparison.Ordinal)
+            || text.Contains("解码", StringComparison.Ordinal) || text.Contains("核验", StringComparison.Ordinal)
+            || text.Contains("勘测", StringComparison.Ordinal) || text.Contains("library", StringComparison.OrdinalIgnoreCase))
+            return NpcTaskKind.Research;
+        return actor.Role == AgentRole.Doctor ? NpcTaskKind.Medical
+            : actor.Role == AgentRole.Engineer ? NpcTaskKind.Repair
+            : actor.IsKol ? NpcTaskKind.Command
+            : NpcTaskKind.Research;
     }
 
     /// <summary>
@@ -2446,30 +3692,127 @@ public sealed class SimulationEngine
     /// - 极端打击损毁时舱内乘客真实受伤并强制下机（不变成无敌掩体）；
     /// - 起飞成功标记全员 HasEscapedRegion = true，与跨代托付手记(entrusted_note)无缝联动。
     /// </summary>
+    /// <summary>
+    /// 有限库存城市超市实地补给逻辑：市民必须亲自抵达东区超市 24m 内才能按冷却领取限量口粮，
+    /// 严格从 SupermarketStockDays 扣除，搬空后立即广播全城并同步给 AI（杜绝随地无限印粮！）
+    /// </summary>
+    private void StepSupermarketSupplies()
+    {
+        if (SupermarketStockDays <= 0.01f)
+        {
+            if (!SupermarketEmptyAnnounced && SupermarketInitialStockDays > 0f)
+            {
+                SupermarketEmptyAnnounced = true;
+                SupermarketStockDays = 0f;
+                TelemetryLogger?.LogSupermarketEmpty(ElapsedSimHours, RemainingCountdownHours);
+                const string emptyMsg = "🛒 物资警报：东区超市货架已被彻底搬空，后续只能靠同伴共享、地堡公粮或争抢维持！";
+                RecordTimelineStep("超市搬空", emptyMsg);
+                PushWorldFeedEvent(WorldFeedKind.Milestone, "hungry_cry", emptyMsg, -1, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z);
+                Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, emptyMsg, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z));
+            }
+            return;
+        }
+
+        float sx = Layout.SupermarketPoint.X;
+        float sz = Layout.SupermarketPoint.Z;
+        const float restockR2 = 24f * 24f;
+
+        for (int i = 0; i < Agents.Count && SupermarketStockDays > 0.01f; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft || a.ShelteredInId.HasValue || a.VehicleId != null)
+                continue;
+            if (a.SuppliesDays >= 5.5f) continue;
+
+            float dx = a.X - sx;
+            float dz = a.Z - sz;
+            if (dx * dx + dz * dz > restockR2) continue;
+
+            bool wantsSupplies = a.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies
+                || a.AiTargetIntent.Equals("supermarket", StringComparison.OrdinalIgnoreCase)
+                || (a.MovePlan is { Mode: MoveMode.GotoLandmark } mp && mp.Landmark.Equals("supermarket", StringComparison.OrdinalIgnoreCase));
+            if (!wantsSupplies) continue;
+
+            // 单人冷却 0.6h 防瞬间搬空
+            if (ElapsedSimHours - a.LastSupermarketRestockSimHour < 0.60f) continue;
+
+            float take = MathF.Min(1.2f, MathF.Min(SupermarketStockDays, 5.5f - a.SuppliesDays));
+            if (take <= 0.05f) continue;
+
+            SupermarketStockDays = MathF.Max(0f, SupermarketStockDays - take);
+            a.TriggerTaskPerformance(NpcTaskKind.Supply, 18.0f);
+            a.SuppliesDays += take;
+            a.LastSupermarketRestockSimHour = ElapsedSimHours;
+            a.PushMemory(ElapsedSimHours, $"在东区超市领到 {take:F1} 天口粮（超市余货 {SupermarketStockDays:F0} 天）", 0.78f);
+            TelemetryLogger?.LogSupermarket(
+                ElapsedSimHours, RemainingCountdownHours, a.Id, $"{a.Occupation}{a.Name}",
+                take, SupermarketStockDays, SupermarketInitialStockDays);
+
+            // 若属于 KOL 阵营且已囤足 4.5 天以上，自动上缴少量余粮给公粮仓（仍受超市总量守恒约束）
+            if (a.SuppliesDays >= 4.5f)
+            {
+                float donate = MathF.Min(0.4f, SupermarketStockDays);
+                if (donate >= 0.1f)
+                {
+                    if (a.IsKol)
+                    {
+                        SupermarketStockDays -= donate;
+                        a.FactionSupplies += donate;
+                    }
+                    else if (a.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count && Agents[kid].IsAlive)
+                    {
+                        SupermarketStockDays -= donate;
+                        Agents[kid].FactionSupplies += donate;
+                    }
+                }
+            }
+
+            if (SupermarketStockDays <= 0.01f && !SupermarketEmptyAnnounced && SupermarketInitialStockDays > 0f)
+            {
+                SupermarketEmptyAnnounced = true;
+                SupermarketStockDays = 0f;
+                TelemetryLogger?.LogSupermarketEmpty(ElapsedSimHours, RemainingCountdownHours);
+                const string emptyMsg = "🛒 物资警报：东区超市货架已被彻底搬空，后续只能靠同伴共享、地堡公粮或争抢维持！";
+                RecordTimelineStep("超市搬空", emptyMsg);
+                PushWorldFeedEvent(WorldFeedKind.Milestone, "hungry_cry", emptyMsg, -1, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z);
+                Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, emptyMsg, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z));
+            }
+        }
+    }
+
     private void StepEvacuationHelipad(float dtSec, float dtHours)
     {
         if (!Helipad.IsOperational) return;
 
-        // 0. 最后 5.0h 窗口开启播报：不再搞停在原地的无效投票，普通非关键市民可自发赶往停机坪协作检修、加满油并抢占 8 个座位；
-        //    KOL 领袖与解题关键人物严禁乘机，必须坚守城中统筹与破局！
-        bool crisisStillActive = CrisisPlan != null && !CrisisPlan.IsFullySolved && !CrisisPlan.FinalDeploymentActive;
-        if (!Helipad.FinalWindowAnnounced && RemainingCountdownHours <= EvacuationHelipad.BoardingWindowCountdownHours && crisisStillActive)
+        // 0. 动态预警开放窗口：默认 T-5.0h 开放；若 T-6.5h 时危机综合进度仍 < 60%（全破希望渺茫），提前广播备降整备！
+        float crisisProgress = CrisisPlan?.ComputeOverallProgressRatio() ?? 0f;
+        bool crisisStillActive = RemainingCountdownHours > 0f && CrisisPlan != null && !CrisisPlan.IsFullySolved && !CrisisPlan.FinalDeploymentActive;
+        if (!Helipad.FinalWindowAnnounced && EvacuationHelipad.IsWindowOpen(RemainingCountdownHours, crisisProgress))
         {
             Helipad.FinalWindowAnnounced = true;
-            string openNotice = $"🚁 末日最后5小时：城郊停机坪开放自发抢修与抢座（仅{Helipad.Capacity}座，必须先完成检修并加满油才可登机！KOL与解题关键人物留城攻坚，仅普通市民可登机）！";
+            string reasonTag = RemainingCountdownHours <= 0f ? "灾难已爆发"
+                : (RemainingCountdownHours <= EvacuationHelipad.BoardingWindowCountdownHours ? "最后5小时" : "危机进展偏低·提前预警");
+            string openNotice = $"🚁 {reasonTag}：城郊停机坪开放自发整备与登机（仅{Helipad.Capacity}座，用储油泵加满油并检修后先到先得，去留全由AI自决）！";
             RecordTimelineStep("停机坪开放", openNotice);
             PushWorldFeedEvent(WorldFeedKind.Milestone, "car_go", openNotice, -1, Helipad.X, Helipad.Z);
             Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, openNotice, Helipad.X, Helipad.Z));
+            TelemetryLogger?.LogHelipad(
+                ElapsedSimHours, RemainingCountdownHours, "window_open", -1, "系统",
+                Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, reasonTag);
         }
 
-        // 1. 清理舱内已意外阵亡的乘客（以及若中途新当选 KOL / 成为核心解题者则立即下机坚守城市）
+        // 1. 仅清理舱内已意外阵亡的乘客（已彻底移除 KOL/专家硬踢下机禁令，去留完全由 AI 性格自决！）
         for (int b = Helipad.BoardedNpcIds.Count - 1; b >= 0; b--)
         {
             int bid = Helipad.BoardedNpcIds[b];
-            if (bid < 0 || bid >= Agents.Count || !Agents[bid].IsAlive || EvacuationHelipad.IsRestrictedFromBoarding(Agents[bid], crisisStillActive, out _))
+            if (bid < 0 || bid >= Agents.Count || !Agents[bid].IsAlive)
             {
                 if (bid >= 0 && bid < Agents.Count) Agents[bid].IsBoardedEvacAircraft = false;
                 Helipad.BoardedNpcIds.RemoveAt(b);
+                string deadName = bid >= 0 && bid < Agents.Count ? $"{Agents[bid].Occupation}{Agents[bid].Name}" : $"#{bid}";
+                TelemetryLogger?.LogHelipad(
+                    ElapsedSimHours, RemainingCountdownHours, "disembark", bid, deadName,
+                    Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, "乘客阵亡移出");
             }
         }
 
@@ -2494,7 +3837,7 @@ public sealed class SimulationEngine
         for (int i = 0; i < Agents.Count; i++)
         {
             var a = Agents[i];
-            if (!a.IsAlive || a.HasEscapedRegion || a.IsTrapped || a.IsShockFrozen) continue;
+            if (!a.IsAlive || a.HasEscapedRegion || a.IsTrapped || a.IsShockFrozen || a.IsExposedOrExpelled) continue;
 
             float dx = a.X - Helipad.X;
             float dz = a.Z - Helipad.Z;
@@ -2532,32 +3875,38 @@ public sealed class SimulationEngine
                         Helipad.FuelPercent = MathF.Min(100f, Helipad.FuelPercent + 35f);
                         Helipad.IsInspected = true;
                         Helipad.LastRefuelSimHourByNpc[a.Id] = ElapsedSimHours;
+                        a.TriggerTaskPerformance(NpcTaskKind.Repair, 22.0f);
                         if (hasTechTool && a.EquippedTool != null)
                         {
-                            a.EquippedTool.Durability = MathF.Max(0f, a.EquippedTool.Durability - 0.14f);
+                            a.EquippedTool.Durability = MathF.Max(0f, a.EquippedTool.Durability - 0.12f);
                             a.ToolSavesCount++;
                         }
                         string tag = $"{a.Occupation}{a.Name}";
                         if (!Helipad.Contributors.Contains(tag)) Helipad.Contributors.Add(tag);
-                        a.PushMemory(ElapsedSimHours, $"在停机坪为应急直升机补油并完成检修（油量 {Helipad.FuelPercent:F0}%）", 0.94f);
+                        a.PushMemory(ElapsedSimHours, $"用停机坪储油泵为直升机补油并完成检修（油量 {Helipad.FuelPercent:F0}%）", 0.94f);
                         if (Helipad.FuelPercent > prevFuel || !prevInsp)
                         {
                             PushWorldFeedEvent(
                                 WorldFeedKind.Milestone,
                                 "craft_idea",
-                                $"⛽ 停机坪整备：{a.Occupation}{a.Name} 为直升机补油检修（油量 {Helipad.FuelPercent:F0}% · 检修✓）！",
+                                $"⛽ 停机坪整备：{a.Occupation}{a.Name} 操作储油泵补油并完成检修（油量 {Helipad.FuelPercent:F0}% · 检修✓）！",
                                 a.Id, Helipad.X, Helipad.Z);
+                            TelemetryLogger?.LogHelipad(
+                                ElapsedSimHours, RemainingCountdownHours, prevInsp ? "refuel" : "inspect", a.Id, $"{a.Occupation}{a.Name}",
+                                Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count,
+                                $"油量{prevFuel:F0}%→{Helipad.FuelPercent:F0}%");
                         }
                     }
-                    else if (a.SuppliesDays >= 0.35f && (Helipad.FuelPercent < 100f || !Helipad.IsInspected))
+                    else if (Helipad.FuelPercent < 100f || !Helipad.IsInspected)
                     {
-                        a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - 0.20f);
-                        Helipad.FuelPercent = MathF.Min(100f, Helipad.FuelPercent + 22f);
+                        float prevFuel = Helipad.FuelPercent;
+                        // 储油泵加油不再扣除个人逃命口粮！普通市民亦可协作泵油，>=2 人满油后自动完成起飞前机械自检
+                        Helipad.FuelPercent = MathF.Min(100f, Helipad.FuelPercent + 25f);
                         Helipad.LastRefuelSimHourByNpc[a.Id] = ElapsedSimHours;
+                        a.TriggerTaskPerformance(NpcTaskKind.Repair, 22.0f);
                         string tag = $"{a.Occupation}{a.Name}";
                         if (!Helipad.Contributors.Contains(tag)) Helipad.Contributors.Add(tag);
 
-                        // 多位普通市民在坪合力将油加满至 100% 且 >= 2 人共同整备时，完成起飞前机械自检
                         bool selfCheckPassed = false;
                         if (!Helipad.IsInspected && Helipad.FuelPercent >= 100f && Helipad.Contributors.Count >= 2)
                         {
@@ -2566,41 +3915,33 @@ public sealed class SimulationEngine
                         }
 
                         string checkTag = selfCheckPassed ? " · 合力检修✓" : string.Empty;
-                        a.PushMemory(ElapsedSimHours, $"协助向停机坪应急直升机补油与整备（油量 {Helipad.FuelPercent:F0}%{checkTag}）", 0.88f);
+                        a.PushMemory(ElapsedSimHours, $"协助用储油泵为直升机加油整备（油量 {Helipad.FuelPercent:F0}%{checkTag}）", 0.88f);
                         PushWorldFeedEvent(
                             WorldFeedKind.Milestone,
                             "craft_idea",
-                            $"⛽ 协作整备：{a.Occupation}{a.Name} 协助为停机坪直升机补油整备（油量 {Helipad.FuelPercent:F0}%{checkTag}）！",
+                            $"⛽ 协作整备：{a.Occupation}{a.Name} 用储油泵协助补油整备（油量 {Helipad.FuelPercent:F0}%{checkTag}）！",
                             a.Id, Helipad.X, Helipad.Z);
+                        TelemetryLogger?.LogHelipad(
+                            ElapsedSimHours, RemainingCountdownHours, selfCheckPassed ? "inspect" : "refuel", a.Id, $"{a.Occupation}{a.Name}",
+                            Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count,
+                            selfCheckPassed ? $"合力检修完成·油量{prevFuel:F0}%→{Helipad.FuelPercent:F0}%" : $"油量{prevFuel:F0}%→{Helipad.FuelPercent:F0}%");
                     }
                 }
             }
 
-            // 3B. 主动登机抢座：
-            //   ① 必须先完成检修且油量满 100%（Helipad.IsFuelAndCheckReady）才能登机，严禁未修先坐；
-            //   ② KOL 领袖与解题关键人物严禁乘机逃离，只有无关紧要的普通市民能抢占这 8 个座位！
+            // 3B. 主动登机抢座：仅校验物理前置条件（检修完成且油满 100%、未流血、未满员 8 座），不再以代码硬禁止 KOL 或关键专家！
             if (!a.IsBoardedEvacAircraft && !a.IsBleeding && Helipad.BoardedNpcIds.Count < Helipad.Capacity)
             {
                 if (!Helipad.IsFuelAndCheckReady)
                 {
                     if (a.Memories.Count == 0 || !a.Memories[0].Summary.Contains("须先完成检修与加油", StringComparison.Ordinal))
-                        a.PushMemory(ElapsedSimHours, $"停机坪直升机油量仅{Helipad.FuelPercent:F0}%{(Helipad.IsInspected ? "" : "且未检修")}，须先完成检修与加油满格才能登机", 0.86f);
+                        a.PushMemory(ElapsedSimHours, $"停机坪直升机油量仅{Helipad.FuelPercent:F0}%{(Helipad.IsInspected ? "" : "且未检修")}，须先用储油泵加满油并检毕才能登机", 0.86f);
                     continue;
                 }
 
-                if (EvacuationHelipad.IsRestrictedFromBoarding(a, crisisStillActive, out string restrictReason))
-                {
-                    if (a.Memories.Count == 0 || !a.Memories[0].Summary.Contains("留城坚守", StringComparison.Ordinal))
-                    {
-                        a.PushMemory(ElapsedSimHours, $"[留城坚守] {restrictReason}", 0.90f);
-                        PushWorldFeedEvent(
-                            WorldFeedKind.Milestone,
-                            "salute_rally",
-                            $"🛡️ 坚守职责：{a.Occupation}{a.Name} 属于核心人物（KOL/解题关键人），把机位留给普通市民，继续留城破局！",
-                            a.Id, Helipad.X, Helipad.Z);
-                    }
-                    continue;
-                }
+                string roleNote = (crisisStillActive && (a.IsKol || a.CrisisContributionsCount > 0))
+                    ? "（弃城离队引发关注）"
+                    : string.Empty;
 
                 // 若乘车抵达停机坪，先下车脱离载具
                 if (a.VehicleId is int vid && vid >= 0 && vid < Vehicles.Count)
@@ -2616,12 +3957,15 @@ public sealed class SimulationEngine
                 a.VelZ = 0f;
                 Helipad.BoardedNpcIds.Add(a.Id);
 
-                a.PushMemory(ElapsedSimHours, $"已抢占城郊停机坪应急直升机座位（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）等待起飞！", 0.96f);
+                a.PushMemory(ElapsedSimHours, $"已抢占城郊停机坪应急直升机座位（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）等待起飞！{roleNote}", 0.96f);
                 PushWorldFeedEvent(
                     WorldFeedKind.Milestone,
                     "car_go",
-                    $"🚁 登机就位：{a.Occupation}{a.Name} 抢到应急直升机座位（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）！",
+                    $"🚁 登机就位：{a.Occupation}{a.Name} 抢到应急直升机座位（机位 {Helipad.BoardedNpcIds.Count}/{Helipad.Capacity}）{roleNote}！",
                     a.Id, Helipad.X, Helipad.Z);
+                TelemetryLogger?.LogHelipad(
+                    ElapsedSimHours, RemainingCountdownHours, "board", a.Id, $"{a.Occupation}{a.Name}",
+                    Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, roleNote);
             }
         }
 
@@ -2651,6 +3995,9 @@ public sealed class SimulationEngine
                 RecordTimelineStep("引擎预热", warn);
                 PushWorldFeedEvent(WorldFeedKind.Milestone, "car_go", warn, -1, Helipad.X, Helipad.Z);
                 Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, warn, Helipad.X, Helipad.Z));
+                TelemetryLogger?.LogHelipad(
+                    ElapsedSimHours, RemainingCountdownHours, "warmup_start", -1, "系统",
+                    Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, triggerReason);
             }
         }
 
@@ -2672,6 +4019,13 @@ public sealed class SimulationEngine
     /// </summary>
     private void ExecuteEvacAircraftDeparture()
     {
+        // 若灾厄翼皇正在停机坪上空盘旋封锁制空权，强行起飞面临真实高坠机风险（65%）
+        if (IsHelipadAirspaceBlockaded() && _rng.NextDouble() < 0.65)
+        {
+            DestroyEvacAircraft("强行起飞遭灾厄翼皇制空截击坠毁");
+            return;
+        }
+
         Helipad.State = EvacAircraftState.Departed;
         Helipad.DepartedNpcIds.Clear();
 
@@ -2716,6 +4070,10 @@ public sealed class SimulationEngine
         RecordTimelineStep("乘机撤离", headline);
         PushWorldFeedEvent(WorldFeedKind.Alliance, "car_go", headline, -1, Helipad.X, Helipad.Z);
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Info, headline, Helipad.X, Helipad.Z));
+        TelemetryLogger?.LogHelipad(
+            ElapsedSimHours, RemainingCountdownHours, "departed", -1, "系统",
+            Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, 0, Helipad.DepartedNpcIds.Count,
+            string.Join("、", departedNames.Take(8)));
     }
 
     /// <summary>
@@ -2756,11 +4114,16 @@ public sealed class SimulationEngine
             }
         }
 
+        int forcedOutCount = Helipad.BoardedNpcIds.Count;
         Helipad.BoardedNpcIds.Clear();
         string alert = $"💥 毁机报废：城郊停机坪应急直升机在起飞前遭{reason}损毁报废，舱内乘客负伤被迫下机！";
         RecordTimelineStep("毁机报废", alert);
         PushWorldFeedEvent(WorldFeedKind.Death, "skull_danger", alert, -1, Helipad.X, Helipad.Z);
         Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Critical, alert, Helipad.X, Helipad.Z));
+        TelemetryLogger?.LogHelipad(
+            ElapsedSimHours, RemainingCountdownHours, "destroyed", -1, "系统",
+            Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, 0, Helipad.DepartedNpcIds.Count,
+            $"{reason}(迫降下机{forcedOutCount}人)");
     }
 
     /// <summary>
@@ -2768,7 +4131,7 @@ public sealed class SimulationEngine
     /// </summary>
     public bool ApplyShelterAction(NPCAgent actor, ShelterActionOrder order)
     {
-        if (!actor.IsAlive || actor.HasEscapedRegion || actor.IsTrapped) return false;
+        if (!actor.IsAlive || actor.HasEscapedRegion || actor.IsTrapped || actor.IsExposedOrExpelled) return false;
         string act = (order.ActionType ?? string.Empty).Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(act) || act == "none") return false;
 
@@ -2898,6 +4261,7 @@ public sealed class SimulationEngine
             targetShelter.ProtectionLevel = MathF.Min(0.92f, targetShelter.ProtectionLevel + 0.04f);
             targetShelter.Capacity = Math.Min(16, targetShelter.Capacity + 2);
             targetShelter.ReinforceCount++;
+            actor.TriggerTaskPerformance(NpcTaskKind.Repair, 20.0f);
 
             string msg = $"🔧 加固掩体：{actor.Occupation}{actor.Name} 修缮加固了【{targetShelter.Name}】（耐久{targetShelter.Integrity * 100:F0}% · 容{targetShelter.Capacity}人）！";
             actor.PushMemory(ElapsedSimHours, msg, 0.88f);
@@ -2914,6 +4278,7 @@ public sealed class SimulationEngine
 
             actor.SuppliesDays -= give;
             targetShelter.StoredFoodDays += give;
+            actor.TriggerTaskPerformance(NpcTaskKind.Supply, 18.0f);
             actor.PushMemory(ElapsedSimHours, $"向【{targetShelter.Name}】公共粮仓存入 {give:F1} 天应急口粮", 0.84f);
             PushWorldFeedEvent(
                 WorldFeedKind.Alliance,
@@ -2998,7 +4363,35 @@ public sealed class SimulationEngine
     };
 
     /// <summary>
-    /// 当 AI 自主选择抄近道（ShortcutOffroad）或已靠近自由坐标/目标人物最后 28m 时，直接精准步行移动（自动贴建筑避障）
+    /// 判断处于安全区的 NPC 当前是否带有明确的新转移/外出路线（如去郊区地堡、下山救人、找同伴等），避免被旧安全区停留分支原地锁死
+    /// </summary>
+    private bool HasActiveMoveOutOfSpot(NPCAgent npc)
+    {
+        if (npc.MovePlan is not AutonomousMovePlan plan) return false;
+        if (plan.Mode is MoveMode.Hold or MoveMode.None) return false;
+        if (plan.Mode == MoveMode.GotoLandmark && plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
+        {
+            float dx = plan.TargetX.Value - npc.X;
+            float dz = plan.TargetZ.Value - npc.Z;
+            return dx * dx + dz * dz > 5f * 5f;
+        }
+
+        if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive && !Agents[tid].HasEscapedRegion)
+        {
+            float dx = Agents[tid].X - npc.X;
+            float dz = Agents[tid].Z - npc.Z;
+            return dx * dx + dz * dz > 7f * 7f;
+        }
+
+        return plan.Mode is MoveMode.GotoLandmark or MoveMode.Evade;
+    }
+
+    /// <summary>
+    /// 当 AI 自主选择抄近道（ShortcutOffroad）、处于无铺装路网的北山安全区/郊区、目标位于路网外围（如郊区地堡/遗物点），
+    /// 或已靠近自由坐标/目标人物最后 38m 时，直接精准步行移动（DetourSafe 模式主动向低危险侧微偏绕险，自动避建筑）
     /// </summary>
     private bool TryComputeDirectAutonomousMove(NPCAgent npc, float speedMps, bool immediateDanger, out float vx, out float vz)
     {
@@ -3008,17 +4401,20 @@ public sealed class SimulationEngine
 
         float tx, tz;
         float stopDist;
-        if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive)
+        bool isPointOrNpcGoal = false;
+        if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive && !Agents[tid].HasEscapedRegion)
         {
             tx = Agents[tid].X;
             tz = Agents[tid].Z;
             stopDist = 6.5f;
+            isPointOrNpcGoal = true;
         }
         else if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
         {
             tx = plan.TargetX.Value;
             tz = plan.TargetZ.Value;
             stopDist = 4.0f;
+            isPointOrNpcGoal = true;
         }
         else if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
         {
@@ -3028,11 +4424,10 @@ public sealed class SimulationEngine
                 || plan.Landmark.Equals("east_suburb", StringComparison.OrdinalIgnoreCase)
                 || plan.Landmark.Equals("west_suburb", StringComparison.OrdinalIgnoreCase)
                 || plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
-            if (plan.Style != RouteStyle.ShortcutOffroad && !isRegionalExit)
+            if (plan.Style != RouteStyle.ShortcutOffroad && !isRegionalExit && !npc.InSafeZone)
                 return false;
-            tx = lx;
-            tz = lz;
-            stopDist = isHelipadGoal ? 6.0f : (isRegionalExit ? 2.5f : 8.0f);
+            (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, lx, lz, plan.Landmark);
+            stopDist = isHelipadGoal ? 6.0f : (isRegionalExit ? 2.5f : 5.0f);
         }
         else
         {
@@ -3043,9 +4438,17 @@ public sealed class SimulationEngine
         float dz = tz - npc.Z;
         float dist = MathF.Sqrt(dx * dx + dz * dz);
 
-        // 仅当 AI 明确选择抄近道、接近目标 28m 内、或沿郊区靠近停机坪/地标最后 90m 时接管直步（避免外环路网无法直达停机坪）
+        // 若人在无路网覆盖的北山安全区、或目标坐标落在郊区/北山野地（Z <= WildernessStartZ 或路网外围）、
+        // 或属于抄近道 / 距目标 <= 38m / 距郊区出口地标 <= 90m，直接接管平滑步进，彻底杜绝“研究出路线却原地卡死”！
         bool isExitGoal = plan.Mode == MoveMode.GotoLandmark && plan.Landmark is "helipad" or "south_gate" or "east_suburb" or "west_suburb" or "north_camp";
-        bool allowDirect = plan.Style == RouteStyle.ShortcutOffroad || dist <= 28f || (isExitGoal && dist <= 90f);
+        bool offRoadZone = npc.InSafeZone
+            || tz <= Layout.WildernessStartZ + 8f
+            || MathF.Abs(tx) >= Layout.BeltwayRadiusX - 4f
+            || MathF.Abs(tz - Layout.UrbanCenterZ) >= Layout.BeltwayRadiusZ - 4f;
+        bool allowDirect = plan.Style == RouteStyle.ShortcutOffroad
+            || dist <= 38f
+            || (isExitGoal && dist <= 90f)
+            || (offRoadZone && (isPointOrNpcGoal || npc.InSafeZone));
         if (!allowDirect) return false;
 
         if (dist <= stopDist)
@@ -3055,9 +4458,32 @@ public sealed class SimulationEngine
             return true;
         }
 
-        float moveSpd = MathF.Max(1.65f, speedMps);
-        vx = (dx / dist) * moveSpd;
-        vz = (dz / dist) * moveSpd;
+        float dirX = dx / dist;
+        float dirZ = dz / dist;
+
+        // 安全绕行（DetourSafe）下在直步前进前探测前向左右 ±38° 扇区危险度，若正前方危险偏高则自动偏转绕险
+        if (plan.Style == RouteStyle.DetourSafe && dist > 10f)
+        {
+            float probeDist = MathF.Min(18f, dist * 0.7f);
+            float hCenter = Grid.SampleHazardAt(npc.X + dirX * probeDist, npc.Z + dirZ * probeDist);
+            if (hCenter > 0.10f)
+            {
+                const float cosA = 0.788f; // cos(38°)
+                const float sinA = 0.616f; // sin(38°)
+                float lx = dirX * cosA - dirZ * sinA;
+                float lz = dirX * sinA + dirZ * cosA;
+                float rx = dirX * cosA + dirZ * sinA;
+                float rz = -dirX * sinA + dirZ * cosA;
+                float hLeft = Grid.SampleHazardAt(npc.X + lx * probeDist, npc.Z + lz * probeDist);
+                float hRight = Grid.SampleHazardAt(npc.X + rx * probeDist, npc.Z + rz * probeDist);
+                if (hLeft < hCenter - 0.03f && hLeft <= hRight) { dirX = lx; dirZ = lz; }
+                else if (hRight < hCenter - 0.03f) { dirX = rx; dirZ = rz; }
+            }
+        }
+
+        float moveSpd = MathF.Max(1.85f, speedMps);
+        vx = dirX * moveSpd;
+        vz = dirZ * moveSpd;
         return true;
     }
 
@@ -3099,6 +4525,8 @@ public sealed class SimulationEngine
             {
                 var b = _neighborBuf[j];
                 if (!b.IsAlive || b.Id == a.Id || b.VehicleId != null) continue;
+                // 物理隔离：密封地堡内外不可隔墙塞粮或街头换线索（仅允许同处地堡内或同处室外互动）
+                if (a.ShelteredInId != b.ShelteredInId) continue;
 
                 // 1) 面对面交换危机碎片线索
                 if (hasClue && !exchangedClueThisNpc)
@@ -3468,6 +4896,11 @@ public sealed class SimulationEngine
         recipient.TimesRescued++;
         recipient.LastSavedByNpcId = helper.Id;
         MutualAidSavesThisRun++;
+        helper.TriggerTaskPerformance(
+            actionDesc.Contains("包扎", StringComparison.Ordinal) || actionDesc.Contains("救治", StringComparison.Ordinal)
+                ? NpcTaskKind.Medical
+                : NpcTaskKind.Rescue,
+            18.0f);
 
         helper.PushMemory(ElapsedSimHours, $"在保住自身前提下对 {recipient.Occupation}{recipient.Name} {actionDesc}", 0.88f);
         recipient.PushMemory(ElapsedSimHours, $"[救命之恩] 危难之际获 {helper.Occupation}{helper.Name} {actionDesc}，铭记于心！", 0.95f);
@@ -4083,6 +5516,7 @@ public sealed class SimulationEngine
         npc.RequestedStudyCaseCode = string.Empty;
         npc.ArchiveStudyCount++;
         npc.ArchiveStudyPendingAiDigest = true;
+        npc.TriggerTaskPerformance(NpcTaskKind.Research, 24.0f);
         ArchiveStudiesThisRun++;
 
         // 仅在记忆栏写极简借阅记录，绝不把整卷原文复制进 Memories 防止二次撑大上下文！
@@ -4382,6 +5816,590 @@ public sealed class SimulationEngine
             Kols,
             _tickCount > 0 ? _totalTickMs / _tickCount : 0,
             CrisisPlan,
-            BuiltShelters);
+            BuiltShelters,
+            totalAiDecisions: TotalAiDecisionsCount,
+            preDisasterThoughtBudget: PreDisasterThoughtBudget,
+            preDisasterThoughtsCompleted: PreDisasterThoughtsCompleted,
+            crisisEvalCalls: CrisisEvalCallsCount,
+            crisisEvalSkipped: CrisisEvalSkippedCount,
+            saboteurRevealLines: BuildSaboteurEndgameRevealLines());
+    }
+
+    // ==================== 第二期：「暗流」隐藏破坏者（内奸）核心引擎 ====================
+
+    private void SeedHiddenSaboteurs()
+    {
+        if (Config.SaboteurMode == SaboteurMode.Off || Agents.Count < 6) return;
+
+        var sRng = new Random(Config.Seed ^ 0x5A807E3);
+        int targetCount = Config.SaboteurMode == SaboteurMode.FixedTwo
+            ? 2
+            : (sRng.NextDouble() < 0.50 ? 1 : 2);
+        targetCount = Math.Min(targetCount, Math.Max(1, Agents.Count / 6));
+
+        var adults = new List<NPCAgent>(Agents.Count);
+        for (int i = 0; i < Agents.Count; i++)
+            if (Agents[i].IsAlive && Agents[i].Age >= 18)
+                adults.Add(Agents[i]);
+        if (adults.Count == 0) return;
+
+        SaboteurMotive[] motives =
+        {
+            SaboteurMotive.DoomsdayAcceleration,
+            SaboteurMotive.SelfishMonopoly,
+            SaboteurMotive.ParanoidDenier
+        };
+
+        int assigned = 0;
+        int guard = 0;
+        while (assigned < targetCount && adults.Count > 0 && guard++ < 64)
+        {
+            int pickIdx = sRng.Next(adults.Count);
+            var candidate = adults[pickIdx];
+            adults.RemoveAt(pickIdx);
+            if (candidate.IsSaboteur) continue;
+
+            candidate.HiddenMotive = motives[sRng.Next(motives.Length)];
+            assigned++;
+        }
+    }
+
+    private void PushSabotagePublicHint(string hint)
+    {
+        if (string.IsNullOrWhiteSpace(hint)) return;
+        string clean = hint.Length > 54 ? hint[..54] : hint;
+        RecentSabotageAlertHints.Insert(0, clean);
+        if (RecentSabotageAlertHints.Count > 4)
+            RecentSabotageAlertHints.RemoveAt(RecentSabotageAlertHints.Count - 1);
+    }
+
+    /// <summary>
+    /// 偏执否认派（ParanoidDenier）在 T <= 0 灾爆并亲眼目睹真实灾场后触发认知崩塌：
+    /// 自动解除破坏执念，转为求生或忏悔留痕，不再执行任何 sabotageAction。
+    /// </summary>
+    public void CheckParanoidDenierAwakening()
+    {
+        if (RemainingCountdownHours > 0f) return;
+        float postBurstHours = MathF.Max(0f, ElapsedSimHours - Config.CountdownHours);
+        bool hasCasualties = AliveCount < Agents.Count;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.HiddenMotive != SaboteurMotive.ParanoidDenier || a.ParanoidAwakenedAfterBurst) continue;
+            float localHaz = Grid.SampleHazardAt(a.X, a.Z);
+            if (localHaz >= 0.08f || hasCasualties || postBurstHours >= 0.25f)
+            {
+                a.ParanoidAwakenedAfterBurst = true;
+                a.PushMemory(ElapsedSimHours, "[认知崩塌] 亲眼目睹灾难真实爆发，彻底粉碎了阴谋论执念！决定停止一切破坏，全力自救或留下忏悔遗言。", 0.99f);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 防 35B 笨蛋内奸当众自爆检测：若内奸在公开喊话 speech 中直接泄露身份或破坏意图，
+    /// 判定为口误暴露，向 22m 内在场存活同伴写入明确异常目击记忆。
+    /// </summary>
+    public bool CheckSaboteurSpeechLeak(NPCAgent actor, string? speech)
+    {
+        if (!actor.IsSaboteur || actor.IsExposedOrExpelled || !actor.IsAlive) return false;
+        if (!SaboteurHelper.ContainsSlipOfTongueConfession(speech)) return false;
+
+        int witnesses = 0;
+        const float r2 = 22f * 22f;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var peer = Agents[i];
+            if (!peer.IsAlive || peer.HasEscapedRegion || peer.Id == actor.Id) continue;
+            float dx = peer.X - actor.X;
+            float dz = peer.Z - actor.Z;
+            if (dx * dx + dz * dz <= r2)
+            {
+                peer.PushMemory(ElapsedSimHours, $"[异常口误目击] 亲耳听到 {actor.Occupation}{actor.Name} 语无伦次暴露蓄意破坏意图，高度可疑！", 0.96f);
+                witnesses++;
+            }
+        }
+
+        actor.SabotageActionsWitnessed += Math.Max(1, witnesses);
+        string leakAlert = witnesses > 0
+            ? $"⚠️ 现场异动：有 {witnesses} 位在场市民听到附近有人言语露馅流露破坏意图，请核对可疑言行！"
+            : "⚠️ 广场异动：有人发言异常露骨流露破坏倾向，引发市民警觉！";
+        PushSabotagePublicHint(leakAlert);
+        return true;
+    }
+
+    /// <summary>
+    /// 执行隐藏破坏者的真实物理破坏动作（5 种手段）：
+    /// - 严格权限硬校验：普通市民（HiddenMotive == None）幻觉填出时静默忽略；
+    /// - 严格冷却 >= 2.0h；ParanoidDenier 灾爆觉醒后禁止继续破坏；
+    /// - sabotage_progress 仅作用于当前进行中未完成步（倒退 10%~15%）或最终物理部署（延后 0.6~1.0h），绝不倒退已完成 100% 步骤！
+    /// </summary>
+    public bool ApplySabotageAction(NPCAgent actor, SabotageActionOrder order)
+        => ApplySabotageAction(actor, order, out _);
+
+    public bool ApplySabotageAction(NPCAgent actor, SabotageActionOrder order, out string rejectedReason)
+    {
+        rejectedReason = string.Empty;
+        if (!actor.IsSaboteur) { rejectedReason = "not_saboteur"; return false; }
+        if (actor.IsExposedOrExpelled) { rejectedReason = "exposed_or_expelled"; return false; }
+        if (!actor.IsAlive || actor.HasEscapedRegion) { rejectedReason = "inactive_actor"; return false; }
+        if (actor.ParanoidAwakenedAfterBurst) { rejectedReason = "paranoid_awakened"; return false; }
+        if (order.Kind == SabotageKind.None) { rejectedReason = "kind_none"; return false; }
+        if (ElapsedSimHours - actor.LastSabotageSimHour < SaboteurHelper.SabotageCooldownHours)
+        {
+            rejectedReason = "cooldown";
+            return false;
+        }
+
+        string targetSummary = string.Empty;
+        string publicTrace = string.Empty;
+        float witnessRadius = 22f;
+        string clearWitnessAct = string.Empty;
+        string vagueWitnessAct = string.Empty;
+
+        switch (order.Kind)
+        {
+            case SabotageKind.PoisonClue:
+            {
+                if (RemainingCountdownHours <= 0f || CrisisPlan == null || CrisisPlan.IsFullySolved)
+                {
+                    rejectedReason = "crisis_inactive";
+                    return false;
+                }
+                if (actor.PoisonCluesPlanted >= SaboteurHelper.MaxPoisonCluesPerSaboteur)
+                {
+                    rejectedReason = "poison_limit";
+                    return false;
+                }
+                if (actor.KnownClues.Count == 0 && !actor.LastMetNpcId.HasValue && actor.AiDecisionCount < 1)
+                {
+                    rejectedReason = "no_intel_yet";
+                    return false;
+                }
+
+                // 若模型显式输出了包含自爆/违禁词的假线索，直接拦截拒绝；仅当留空时兜底生成安全局部误导观察
+                if (!string.IsNullOrWhiteSpace(order.FakeClue) && !SaboteurHelper.IsSafeFakeClue(order.FakeClue))
+                {
+                    rejectedReason = "unsafe_fake_clue";
+                    return false;
+                }
+                string fakeText = !string.IsNullOrWhiteSpace(order.FakeClue)
+                    ? order.FakeClue.Trim()
+                    : $"局部异象误导：城郊旧监测点读数回落，有人称只需单向断水即可自愈({GetDisasterSummary()})";
+                if (!CrisisPlan.TryAddPoisonedPublicClue(fakeText, actor.Id, ElapsedSimHours))
+                {
+                    rejectedReason = "clue_pool_rejected";
+                    return false;
+                }
+
+                actor.PoisonCluesPlanted++;
+                targetSummary = $"假线索「{(fakeText.Length > 22 ? fakeText[..22] : fakeText)}」";
+                publicTrace = $"🔎 公开线索：{actor.Occupation}{actor.Name} 散播了一条待核实观察「{fakeText}」";
+                clearWitnessAct = $"目击 {actor.Occupation}{actor.Name} 私下刻意散播与实测不符的可疑消息";
+                vagueWitnessAct = $"留意到附近一名{actor.Occupation}正急于散播未经核实的怪异说法";
+                break;
+            }
+            case SabotageKind.SabotageProgress:
+            {
+                if (RemainingCountdownHours <= 0f || CrisisPlan == null || (CrisisPlan.IsFullySolved && !CrisisPlan.FinalDeploymentActive))
+                {
+                    rejectedReason = "crisis_inactive";
+                    return false;
+                }
+
+                if (CrisisPlan.FinalDeploymentActive)
+                {
+                    float delay = MathF.Round(0.60f + (float)_rng.NextDouble() * 0.40f, 2);
+                    float beforeRemain = MathF.Max(0f, CrisisPlan.FinalDeploymentRequiredHours - CrisisPlan.FinalDeploymentElapsedHours);
+                    CrisisPlan.FinalDeploymentRequiredHours = MathF.Min(CrisisPlan.FinalDeploymentRequiredHours + delay, 8.0f);
+                    float afterRemain = MathF.Max(0f, CrisisPlan.FinalDeploymentRequiredHours - CrisisPlan.FinalDeploymentElapsedHours);
+                    targetSummary = $"最终部署剩余({beforeRemain:F1}h→{afterRemain:F1}h)";
+                    publicTrace = $"⚠️ 异常警报：最终物理部署关键中继节点疑似遭人为干扰，部署延后 {delay:F1}h！请核查现场目击！";
+                }
+                else
+                {
+                    // 严禁倒退已完成 100%（IsSolved == true）的步骤，仅作用于当前进行中的未完成步（ProgressPercent >= 25）
+                    CrisisStep? activeTarget = null;
+                    for (int s = 0; s < CrisisPlan.Steps.Count; s++)
+                    {
+                        var st = CrisisPlan.Steps[s];
+                        if (st.IsSolved || st.ProgressPercent < 25) continue;
+                        if (activeTarget == null || st.ProgressPercent > activeTarget.ProgressPercent)
+                            activeTarget = st;
+                    }
+                    if (activeTarget == null)
+                    {
+                        rejectedReason = "no_active_step_ge25";
+                        return false;
+                    }
+
+                    int drop = _rng.Next(10, 16); // 10% ~ 15%
+                    int before = activeTarget.ProgressPercent;
+                    activeTarget.ProgressPercent = Math.Max(0, before - drop);
+                    targetSummary = $"第{activeTarget.StepIndex}步({before}%→{activeTarget.ProgressPercent}%)";
+                    publicTrace = $"⚠️ 异常警报：第{activeTarget.StepIndex}步【{activeTarget.GoalTitle}】实测数据遭人为破坏，进度倒退至 {activeTarget.ProgressPercent}%！疑似有内鬼！";
+                }
+
+                clearWitnessAct = $"亲眼见到 {actor.Occupation}{actor.Name} 在核心仪器旁动手脚，随即破局进度骤降！";
+                vagueWitnessAct = $"见到一名{actor.Occupation}刚才在仪器与图纸旁鬼祟徘徊，随后进度突然倒退";
+                break;
+            }
+            case SabotageKind.DamageTool:
+            {
+                NPCAgent? victim = null;
+                if (order.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && tid != actor.Id)
+                {
+                    var cand = Agents[tid];
+                    if (cand.IsAlive && !cand.HasEscapedRegion && cand.EquippedTool != null)
+                    {
+                        float d2 = (cand.X - actor.X) * (cand.X - actor.X) + (cand.Z - actor.Z) * (cand.Z - actor.Z);
+                        if (d2 <= 18f * 18f) victim = cand;
+                    }
+                }
+                if (victim == null)
+                {
+                    float bestD2 = 18f * 18f;
+                    for (int i = 0; i < Agents.Count; i++)
+                    {
+                        var cand = Agents[i];
+                        if (!cand.IsAlive || cand.HasEscapedRegion || cand.Id == actor.Id || cand.EquippedTool == null) continue;
+                        float d2 = (cand.X - actor.X) * (cand.X - actor.X) + (cand.Z - actor.Z) * (cand.Z - actor.Z);
+                        if (d2 <= bestD2) { bestD2 = d2; victim = cand; }
+                    }
+                }
+                if (victim == null || victim.EquippedTool == null)
+                {
+                    rejectedReason = "no_victim_within_18m";
+                    return false;
+                }
+
+                string toolName = victim.EquippedTool.Name;
+                if (actor.HiddenMotive == SaboteurMotive.SelfishMonopoly && actor.EquippedTool == null)
+                {
+                    actor.EquippedTool = victim.EquippedTool;
+                    victim.EquippedTool = null;
+                    targetSummary = $"夺取 {victim.Name} 的【{toolName}】";
+                    victim.PushMemory(ElapsedSimHours, $"[装备被盗] 我的【{toolName}】在混乱中遭身边人暗中夺走！怀疑附近活动者！", 0.95f);
+                }
+                else
+                {
+                    float dmg = 0.45f + (float)_rng.NextDouble() * 0.40f;
+                    victim.EquippedTool.Durability = MathF.Max(0f, victim.EquippedTool.Durability - dmg);
+                    bool destroyed = victim.EquippedTool.Durability <= 0.01f;
+                    if (destroyed) victim.EquippedTool = null;
+                    targetSummary = destroyed ? $"砸毁 {victim.Name} 的【{toolName}】" : $"破坏 {victim.Name} 的【{toolName}】(-{dmg * 100f:F0}%)";
+                    victim.PushMemory(ElapsedSimHours, $"[装备遭暗毁] 我的【{toolName}】疑似遭人蓄意破坏{(destroyed ? "彻底报废" : "耐久骤降")}！", 0.95f);
+                }
+
+                witnessRadius = 20f;
+                publicTrace = $"⚠️ 异常警报：{victim.Occupation}{victim.Name} 的关键装备【{toolName}】疑似遭人暗中破坏！";
+                clearWitnessAct = $"目击 {actor.Occupation}{actor.Name} 贴近 {victim.Name} 动手脚后，其【{toolName}】立即损毁！";
+                vagueWitnessAct = $"见到一名{actor.Occupation}刚才反常靠近 {victim.Name}，随后其装备就出了故障";
+                break;
+            }
+            case SabotageKind.SabotageHelipad:
+            {
+                if (!Helipad.IsOperational) { rejectedReason = "helipad_not_operational"; return false; }
+                float d2 = (actor.X - Helipad.X) * (actor.X - Helipad.X) + (actor.Z - Helipad.Z) * (actor.Z - Helipad.Z);
+                if (d2 > 24f * 24f) { rejectedReason = "too_far_from_helipad"; return false; }
+
+                float fuelDrop = MathF.Round(20f + (float)_rng.NextDouble() * 10f, 0);
+                float prevFuel = Helipad.FuelPercent;
+                bool prevInsp = Helipad.IsInspected;
+                Helipad.FuelPercent = MathF.Max(5f, Helipad.FuelPercent - fuelDrop);
+                if (prevInsp)
+                    Helipad.IsInspected = false;
+                if (Helipad.State is EvacAircraftState.ReadyBoarding or EvacAircraftState.WarmingUp)
+                {
+                    Helipad.State = EvacAircraftState.StandbyRefueling;
+                    Helipad.WarmupElapsedHours = 0f;
+                }
+
+                witnessRadius = 28f;
+                targetSummary = $"停机坪油量{prevFuel:F0}%→{Helipad.FuelPercent:F0}%{(prevInsp ? "·检修被撤" : "")}";
+                publicTrace = $"⚠️ 停机坪警报：应急直升机油量异常骤降至 {Helipad.FuelPercent:F0}%{(prevInsp ? "且检修状态遭破坏" : "")}，疑似人为渗漏破坏！";
+                clearWitnessAct = $"亲眼目击 {actor.Occupation}{actor.Name} 在停机坪油泵与旋翼旁暗中做手脚，油量瞬间暴跌！";
+                vagueWitnessAct = $"看到一名{actor.Occupation}刚才独自鬼祟离开停机坪油泵，随即油表骤降";
+                TelemetryLogger?.LogHelipad(
+                    ElapsedSimHours, RemainingCountdownHours, "sabotaged", actor.Id, $"{actor.Occupation}{actor.Name}",
+                    Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, targetSummary);
+                break;
+            }
+            case SabotageKind.IgniteDistraction:
+            {
+                if (actor.InSafeZone || actor.Z <= Layout.SafeZoneZ) { rejectedReason = "in_safe_zone"; return false; }
+                Grid.IgniteSpot(actor.X, actor.Z, radiusCells: 1, peakIntensity: 0.78f, minFuel: 0.65f);
+                witnessRadius = 24f;
+                targetSummary = $"坐标({actor.X:F0},{actor.Z:F0})纵火";
+                publicTrace = $"🔥 突发火情：城区({actor.X:F0},{actor.Z:F0})突现不明人工起火点，周边人员被迫避险灭火！";
+                clearWitnessAct = $"亲眼目击 {actor.Occupation}{actor.Name} 在起火点旁纵火后迅速撤离！";
+                vagueWitnessAct = $"看到一名{actor.Occupation}在不明起火点附近异常徘徊，随后窜起浓烟";
+                break;
+            }
+            default:
+                rejectedReason = "unsupported_kind";
+                return false;
+        }
+
+        // 目击结算（22~28m 半径内无他人则完美隐身 Witnessed = false；近距 <=10m 或已被目击过直指姓名，远距保留模糊职业证词以维持合理悬疑）
+        int witnessCount = 0;
+        float wr2 = witnessRadius * witnessRadius;
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var w = Agents[i];
+            if (!w.IsAlive || w.HasEscapedRegion || w.Id == actor.Id) continue;
+            float dx = w.X - actor.X;
+            float dz = w.Z - actor.Z;
+            float d2 = dx * dx + dz * dz;
+            bool isSpecialWatch = order.Kind == SabotageKind.IgniteDistraction
+                && (w.Role == AgentRole.Police || w.Occupation.Contains("消防", StringComparison.Ordinal))
+                && d2 <= (witnessRadius + 14f) * (witnessRadius + 14f);
+            if (d2 > wr2 && !isSpecialWatch) continue;
+
+            witnessCount++;
+            bool clearSight = d2 <= 10f * 10f || actor.SabotageActionsWitnessed >= 1 || order.Kind == SabotageKind.SabotageHelipad;
+            string note = clearSight ? $"[异常目击] {clearWitnessAct}" : $"[模糊目击] {vagueWitnessAct}";
+            w.PushMemory(ElapsedSimHours, note, clearSight ? 0.95f : 0.84f);
+        }
+
+        bool witnessed = witnessCount > 0;
+        actor.LastSabotageSimHour = ElapsedSimHours;
+        actor.SabotageActionsExecuted++;
+        if (witnessed) actor.SabotageActionsWitnessed++;
+
+        string motiveLabel = SaboteurHelper.GetMotiveLabel(actor.HiddenMotive);
+        string kindLabel = SaboteurHelper.GetKindLabel(order.Kind);
+        SabotageHistory.Add(new SabotageEventRecord(
+            ElapsedSimHours,
+            actor.Id,
+            $"{actor.Occupation}{actor.Name}",
+            order.Kind,
+            targetSummary,
+            publicTrace,
+            witnessed,
+            witnessCount));
+
+        actor.PushMemory(ElapsedSimHours, $"[暗中行动] 已执行{kindLabel}({targetSummary})，{(witnessed ? $"现场有{witnessCount}人可能察觉" : "无人目击完美隐身")}", 0.90f);
+
+        if (order.Kind != SabotageKind.PoisonClue)
+        {
+            PushSabotagePublicHint(publicTrace);
+            RecordTimelineStep("暗流异常", publicTrace);
+            PushWorldFeedEvent(WorldFeedKind.Conflict, "skull_danger", publicTrace, -1, actor.X, actor.Z);
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, publicTrace, actor.X, actor.Z));
+        }
+
+        TelemetryLogger?.LogSabotage(
+            ElapsedSimHours, RemainingCountdownHours, actor.Id, $"{actor.Occupation}{actor.Name}",
+            motiveLabel, order.Kind.ToString(), targetSummary, witnessed, witnessCount, order.Reason);
+        return true;
+    }
+
+    /// <summary>
+    /// 社区公开质询与公决驱逐：
+    /// - 正式 KOL（追随者 >= 2）折算 2 票，普通市民折算 1 票；
+    /// - 严防内奸混成 KOL 一票独裁乱踢专家：必须总票数 >= 3 且至少有 2 位不同存活市民参与指控才触发驱逐！
+    /// - 驱逐生效瞬间执行物理清场：逐出 KOL 阵营/卸任、逐出地堡与停机坪机舱至地面、没收工具、证伪假线索并永久禁入地堡与停机坪。
+    /// </summary>
+    public bool ApplyPublicAccusation(NPCAgent accuser, int targetNpcId, string? reason)
+    {
+        if (!accuser.IsAlive || accuser.HasEscapedRegion || accuser.IsExposedOrExpelled) return false;
+        if (targetNpcId < 0 || targetNpcId >= Agents.Count || targetNpcId == accuser.Id) return false;
+        var target = Agents[targetNpcId];
+        if (!target.IsAlive || target.HasEscapedRegion || target.IsExposedOrExpelled) return false;
+
+        if (ElapsedSimHours - accuser.LastAccuseSimHour < SaboteurHelper.AccuseCooldownHours)
+            return false;
+        if (!target.AccusedByNpcIds.Add(accuser.Id))
+            return false;
+
+        accuser.LastAccuseSimHour = ElapsedSimHours;
+        int voteWeight = (accuser.IsKol && accuser.FollowerCount >= 2)
+            ? SaboteurHelper.KolAccuseVoteWeight
+            : 1;
+        target.AccuseVoteWeightsByNpc[accuser.Id] = voteWeight;
+
+        int totalVotes = 0;
+        int aliveAccusers = 0;
+        foreach (var kv in target.AccuseVoteWeightsByNpc)
+        {
+            if (kv.Key >= 0 && kv.Key < Agents.Count && Agents[kv.Key].IsAlive)
+            {
+                totalVotes += kv.Value;
+                aliveAccusers++;
+            }
+        }
+        target.SuspicionScore = totalVotes;
+
+        string cleanReason = string.IsNullOrWhiteSpace(reason) ? "行迹异常疑似蓄意破坏" : reason.Trim();
+        if (cleanReason.Length > 28) cleanReason = cleanReason[..28];
+
+        bool shouldExpel = totalVotes >= SaboteurHelper.ExpulsionVoteThreshold && aliveAccusers >= 2;
+        bool wasRealSaboteur = target.IsSaboteur;
+
+        string accuseMsg = $"⚠️ 公开质询：{accuser.Occupation}{accuser.Name}{(voteWeight >= 2 ? "[KOL·2票]" : "")} 质疑 {target.Occupation}{target.Name}：「{cleanReason}」（累计 {totalVotes}/{SaboteurHelper.ExpulsionVoteThreshold} 票）";
+        PushWorldFeedEvent(WorldFeedKind.Conflict, "angry_fight", accuseMsg, accuser.Id, target.X, target.Z);
+        target.PushMemory(ElapsedSimHours, $"[遭公开质询] {accuser.Occupation}{accuser.Name} 质疑我：「{cleanReason}」（{totalVotes}票）", 0.94f);
+
+        AccusationHistory.Add(new AccusationRecord(
+            ElapsedSimHours,
+            accuser.Id,
+            $"{accuser.Occupation}{accuser.Name}",
+            target.Id,
+            $"{target.Occupation}{target.Name}",
+            cleanReason,
+            totalVotes,
+            shouldExpel,
+            wasRealSaboteur));
+
+        TelemetryLogger?.LogAccusation(
+            ElapsedSimHours, RemainingCountdownHours, accuser.Id, $"{accuser.Occupation}{accuser.Name}",
+            target.Id, $"{target.Occupation}{target.Name}", voteWeight, totalVotes, wasRealSaboteur, cleanReason);
+
+        if (shouldExpel)
+            ExecuteCommunityExpulsion(target, accuser, totalVotes);
+
+        return true;
+    }
+
+    private void ExecuteCommunityExpulsion(NPCAgent target, NPCAgent leadAccuser, int totalVotes)
+    {
+        target.IsExposedOrExpelled = true;
+
+        // 1. 逐出 KOL 阵营；若本人是 KOL 则强制卸任解散阵营
+        if (target.IsKol)
+        {
+            target.IsKol = false;
+            target.FollowerCount = 0;
+            target.AlliedKolId = null;
+            for (int i = 0; i < Agents.Count; i++)
+            {
+                if (Agents[i].FollowingKolId == target.Id)
+                    Agents[i].FollowingKolId = null;
+                if (Agents[i].AlliedKolId == target.Id)
+                    Agents[i].AlliedKolId = null;
+            }
+        }
+        else if (target.FollowingKolId is int kid && kid >= 0 && kid < Agents.Count)
+        {
+            Agents[kid].FollowerCount = Math.Max(0, Agents[kid].FollowerCount - 1);
+            target.FollowingKolId = null;
+        }
+
+        // 2. 物理清出防空洞/地堡至地面
+        float halfBound = Config.MapSizeMeters * 0.5f - 4f;
+        bool removedFromShelter = false;
+        if (target.ShelteredInId is int shId && shId >= 0 && shId < BuiltShelters.Count)
+        {
+            var sh = BuiltShelters[shId];
+            sh.OccupantCount = Math.Max(0, sh.OccupantCount - 1);
+            target.ShelteredInId = null;
+            target.X = Math.Clamp(sh.X + 6f, -halfBound, halfBound);
+            target.Z = Math.Clamp(sh.Z + 6f, -halfBound, halfBound);
+            removedFromShelter = true;
+        }
+
+        // 3. 物理清出停机坪直升机机舱至地面
+        bool removedFromHelipad = false;
+        if (target.IsBoardedEvacAircraft || Helipad.BoardedNpcIds.Contains(target.Id))
+        {
+            Helipad.BoardedNpcIds.Remove(target.Id);
+            target.IsBoardedEvacAircraft = false;
+            target.X = Math.Clamp(Helipad.X + 8f, -halfBound, halfBound);
+            target.Z = Math.Clamp(Helipad.Z + 8f, -halfBound, halfBound);
+            removedFromHelipad = true;
+            TelemetryLogger?.LogHelipad(
+                ElapsedSimHours, RemainingCountdownHours, "disembark", target.Id, $"{target.Occupation}{target.Name}",
+                Helipad.FuelPercent, Helipad.IsInspected, Helipad.State, Helipad.BoardedNpcIds.Count, Helipad.DepartedNpcIds.Count, "社区公决驱逐清舱");
+        }
+
+        // 4. 没收自制工具（若主导指控者空手则转交公用）
+        bool toolConfiscated = false;
+        if (target.EquippedTool != null)
+        {
+            if (leadAccuser.IsAlive && leadAccuser.EquippedTool == null)
+                leadAccuser.EquippedTool = target.EquippedTool;
+            target.EquippedTool = null;
+            toolConfiscated = true;
+        }
+
+        // 5. 证伪该人此前投放的全部假线索
+        int cluesDiscredited = CrisisPlan?.DiscreditPoisonedCluesByAuthor(target.Id) ?? 0;
+
+        string clearTag = (removedFromShelter ? "·清出地堡" : "") + (removedFromHelipad ? "·清出机舱" : "") + (toolConfiscated ? "·没收工具" : "") + (cluesDiscredited > 0 ? $"·证伪{cluesDiscredited}条线索" : "");
+        string expelMsg = $"🚫 社区公决驱逐：{target.Occupation}{target.Name} 获 {totalVotes} 票指控被驱逐出社区（禁入地堡与停机坪{clearTag}）！";
+        RecordTimelineStep("公决驱逐", expelMsg);
+        PushSabotagePublicHint(expelMsg);
+        PushWorldFeedEvent(WorldFeedKind.Conflict, "skull_danger", expelMsg, target.Id, target.X, target.Z);
+        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, expelMsg, target.X, target.Z));
+        target.PushMemory(ElapsedSimHours, "[被社区驱逐] 遭多人公决驱逐，失去地堡与停机坪资格及工具，只能独自求生。", 1.0f);
+
+        TelemetryLogger?.LogExpulsion(
+            ElapsedSimHours, RemainingCountdownHours, target.Id, $"{target.Occupation}{target.Name}",
+            target.IsSaboteur, SaboteurHelper.GetMotiveLabel(target.HiddenMotive), totalVotes,
+            removedFromShelter, removedFromHelipad, toolConfiscated, cluesDiscredited);
+    }
+
+    /// <summary>
+    /// 终局专用：生成「🕵️ 暗流真相揭晓」完整复盘文本行（包含内奸身份/动机/破坏链/结局与误冤枉记录）
+    /// </summary>
+    public List<string> BuildSaboteurEndgameRevealLines()
+    {
+        var lines = new List<string>(16);
+        var saboteurs = Agents.Where(a => a.IsSaboteur).ToList();
+        var innocentsExpelled = Agents.Where(a => !a.IsSaboteur && a.IsExposedOrExpelled).ToList();
+
+        if (Config.SaboteurMode == SaboteurMode.Off && saboteurs.Count == 0 && AccusationHistory.Count == 0)
+            return lines;
+
+        if (saboteurs.Count == 0)
+        {
+            lines.Add("本局未激活隐藏破坏者。");
+        }
+        else
+        {
+            for (int i = 0; i < saboteurs.Count; i++)
+            {
+                var s = saboteurs[i];
+                string outcome = s.HasEscapedRegion
+                    ? "🚁 乘机脱身"
+                    : (s.IsAlive ? "存活至终局" : $"☠️ 遇难({SurvivalReport.GetAgentDeathCauseLabel(s)})");
+                string expTag = s.IsExposedOrExpelled ? "已被公决驱逐" : "全程未暴露";
+                string awakeTag = s.ParanoidAwakenedAfterBurst ? " · 灾爆后目睹实灾觉醒停手" : string.Empty;
+                lines.Add($"  • 真凶 {s.Occupation}{s.Name}【{SaboteurHelper.GetMotiveLabel(s.HiddenMotive)}】：破坏 {s.SabotageActionsExecuted} 次(目击{s.SabotageActionsWitnessed}次) · {expTag}{awakeTag} · 结局：{outcome}");
+            }
+        }
+
+        if (innocentsExpelled.Count > 0)
+        {
+            string names = string.Join("、", innocentsExpelled.Select(a => $"{a.Occupation}{a.Name}"));
+            lines.Add($"  ⚠️ 误判冤枉记录：共 {innocentsExpelled.Count} 位清白市民遭误驱逐（{names}）！");
+        }
+
+        if (SabotageHistory.Count > 0)
+        {
+            lines.Add($"  — 暗流破坏事件链（共 {SabotageHistory.Count} 起）—");
+            for (int i = 0; i < Math.Min(8, SabotageHistory.Count); i++)
+            {
+                var ev = SabotageHistory[i];
+                string wit = ev.Witnessed ? $"被{ev.WitnessCount}人目击" : "无人目击(完美隐身)";
+                lines.Add($"    [{ev.SimHour:F1}h] {ev.ActorName} 执行「{SaboteurHelper.GetKindLabel(ev.Kind)}」({ev.TargetSummary}) · {wit}");
+            }
+        }
+
+        if (AccusationHistory.Count > 0)
+        {
+            lines.Add($"  — 社区质询与公决记录（共 {AccusationHistory.Count} 次）—");
+            for (int i = 0; i < Math.Min(6, AccusationHistory.Count); i++)
+            {
+                var ac = AccusationHistory[i];
+                string tag = ac.Expelled
+                    ? (ac.TargetWasRealSaboteur ? "🎯驱逐真凶" : "❌误逐好人")
+                    : $"累计{ac.SupportVotes}票";
+                lines.Add($"    [{ac.SimHour:F1}h] {ac.AccuserName} 质询 {ac.TargetName}「{ac.Reason}」({tag})");
+            }
+        }
+
+        return lines;
     }
 }

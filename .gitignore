@@ -32,6 +32,7 @@ Engine.Presentation/nuget.config
 DisasterArchiveLibrary.json
 SurvivorLineage.json
 CivilizationRelicBank.json
+test_logs/
 .env
 .env.*
 !.env.example
@@ -139,4 +140,13 @@ Engine.Presentation/Assets/Models/**/*.webp
 !Engine.Presentation/Assets/Models/Roads/sign-highway-detailed.glb
 !Engine.Presentation/Assets/Models/Roads/road-sign-warning.glb
 !Engine.Presentation/Assets/Models/Roads/construction-cone.glb
+
+# 白名单：7 个核心 Quaternius CC0 怪兽入侵资产（Big/ 与 Flying/，仅 ~5.8 MB，避免误入闲置模型或 Blob/ 矮胖版）
+!Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png
+!Engine.Presentation/Assets/Models/Kaiju/Big/Dino.gltf
+!Engine.Presentation/Assets/Models/Kaiju/Big/Yeti.gltf
+!Engine.Presentation/Assets/Models/Kaiju/Flying/Dragon_Evolved.gltf
+!Engine.Presentation/Assets/Models/Kaiju/Flying/Squidle.gltf
+!Engine.Presentation/Assets/Models/Kaiju/Flying/Armabee_Evolved.gltf
+!Engine.Presentation/Assets/Models/Kaiju/Flying/Armabee.gltf
 

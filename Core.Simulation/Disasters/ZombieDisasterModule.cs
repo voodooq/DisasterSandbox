@@ -13,6 +13,17 @@ public sealed class ZombieDisasterModule : IDisasterModule
 {
     public string Name => "僵尸潮爆发";
     public bool IsActive { get; private set; }
+    public float HazardIntensityScale { get; set; } = 1.0f;
+    public float EstimatedCoveragePercent => _boostedCoveragePercent;
+    public float SeverityWeightSum => 1.8f * _intensityBoostMultiplier;
+    private float _boostedCoveragePercent = 62f;
+    private float _intensityBoostMultiplier = 1.0f;
+
+    public void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier)
+    {
+        _boostedCoveragePercent = Math.Clamp(coveragePercent, 50f, 96f);
+        _intensityBoostMultiplier = Math.Clamp(intensityMultiplier, 1.0f, 1.75f);
+    }
 
     private bool _sentPoliceAlert;
     private bool _sentViralRumor;
@@ -209,7 +220,7 @@ public sealed class ZombieDisasterModule : IDisasterModule
             {
                 float ux = dirX / len;
                 float uz = dirZ / len;
-                const float zombieSpeedMps = 3.55f;
+                float zombieSpeedMps = 3.55f * (0.60f + 0.40f * Math.Clamp(HazardIntensityScale, 0.45f, 1.0f)) * (0.85f + 0.15f * _intensityBoostMultiplier);
                 z.X = Math.Clamp(z.X + ux * zombieSpeedMps * dtSec, -half, half);
                 z.Z = Math.Clamp(z.Z + uz * zombieSpeedMps * dtSec, -half, half);
                 z.HeadingX = ux;
@@ -229,7 +240,7 @@ public sealed class ZombieDisasterModule : IDisasterModule
                 float baseBiteChance = victim.CurrentAction == ActionType.FortifyShelter ? 0.06f : 0.28f;
                 // 自建防火防尸堡垒/防空洞大幅阻挡僵尸扑咬 + 力量强壮者更易徒手挣脱
                 float shelterBlock = 1f - victim.ActiveShelterZombieMitigation * 0.85f;
-                float biteChance = (baseBiteChance * shelterBlock) / MathF.Max(0.60f, victim.PhysicalStrength);
+                float biteChance = (baseBiteChance * shelterBlock * Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier) / MathF.Max(0.60f, victim.PhysicalStrength);
                 if (rng.NextDouble() < biteChance * dtSec)
                 {
                     victim.IsBitten = true;

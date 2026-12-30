@@ -17,6 +17,7 @@ public sealed class ProceduralDisasterModule : IDisasterModule
     public string CoverageSummary => Profile.GetCoverageSummary();
     public string MechanicBrief => Profile.BuildShortMechanicSummary();
     public float EstimatedCoveragePercent => Math.Clamp(Profile.CoverageRatio, 0.25f, 1.0f) * 100f;
+    public float HazardIntensityScale { get; set; } = 1.0f;
 
     /// <summary>
     /// 暴露当前活跃空间核心坐标（供 3D 表现层精准渲染移动龙卷风漏斗柱/核心异象）
@@ -356,10 +357,11 @@ public sealed class ProceduralDisasterModule : IDisasterModule
             MathF.Max(Profile.EmpDisrupt * 0.85f, MathF.Max(Profile.KineticShock * 0.65f, Profile.BioMutation)));
         if (anomalyScale < 0.25f && !writesFire) anomalyScale = 0.65f;
 
+        float intensityScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f);
         for (int idx = 0; idx < n; idx++)
         {
             var (wx, wz) = grid.CellToWorldCenter(idx);
-            float intensity = EvaluateSpatialIntensity(wx, wz, grid.MapSize);
+            float intensity = EvaluateSpatialIntensity(wx, wz, grid.MapSize) * intensityScale;
 
             if (intensity > 0.04f)
             {
@@ -381,7 +383,7 @@ public sealed class ProceduralDisasterModule : IDisasterModule
         // 含火热属性的灾变绝不瞬时铺满全屏火焰，改为从起火点出发、由真实风向风速逐格蔓延并在燃料耗尽后自然熄灭！
         if (writesFire)
         {
-            grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: Math.Clamp(Profile.FireHeat * 1.15f, 0.50f, 1.35f));
+            grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: Math.Clamp(Profile.FireHeat * 1.15f * intensityScale, 0.35f, 1.35f));
         }
     }
 
@@ -470,12 +472,13 @@ public sealed class ProceduralDisasterModule : IDisasterModule
         }
 
         // 4. 覆盖区内 NPC 持续多维物理伤害、粮食加速消耗、变异感染与自制工具克制结算
+        float entityScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f);
         for (int i = 0; i < npcs.Count; i++)
         {
             var npc = npcs[i];
             if (!npc.IsAlive || npc.HasEscapedRegion) continue;
 
-            float intensity = EvaluateSpatialIntensity(npc.X, npc.Z, grid.MapSize);
+            float intensity = EvaluateSpatialIntensity(npc.X, npc.Z, grid.MapSize) * entityScale;
             if (intensity <= 0.14f) continue;
 
             // 粮食腐败/极温耗能：按真实物理时间尺度结算（不再 3 小时把干粮蒸发殆尽），完好保温/密封掩体可有效保护储粮

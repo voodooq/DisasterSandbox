@@ -83,6 +83,13 @@ public sealed class SurvivalReport
     public int TotalToolsCrafted { get; init; }
     public int TotalToolSaves { get; init; }
     public int TotalMutualAidSaves { get; init; }
+    // 线上/本地认知公平性统计指标
+    public int TotalAiDecisions { get; init; }
+    public float AvgDecisionsPerAgent => TotalPopulation > 0 ? (TotalAiDecisions / (float)TotalPopulation) : 0f;
+    public int PreDisasterThoughtBudget { get; init; }
+    public int PreDisasterThoughtsCompleted { get; init; }
+    public int CrisisEvalCalls { get; init; }
+    public int CrisisEvalSkipped { get; init; }
     public List<CraftedTool> NotableInventions { get; init; } = new();
     public List<KolFactionSummary> TopFactions { get; init; } = new();
     public List<SurvivorProfile> SurvivorProfiles { get; init; } = new();
@@ -93,6 +100,10 @@ public sealed class SurvivalReport
     public int CrisisSolvedSteps { get; init; }
     public int CrisisTotalSteps { get; init; }
     public List<string> CrisisSecretRevealLines { get; init; } = new();
+    /// <summary>
+    /// 第二期「暗流」隐藏破坏者终局真相揭晓行（默认空，仅在开启暗流或存在指控/内奸时填充）
+    /// </summary>
+    public List<string> SaboteurRevealLines { get; init; } = new();
 
     public static string GetDeathCauseLabel(DeathCause cause) => cause switch
     {
@@ -132,6 +143,11 @@ public sealed class SurvivalReport
         sb.AppendLine($"性能压测: 平均单步模拟耗时 {AvgTickMilliseconds:F3} ms");
         sb.AppendLine($"道路压力: 峰值死锁路段占比 {PeakRoadDeadlockPercent:F1}% | 全城弃车数: {AbandonedVehicles} 辆");
         sb.AppendLine($"阵营博弈: 结盟 {TotalAlliances} 次 | 互相陷害 {TotalSabotages} 次 | 断粮叛逃 {TotalStarvationDefections} 人次 | 自发发明工具 {TotalToolsCrafted} 件(抗灾生效 {TotalToolSaves} 次)");
+        if (TotalAiDecisions > 0 || PreDisasterThoughtBudget > 0)
+        {
+            string budgetTag = PreDisasterThoughtBudget > 0 ? $" | 灾前思考配额 {PreDisasterThoughtsCompleted}/{PreDisasterThoughtBudget}" : string.Empty;
+            sb.AppendLine($"认知公平: 总AI决策 {TotalAiDecisions} 次(人均 {AvgDecisionsPerAgent:F1} 次){budgetTag} | 裁判调用 {CrisisEvalCalls} 次(拦截盲试 {CrisisEvalSkipped} 次)");
+        }
 
         if (TopFactions.Count > 0)
         {
@@ -183,7 +199,13 @@ public static class SurvivalReportGenerator
         KolSystem? kols,
         double avgTickMs,
         CrisisSolutionPlan? crisisPlan = null,
-        IReadOnlyList<BuiltShelter>? builtShelters = null)
+        IReadOnlyList<BuiltShelter>? builtShelters = null,
+        int totalAiDecisions = 0,
+        int preDisasterThoughtBudget = 0,
+        int preDisasterThoughtsCompleted = 0,
+        int crisisEvalCalls = 0,
+        int crisisEvalSkipped = 0,
+        List<string>? saboteurRevealLines = null)
     {
         int survivors = 0, safeZone = 0, escapedRegion = 0, shelteredAlive = 0;
         var deaths = new Dictionary<DeathCause, int>();
@@ -346,6 +368,11 @@ public static class SurvivalReportGenerator
             TotalToolsCrafted = kols?.TotalToolsCrafted ?? 0,
             TotalToolSaves = kols?.TotalToolSaves ?? 0,
             TotalMutualAidSaves = npcs.Sum(n => n.TimesHelpedOthers),
+            TotalAiDecisions = totalAiDecisions,
+            PreDisasterThoughtBudget = preDisasterThoughtBudget,
+            PreDisasterThoughtsCompleted = preDisasterThoughtsCompleted,
+            CrisisEvalCalls = crisisEvalCalls,
+            CrisisEvalSkipped = crisisEvalSkipped,
             NotableInventions = kols != null ? new List<CraftedTool>(kols.NotableInventions) : new List<CraftedTool>(),
             TopFactions = factions,
             SurvivorProfiles = survivorProfiles,
@@ -353,7 +380,8 @@ public static class SurvivalReportGenerator
             CrisisPlanTitle = crisisPlan?.Title ?? string.Empty,
             CrisisSolvedSteps = crisisPlan?.SolvedStepCount ?? 0,
             CrisisTotalSteps = crisisPlan?.TotalStepCount ?? 0,
-            CrisisSecretRevealLines = crisisPlan?.BuildEndgameSecretRevealLines() ?? new List<string>()
+            CrisisSecretRevealLines = crisisPlan?.BuildEndgameSecretRevealLines() ?? new List<string>(),
+            SaboteurRevealLines = saboteurRevealLines ?? new List<string>()
         };
     }
 

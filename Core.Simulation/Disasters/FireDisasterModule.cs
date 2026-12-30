@@ -13,6 +13,17 @@ public sealed class FireDisasterModule : IDisasterModule
 {
     public string Name => "城市特大火灾";
     public bool IsActive { get; private set; }
+    public float HazardIntensityScale { get; set; } = 1.0f;
+    public float EstimatedCoveragePercent => _boostedCoveragePercent;
+    public float SeverityWeightSum => 1.8f * _intensityBoostMultiplier;
+    private float _boostedCoveragePercent = 62f;
+    private float _intensityBoostMultiplier = 1.0f;
+
+    public void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier)
+    {
+        _boostedCoveragePercent = Math.Clamp(coveragePercent, 50f, 96f);
+        _intensityBoostMultiplier = Math.Clamp(intensityMultiplier, 1.0f, 1.75f);
+    }
 
     private float _windX;
     private float _windZ;
@@ -122,7 +133,7 @@ public sealed class FireDisasterModule : IDisasterModule
     public void OnGridTick(WorldGridState grid, float dtSec)
     {
         if (!IsActive) return;
-        grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: 1.0f);
+        grid.StepWindDrivenFireSpread(dtSec, spreadMultiplier: Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier);
     }
 
     public void OnRoadImpact(WorldGridState grid, RoadGraph roadGraph, float dtSec)
@@ -190,6 +201,7 @@ public sealed class FireDisasterModule : IDisasterModule
             }
         }
 
+        float dmgScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier;
         for (int i = 0; i < npcs.Count; i++)
         {
             var npc = npcs[i];
@@ -200,7 +212,7 @@ public sealed class FireDisasterModule : IDisasterModule
             if (f > 0.22f || s > 0.55f)
             {
                 float shelterMul = 1f - npc.ActiveShelterFireMitigation;
-                npc.Health -= npc.ScaleIncomingDamage((f * 0.036f + s * 0.010f) * shelterMul * dtSec);
+                npc.Health -= npc.ScaleIncomingDamage((f * 0.036f + s * 0.010f) * shelterMul * dmgScale * dtSec);
                 if (npc.Health <= 0f)
                 {
                     npc.Health = 0f;

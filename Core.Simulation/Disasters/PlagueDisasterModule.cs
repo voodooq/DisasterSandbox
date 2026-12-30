@@ -13,6 +13,17 @@ public sealed class PlagueDisasterModule : IDisasterModule
 {
     public string Name => "未知致命瘟疫";
     public bool IsActive { get; private set; }
+    public float HazardIntensityScale { get; set; } = 1.0f;
+    public float EstimatedCoveragePercent => _boostedCoveragePercent;
+    public float SeverityWeightSum => 1.8f * _intensityBoostMultiplier;
+    private float _boostedCoveragePercent = 62f;
+    private float _intensityBoostMultiplier = 1.0f;
+
+    public void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier)
+    {
+        _boostedCoveragePercent = Math.Clamp(coveragePercent, 50f, 96f);
+        _intensityBoostMultiplier = Math.Clamp(intensityMultiplier, 1.0f, 1.75f);
+    }
 
     private bool _doctorAlerted;
     private bool _quarantineApplied;
@@ -130,6 +141,7 @@ public sealed class PlagueDisasterModule : IDisasterModule
             }
         }
 
+        float pScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier;
         // 1. 感染者向脚下网格释放病原体（营地一旦爆发，密集区同样具备高气溶胶浓度）
         for (int i = 0; i < npcs.Count; i++)
         {
@@ -138,7 +150,7 @@ public sealed class PlagueDisasterModule : IDisasterModule
             if (n.InfectionState is HealthInfectionState.Exposed or HealthInfectionState.Infected)
             {
                 int idx = grid.ToCellIndex(n.X, n.Z);
-                float baseEmit = n.InfectionState == HealthInfectionState.Infected ? 0.14f : 0.06f;
+                float baseEmit = (n.InfectionState == HealthInfectionState.Infected ? 0.14f : 0.06f) * pScale;
                 float safeMul = _campSuperSpreadTriggered ? 0.85f : 0.35f;
                 float emit = n.InSafeZone ? baseEmit * safeMul : baseEmit;
                 grid.PathogenDensity[idx] = MathF.Min(1f, grid.PathogenDensity[idx] + emit * dtSec);
@@ -156,7 +168,7 @@ public sealed class PlagueDisasterModule : IDisasterModule
                 int idx = grid.ToCellIndex(n.X, n.Z);
                 float pDensity = grid.PathogenDensity[idx];
                 float medShield = MathF.Max(n.ActiveMedicalProtection, n.ActiveShelterBioMitigation);
-                if (pDensity > 0.10f && rng.NextDouble() < pDensity * (1f - medShield * 0.80f) * 0.017f * n.InfectionSusceptibility * dtSec)
+                if (pDensity > 0.10f && rng.NextDouble() < pDensity * (1f - medShield * 0.80f) * 0.017f * pScale * n.InfectionSusceptibility * dtSec)
                 {
                     n.InfectionState = HealthInfectionState.Exposed;
                     n.InfectionTimerHours = 2.2f;
@@ -175,7 +187,7 @@ public sealed class PlagueDisasterModule : IDisasterModule
             else if (n.InfectionState == HealthInfectionState.Infected)
             {
                 float medShield = MathF.Max(n.ActiveMedicalProtection, n.ActiveShelterBioMitigation * 0.85f);
-                n.Health -= n.ScaleIncomingDamage(0.018f * (1f - medShield * 0.58f) * dtSec);
+                n.Health -= n.ScaleIncomingDamage(0.018f * pScale * (1f - medShield * 0.58f) * dtSec);
                 n.InfectionTimerHours -= dtHours;
                 if (n.Health <= 0f)
                 {

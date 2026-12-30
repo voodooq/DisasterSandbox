@@ -1,0 +1,950 @@
+using System;
+using System.Collections.Generic;
+using Core.Simulation.Broadcast;
+using Godot;
+
+namespace Engine.Presentation.UI;
+
+/// <summary>
+/// P2 16:9 横屏纯净观演 HUD（黄金五区安全布局）：
+/// 1. 顶部居中：极简赛事记分牌（灾种/倒计时/存活/分段进度条 ■□/机坪）+ 6px 红蓝 PK 拔河预留条；
+/// 2. 左中：电竞级 Killfeed（最多 2 条，4.5s 自动淡出，零杂音）；
+/// 3. 右上（Y=108px，避开平台右上角叉号）：固定高度导播特写卡 + 镜头驻留进度条 + F2 切换科研 UI 小按钮；
+/// 4. 底部居中（上抬 56px）：双层无框强描边大字幕（上行琥珀解说 + 下行 38px 粗白台词 + 可选英文）；
+/// 5. 左下：8s 自动翻面互动小卡（🕵️ 全民破案 · 发 #查1~#6，无内奸局自动隐藏嫌疑页签）+ 常驻角落合规声明与实时秒级时钟。
+/// </summary>
+public sealed class BroadcastHudController
+{
+	private sealed class KillfeedSlot
+	{
+		public PanelContainer Panel = null!;
+		public Label Label = null!;
+		public float RemainingSec;
+		public string Text = string.Empty;
+		public Color Accent;
+	}
+
+	private readonly Control _root;
+	private readonly Action _onToggleResearchUi;
+	private readonly Action? _onResumeDirector;
+	private readonly Action<int>? _onSelectNpc;
+	private readonly NpcAvatarStripController _avatarStrip;
+
+	// 顶部居中赛事记分牌（真实 6 格圆角 UI 发光进度灯 + 总体完成百分比！）
+	private readonly Label _lblDisaster;
+	private readonly Label _lblCountdown;
+	private readonly Label _lblAlive;
+	private readonly Label _lblClueLabel;
+	private readonly Panel[] _cluePips = new Panel[6];
+	private readonly StyleBoxFlat _cluePipOnStyle;
+	private readonly StyleBoxFlat _cluePipActiveStyle;
+	private readonly StyleBoxFlat _cluePipOffStyle;
+	private readonly Label _lblHelipad;
+	private readonly ProgressBar _pkTugBar;
+
+	// 左中 Killfeed（上限 2 条，4.5s 淡出）
+	private readonly KillfeedSlot[] _killfeed = new KillfeedSlot[2];
+
+	// 右上紧凑单行迷你导播胶囊（腾空整个右侧边栏给 NPC 头像三环与对话气泡）
+	private readonly Label _lblDirectorReason;
+	private readonly Label _lblDirectorName;
+	private readonly Label _lblDirectorMeta;
+	private readonly ProgressBar _directorHoldBar;
+	private readonly Button _btnResumeDirector;
+	private readonly Button _btnResearchToggle;
+
+	// 左下互动区上方的紧凑投票统计小符号徽章（拔河 / 切镜票 / 冠名 / 嫌疑票）
+	private readonly PanelContainer _voteStatsPanel;
+	private readonly Label _lblVoteTug;
+	private readonly Label _lblVoteCam;
+	private readonly Label _lblVoteTitle;
+	private readonly Label _lblVoteSuspect;
+
+	// 底部极简警报提示（去掉笨重大字幕框，仅在 12s 神迹对冲时轻透亮出）
+	private readonly Label _lblNarration;
+	private readonly Label _lblSubtitleMain;
+	private readonly Label _lblSubtitleSubEn;
+
+	// 左下 8s 自动翻面卡 + 角落合规声明
+	private readonly Label _lblFlipTitle;
+	private readonly Label _lblFlipLine1;
+	private readonly Label _lblFlipLine2;
+	private readonly Label _lblComplianceClock;
+
+	// 屏幕正中突破与全城大捷特写（直接挂载于顶级 CanvasLayer，观演模式与 F2 科研模式均清晰可见，全程鼠标穿透）
+	private readonly CenterContainer _milestoneCenter;
+	private readonly PanelContainer _milestoneCard;
+	private readonly ColorRect _milestoneTopLine;
+	private readonly ColorRect _milestoneBottomLine;
+	private readonly Label _lblMilestoneKicker;
+	private readonly Label _lblMilestoneTitle;
+	private readonly Label _lblMilestoneSub;
+	private float _milestoneRemainSec;
+	private float _milestoneTotalSec;
+	private bool _milestoneIsGrand;
+	private string _finaleBaseSubText = string.Empty;
+	private bool _isFinaleAutoNextActive;
+
+	// 全灾种统一登场与满破拦截 3s 红金/蓝金电影告警标题带 + 次要小卡临时淡出 + 34px 目击冲击字幕
+	private readonly PanelContainer _onsetBannerPanel;
+	private readonly StyleBoxFlat _onsetBannerStyle;
+	private readonly Label _lblOnsetBannerTitle;
+	private readonly Label _lblOnsetBannerSub;
+	private float _onsetBannerRemainSec;
+	private float _witnessSubtitleRemainSec;
+	private Control _leftTopSideGroup = null!;
+	private Control _leftBottomSideGroup = null!;
+	private float _sideCardAlpha = 1.0f;
+
+	private float _flipTimerSec;
+	private int _flipPageIndex;
+	private string _activeNarration = string.Empty;
+	private string _activeNarrationEn = string.Empty;
+
+	public bool Visible
+	{
+		get => _root.Visible;
+		set => _root.Visible = value;
+	}
+
+	public int FlipPageIndex => _flipPageIndex;
+
+	public BroadcastHudController(CanvasLayer parentCanvas, Theme hudTheme, Action onToggleResearchUi, Action? onResumeDirector = null, Action<int>? onSelectNpc = null)
+	{
+		_onToggleResearchUi = onToggleResearchUi;
+		_onResumeDirector = onResumeDirector;
+		_onSelectNpc = onSelectNpc;
+
+		_root = new Control
+		{
+			Name = "BroadcastHudRoot",
+			Theme = hudTheme,
+			AnchorLeft = 0f, AnchorTop = 0f, AnchorRight = 1f, AnchorBottom = 1f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		parentCanvas.AddChild(_root);
+
+		// ==================== 1. 顶部居中极简赛事记分牌 + 细 PK 拔河预留条 ====================
+		var topCenter = new CenterContainer
+		{
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
+			OffsetTop = 10f, OffsetBottom = 78f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_root.AddChild(topCenter);
+
+		var scorePanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		scorePanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.78f), new Color(0.32f, 0.56f, 0.84f, 0.45f), 12, 16, 7));
+		topCenter.AddChild(scorePanel);
+
+		var scoreVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		scoreVBox.AddThemeConstantOverride("separation", 5);
+		scorePanel.AddChild(scoreVBox);
+
+		var scoreRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		scoreRow.AddThemeConstantOverride("separation", 12);
+		scoreVBox.AddChild(scoreRow);
+
+		_lblDisaster = MakeHudLabel("灾难推演中", 14, new Color(0.95f, 0.97f, 1.0f));
+		_lblDisaster.ClipText = false;
+		scoreRow.AddChild(_lblDisaster);
+
+		_lblCountdown = MakeHudLabel("T-28.0h", 17, new Color(1.0f, 0.82f, 0.34f));
+		scoreRow.AddChild(_lblCountdown);
+
+		_lblAlive = MakeHudLabel("存活 24/24", 13, new Color(0.56f, 0.96f, 0.78f));
+		scoreRow.AddChild(_lblAlive);
+
+		var clueRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		clueRow.AddThemeConstantOverride("separation", 4);
+		scoreRow.AddChild(clueRow);
+
+		_lblClueLabel = MakeHudLabel("线索 0/3", 13, new Color(0.56f, 0.88f, 1.0f));
+		clueRow.AddChild(_lblClueLabel);
+
+		_cluePipOnStyle = MakeSolidBar(new Color(0.22f, 0.90f, 0.68f, 0.96f), 3);
+		_cluePipActiveStyle = MakeSolidBar(new Color(1.0f, 0.78f, 0.24f, 0.96f), 3);
+		_cluePipOffStyle = new StyleBoxFlat
+		{
+			BgColor = new Color(0.14f, 0.22f, 0.34f, 0.85f),
+			BorderColor = new Color(0.42f, 0.68f, 0.92f, 0.55f),
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			CornerRadiusTopLeft = 3, CornerRadiusTopRight = 3, CornerRadiusBottomLeft = 3, CornerRadiusBottomRight = 3
+		};
+		for (int i = 0; i < _cluePips.Length; i++)
+		{
+			var pip = new Panel
+			{
+				CustomMinimumSize = new Vector2(14f, 9f),
+				SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+				MouseFilter = Control.MouseFilterEnum.Ignore
+			};
+			pip.AddThemeStyleboxOverride("panel", _cluePipOffStyle);
+			clueRow.AddChild(pip);
+			_cluePips[i] = pip;
+		}
+
+		_lblHelipad = MakeHudLabel("机坪 0/8 · 35%", 13, new Color(1.0f, 0.74f, 0.42f));
+		scoreRow.AddChild(_lblHelipad);
+
+		// 6px 红蓝 PK 拔河进度条（P3 观众助力直连，当前反映破局进度 vs 暗流威胁）
+		_pkTugBar = new ProgressBar
+		{
+			MinValue = 0, MaxValue = 100, Value = 50,
+			ShowPercentage = false,
+			CustomMinimumSize = new Vector2(460f, 6f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_pkTugBar.AddThemeStyleboxOverride("background", MakeSolidBar(new Color(0.84f, 0.22f, 0.26f, 0.82f), 3));
+		_pkTugBar.AddThemeStyleboxOverride("fill", MakeSolidBar(new Color(0.18f, 0.68f, 1.0f, 0.92f), 3));
+		scoreVBox.AddChild(_pkTugBar);
+
+		// ==================== 2. 左中电竞级 Killfeed（上限 2 条，4.5s 自动淡出，完整显示不截断） ====================
+		var feedVBox = new VBoxContainer
+		{
+			AnchorLeft = 0f, AnchorTop = 0f,
+			OffsetLeft = 14f, OffsetTop = 94f, OffsetRight = 620f, OffsetBottom = 210f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		feedVBox.AddThemeConstantOverride("separation", 6);
+		_root.AddChild(feedVBox);
+
+		for (int i = 0; i < _killfeed.Length; i++)
+		{
+			var panel = new PanelContainer
+			{
+				Visible = false,
+				SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+				MouseFilter = Control.MouseFilterEnum.Ignore
+			};
+			panel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.06f, 0.08f, 0.13f, 0.78f), new Color(1.0f, 0.72f, 0.28f, 0.72f), 8, 12, 5));
+			var lbl = MakeHudLabel(string.Empty, 14, new Color(0.98f, 0.97f, 0.94f));
+			lbl.ClipText = false;
+			lbl.AutowrapMode = TextServer.AutowrapMode.Off;
+			panel.AddChild(lbl);
+			feedVBox.AddChild(panel);
+			_killfeed[i] = new KillfeedSlot { Panel = panel, Label = lbl };
+		}
+
+		// ==================== 3. 左上极简迷你导播胶囊 + F2 科研UI 按钮（彻底腾空整个右侧边栏给 24 人头像一屏全显！） ====================
+		var leftTopAnchor = new VBoxContainer
+		{
+			AnchorLeft = 0f, AnchorRight = 0f, AnchorTop = 0f,
+			OffsetLeft = 14f, OffsetRight = 270f, OffsetTop = 10f, OffsetBottom = 88f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_leftTopSideGroup = leftTopAnchor;
+		leftTopAnchor.AddThemeConstantOverride("separation", 4);
+		_root.AddChild(leftTopAnchor);
+
+		var dirPanel = new PanelContainer
+		{
+			CustomMinimumSize = new Vector2(216f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		dirPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.09f, 0.16f, 0.72f), new Color(0.26f, 0.80f, 1.0f, 0.48f), 8, 10, 5));
+		leftTopAnchor.AddChild(dirPanel);
+
+		var dirVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		dirVBox.AddThemeConstantOverride("separation", 2);
+		dirPanel.AddChild(dirVBox);
+
+		var dirTopRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		dirTopRow.AddThemeConstantOverride("separation", 6);
+		dirVBox.AddChild(dirTopRow);
+
+		_lblDirectorReason = MakeHudLabel("自动", 11, new Color(0.46f, 0.88f, 1.0f));
+		dirTopRow.AddChild(_lblDirectorReason);
+
+		_lblDirectorName = MakeHudLabel("巡游", 12, Colors.White);
+		dirTopRow.AddChild(_lblDirectorName);
+
+		_lblDirectorMeta = MakeHudLabel("", 10, new Color(0.80f, 0.86f, 0.94f));
+		_lblDirectorMeta.Visible = false;
+		dirVBox.AddChild(_lblDirectorMeta);
+
+		_directorHoldBar = new ProgressBar
+		{
+			MinValue = 0, MaxValue = 100, Value = 0,
+			ShowPercentage = false,
+			CustomMinimumSize = new Vector2(0f, 3f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_directorHoldBar.AddThemeStyleboxOverride("background", MakeSolidBar(new Color(0.16f, 0.22f, 0.34f, 0.65f), 2));
+		_directorHoldBar.AddThemeStyleboxOverride("fill", MakeSolidBar(new Color(0.28f, 0.86f, 1.0f, 0.92f), 2));
+		dirVBox.AddChild(_directorHoldBar);
+
+		var toggleRow = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Begin, MouseFilter = Control.MouseFilterEnum.Ignore };
+		toggleRow.AddThemeConstantOverride("separation", 5);
+		leftTopAnchor.AddChild(toggleRow);
+
+		_btnResearchToggle = new Button
+		{
+			Text = "F2 科研UI",
+			CustomMinimumSize = new Vector2(78f, 22f),
+			FocusMode = Control.FocusModeEnum.None
+		};
+		_btnResearchToggle.AddThemeFontSizeOverride("font_size", 11);
+		_btnResearchToggle.AddThemeStyleboxOverride("normal", MakeGlassStyle(new Color(0.06f, 0.09f, 0.16f, 0.72f), new Color(0.36f, 0.56f, 0.80f, 0.50f), 6, 7, 2));
+		_btnResearchToggle.Pressed += () => _onToggleResearchUi();
+		toggleRow.AddChild(_btnResearchToggle);
+
+		_btnResumeDirector = new Button
+		{
+			Text = "恢复导播",
+			Visible = false,
+			CustomMinimumSize = new Vector2(72f, 22f),
+			FocusMode = Control.FocusModeEnum.None
+		};
+		_btnResumeDirector.AddThemeFontSizeOverride("font_size", 11);
+		_btnResumeDirector.AddThemeStyleboxOverride("normal", MakeGlassStyle(new Color(0.16f, 0.12f, 0.05f, 0.86f), new Color(1.0f, 0.76f, 0.28f, 0.80f), 6, 7, 2));
+		_btnResumeDirector.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.42f));
+		_btnResumeDirector.Pressed += () => _onResumeDirector?.Invoke();
+		toggleRow.AddChild(_btnResumeDirector);
+
+		// 右侧 NPC 圆形头像状态栏 + 三环(血/粮/恐) + 皇冠(KOL)/笑面虎面具(内奸) + 左侧弹出不重复对话气泡
+		_avatarStrip = new NpcAvatarStripController(_root, id => _onSelectNpc?.Invoke(id));
+
+		// ==================== 4. 底部仅保留极细单行无框警报提示（彻底拆除笨重大字幕文本框！） ====================
+		var subAnchor = new VBoxContainer
+		{
+			AnchorLeft = 0.22f, AnchorRight = 0.78f, AnchorTop = 1f, AnchorBottom = 1f,
+			OffsetTop = -56f, OffsetBottom = -16f,
+			Alignment = BoxContainer.AlignmentMode.End,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_root.AddChild(subAnchor);
+
+		_lblNarration = MakeOutlinedSubtitleLabel(15, new Color(1.0f, 0.82f, 0.36f), outlineSize: 4);
+		subAnchor.AddChild(_lblNarration);
+
+		_lblSubtitleMain = MakeOutlinedSubtitleLabel(16, Colors.White, outlineSize: 4);
+		_lblSubtitleMain.Visible = false;
+		subAnchor.AddChild(_lblSubtitleMain);
+
+		_lblSubtitleSubEn = MakeOutlinedSubtitleLabel(12, new Color(0.86f, 0.90f, 0.96f, 0.88f), outlineSize: 3);
+		_lblSubtitleSubEn.Visible = false;
+		subAnchor.AddChild(_lblSubtitleSubEn);
+
+		// ==================== 5. 左下紧凑投票小徽章 + 迷你互动翻面卡 + 角落合规标识 ====================
+		var leftBottom = new VBoxContainer
+		{
+			AnchorLeft = 0f, AnchorTop = 1f, AnchorBottom = 1f,
+			OffsetLeft = 18f, OffsetTop = -230f, OffsetRight = 460f, OffsetBottom = -14f,
+			Alignment = BoxContainer.AlignmentMode.End,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_leftBottomSideGroup = leftBottom;
+		leftBottom.AddThemeConstantOverride("separation", 5);
+		_root.AddChild(leftBottom);
+
+		_voteStatsPanel = new PanelContainer
+		{
+			Visible = false,
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_voteStatsPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.74f), new Color(0.46f, 0.68f, 0.92f, 0.45f), 8, 10, 5));
+		leftBottom.AddChild(_voteStatsPanel);
+
+		var voteVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		voteVBox.AddThemeConstantOverride("separation", 2);
+		_voteStatsPanel.AddChild(voteVBox);
+
+		_lblVoteTug = MakeHudLabel("[战] 蓝0 : 红0", 11, new Color(0.90f, 0.95f, 1.0f));
+		voteVBox.AddChild(_lblVoteTug);
+		_lblVoteCam = MakeHudLabel("[镜] 坪0/3 · 领0/3 · 疑0/3", 11, new Color(0.76f, 0.88f, 1.0f));
+		voteVBox.AddChild(_lblVoteCam);
+		_lblVoteTitle = MakeHudLabel("[冠] 蓝0/4 · 红0/4", 11, new Color(1.0f, 0.84f, 0.46f));
+		voteVBox.AddChild(_lblVoteTitle);
+		_lblVoteSuspect = MakeHudLabel("", 11, new Color(0.96f, 0.78f, 0.68f));
+		_lblVoteSuspect.Visible = false;
+		voteVBox.AddChild(_lblVoteSuspect);
+
+		var flipPanel = new PanelContainer
+		{
+			CustomMinimumSize = new Vector2(260f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		flipPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.70f), new Color(0.96f, 0.74f, 0.28f, 0.48f), 8, 10, 5));
+		leftBottom.AddChild(flipPanel);
+
+		var flipVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		flipVBox.AddThemeConstantOverride("separation", 2);
+		flipPanel.AddChild(flipVBox);
+
+		_lblFlipTitle = MakeHudLabel(BroadcastStateBuilder.PullCardTitle, 11, new Color(1.0f, 0.82f, 0.36f));
+		flipVBox.AddChild(_lblFlipTitle);
+		_lblFlipLine1 = MakeHudLabel("助威: 发 #蓝 护城 / #红 暗流", 11, new Color(0.94f, 0.96f, 1.0f));
+		_lblFlipLine1.ClipText = false;
+		flipVBox.AddChild(_lblFlipLine1);
+		_lblFlipLine2 = MakeHudLabel("切镜: 7机坪 · 8领袖 · 9焦点", 11, new Color(0.76f, 0.86f, 0.96f));
+		_lblFlipLine2.ClipText = false;
+		flipVBox.AddChild(_lblFlipLine2);
+
+		_lblComplianceClock = MakeOutlinedSubtitleLabel(11, new Color(0.88f, 0.92f, 0.98f, 0.90f), outlineSize: 3);
+		_lblComplianceClock.HorizontalAlignment = HorizontalAlignment.Left;
+		_lblComplianceClock.Text = $"{BroadcastStateBuilder.ComplianceDeclaration} · {DateTimeOffset.Now:HH:mm:ss}";
+		leftBottom.AddChild(_lblComplianceClock);
+
+		// ==================== 6. 屏幕正中线索突破 / 全城大捷文字特写（独立挂载 parentCanvas，F2 模式同样清晰可见！） ====================
+		_milestoneCenter = new CenterContainer
+		{
+			Name = "CenterMilestoneFeature",
+			Visible = false,
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0.28f, AnchorBottom = 0.56f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		parentCanvas.AddChild(_milestoneCenter);
+
+		_milestoneCard = new PanelContainer
+		{
+			CustomMinimumSize = new Vector2(560f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_milestoneCard.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.04f, 0.08f, 0.14f, 0.80f), new Color(0.32f, 0.88f, 1.0f, 0.82f), 14, 34, 18));
+		_milestoneCenter.AddChild(_milestoneCard);
+
+		var msBox = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+		msBox.AddThemeConstantOverride("separation", 7);
+		_milestoneCard.AddChild(msBox);
+
+		_milestoneTopLine = new ColorRect { CustomMinimumSize = new Vector2(440f, 2f), Color = new Color(0.32f, 0.90f, 1.0f, 0.85f), MouseFilter = Control.MouseFilterEnum.Ignore };
+		msBox.AddChild(_milestoneTopLine);
+
+		_lblMilestoneKicker = MakeOutlinedSubtitleLabel(14, new Color(0.46f, 0.92f, 1.0f), outlineSize: 3);
+		msBox.AddChild(_lblMilestoneKicker);
+
+		_lblMilestoneTitle = MakeOutlinedSubtitleLabel(34, new Color(1.0f, 0.98f, 0.92f), outlineSize: 6);
+		msBox.AddChild(_lblMilestoneTitle);
+
+		_lblMilestoneSub = MakeOutlinedSubtitleLabel(16, new Color(0.86f, 0.93f, 1.0f), outlineSize: 3);
+		msBox.AddChild(_lblMilestoneSub);
+
+		_milestoneBottomLine = new ColorRect { CustomMinimumSize = new Vector2(440f, 2f), Color = new Color(1.0f, 0.82f, 0.30f, 0.80f), MouseFilter = Control.MouseFilterEnum.Ignore };
+		msBox.AddChild(_milestoneBottomLine);
+
+		// ==================== 7. 顶部记分牌下方 3s 半透明红金/蓝金电影告警标题带 ====================
+		var onsetCenter = new CenterContainer
+		{
+			Name = "DisasterOnsetBanner",
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
+			OffsetTop = 86f, OffsetBottom = 158f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		parentCanvas.AddChild(onsetCenter);
+
+		_onsetBannerStyle = MakeGlassStyle(new Color(0.28f, 0.04f, 0.04f, 0.78f), new Color(1.0f, 0.76f, 0.28f, 0.90f), 12, 32, 10);
+		_onsetBannerPanel = new PanelContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(480f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_onsetBannerPanel.AddThemeStyleboxOverride("panel", _onsetBannerStyle);
+		onsetCenter.AddChild(_onsetBannerPanel);
+
+		var obBox = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+		obBox.AddThemeConstantOverride("separation", 2);
+		_onsetBannerPanel.AddChild(obBox);
+
+		_lblOnsetBannerTitle = MakeOutlinedSubtitleLabel(20, new Color(1.0f, 0.88f, 0.44f), outlineSize: 4);
+		obBox.AddChild(_lblOnsetBannerTitle);
+		_lblOnsetBannerSub = MakeOutlinedSubtitleLabel(13, new Color(0.98f, 0.94f, 0.88f), outlineSize: 3);
+		obBox.AddChild(_lblOnsetBannerSub);
+	}
+
+	public void ShowOnsetBanner(Core.Simulation.Disasters.DisasterOnsetPlan plan)
+	{
+		_onsetBannerRemainSec = 3.2f;
+		bool mitigated = plan.IsMitigated;
+		_onsetBannerStyle.BgColor = mitigated ? new Color(0.04f, 0.14f, 0.28f, 0.78f) : new Color(0.28f, 0.04f, 0.04f, 0.78f);
+		_onsetBannerStyle.BorderColor = mitigated ? new Color(0.42f, 0.86f, 1.0f, 0.92f) : new Color(1.0f, 0.76f, 0.28f, 0.92f);
+		_lblOnsetBannerTitle.AddThemeColorOverride("font_color", mitigated ? new Color(0.68f, 0.94f, 1.0f) : new Color(1.0f, 0.86f, 0.36f));
+		_lblOnsetBannerTitle.Text = plan.TitleText;
+		_lblOnsetBannerSub.Text = plan.SubtitleText;
+		_onsetBannerPanel.Visible = true;
+	}
+
+	public void ShowImpactWitnessSubtitle34(string speakerName, string line)
+	{
+		_witnessSubtitleRemainSec = 5.2f;
+		_lblSubtitleMain.AddThemeFontSizeOverride("font_size", 34);
+		_lblSubtitleMain.Text = $"{speakerName}：{line}";
+		_lblSubtitleMain.Visible = true;
+	}
+
+	public void UpdateOnsetOverlay(float dtSec, bool inOnsetCinematic)
+	{
+		// 演出期间临时淡出左右次要小卡，让微缩战场登场运镜满屏呼吸；结束后平滑复原
+		float targetAlpha = inOnsetCinematic ? 0.08f : 1.0f;
+		_sideCardAlpha = Mathf.Lerp(_sideCardAlpha, targetAlpha, Math.Clamp(dtSec * 6.0f, 0.05f, 1f));
+		if (_leftTopSideGroup != null) _leftTopSideGroup.Modulate = new Color(1f, 1f, 1f, _sideCardAlpha);
+		if (_leftBottomSideGroup != null) _leftBottomSideGroup.Modulate = new Color(1f, 1f, 1f, _sideCardAlpha);
+
+		if (_onsetBannerRemainSec > 0f)
+		{
+			_onsetBannerRemainSec = MathF.Max(0f, _onsetBannerRemainSec - dtSec);
+			float a = _onsetBannerRemainSec < 0.6f ? _onsetBannerRemainSec / 0.6f : 1f;
+			_onsetBannerPanel.Modulate = new Color(1f, 1f, 1f, a);
+			_onsetBannerPanel.Visible = _onsetBannerRemainSec > 0.01f;
+		}
+
+		if (_witnessSubtitleRemainSec > 0f)
+		{
+			_witnessSubtitleRemainSec = MathF.Max(0f, _witnessSubtitleRemainSec - dtSec);
+			if (_witnessSubtitleRemainSec <= 0.01f)
+			{
+				_lblSubtitleMain.Visible = false;
+				_lblSubtitleMain.AddThemeFontSizeOverride("font_size", 16);
+			}
+		}
+	}
+
+	public void Reset()
+	{
+		_flipTimerSec = 0f;
+		_flipPageIndex = 0;
+		_activeNarration = string.Empty;
+		_activeNarrationEn = string.Empty;
+		_lblNarration.Text = string.Empty;
+		_lblSubtitleMain.Text = string.Empty;
+		_lblSubtitleSubEn.Visible = false;
+		_milestoneRemainSec = 0f;
+		_milestoneTotalSec = 0f;
+		_milestoneIsGrand = false;
+		_isFinaleAutoNextActive = false;
+		_finaleBaseSubText = string.Empty;
+		_milestoneCenter.Visible = false;
+		_onsetBannerRemainSec = 0f;
+		_onsetBannerPanel.Visible = false;
+		_witnessSubtitleRemainSec = 0f;
+		_sideCardAlpha = 1.0f;
+		if (_leftTopSideGroup != null) _leftTopSideGroup.Modulate = Colors.White;
+		if (_leftBottomSideGroup != null) _leftBottomSideGroup.Modulate = Colors.White;
+		_avatarStrip.Reset();
+		for (int i = 0; i < _killfeed.Length; i++)
+		{
+			_killfeed[i].RemainingSec = 0f;
+			_killfeed[i].Panel.Visible = false;
+		}
+	}
+
+	/// <summary>
+	/// 弹出屏幕正中线索突破 / 全城大捷电影感文字特写（无阻塞、鼠标穿透，大捷优先级更高不被单步覆盖）
+	/// </summary>
+	public void ShowCenterMilestone(bool isGrandVictory, int solvedCount, int totalCount, string title, string solverOrSub)
+	{
+		if (!isGrandVictory && _milestoneIsGrand && _milestoneRemainSec > 0.2f)
+			return;
+
+		_milestoneIsGrand = isGrandVictory;
+		_milestoneTotalSec = isGrandVictory ? 11.0f : 4.8f;
+		_milestoneRemainSec = _milestoneTotalSec;
+
+		if (isGrandVictory)
+		{
+			_milestoneCard.CustomMinimumSize = new Vector2(680f, 0f);
+			_milestoneCard.AddThemeStyleboxOverride("panel", MakeGlassStyle(
+				new Color(0.08f, 0.06f, 0.02f, 0.86f),
+				new Color(1.0f, 0.84f, 0.28f, 0.96f),
+				16, 44, 24));
+			_milestoneTopLine.Color = new Color(1.0f, 0.86f, 0.28f, 0.95f);
+			_milestoneBottomLine.Color = new Color(0.32f, 0.94f, 0.72f, 0.92f);
+			_lblMilestoneKicker.Text = $"DISASTER AVERTED · 全城奇迹大捷 ({solvedCount}/{totalCount})";
+			_lblMilestoneKicker.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.36f));
+			_lblMilestoneTitle.Text = "危机彻底化解！全城获救";
+			_lblMilestoneTitle.AddThemeFontSizeOverride("font_size", 42);
+			_lblMilestoneTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.95f, 0.68f));
+			_lblMilestoneSub.Text = CleanUnsupportedGlyphs($"《{title}》全部攻克 · {solverOrSub}");
+			_lblMilestoneSub.AddThemeColorOverride("font_color", new Color(0.88f, 0.98f, 0.92f));
+		}
+		else
+		{
+			_milestoneCard.CustomMinimumSize = new Vector2(560f, 0f);
+			_milestoneCard.AddThemeStyleboxOverride("panel", MakeGlassStyle(
+				new Color(0.04f, 0.09f, 0.16f, 0.82f),
+				new Color(0.34f, 0.90f, 1.0f, 0.88f),
+				14, 34, 18));
+			_milestoneTopLine.Color = new Color(0.34f, 0.90f, 1.0f, 0.88f);
+			_milestoneBottomLine.Color = new Color(1.0f, 0.82f, 0.30f, 0.82f);
+			_lblMilestoneKicker.Text = $"CLUE CLEARED · 线索突破 ({solvedCount}/{totalCount})";
+			_lblMilestoneKicker.AddThemeColorOverride("font_color", new Color(0.46f, 0.92f, 1.0f));
+			_lblMilestoneTitle.Text = CleanUnsupportedGlyphs($"【{title}】已攻克！");
+			_lblMilestoneTitle.AddThemeFontSizeOverride("font_size", 32);
+			_lblMilestoneTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.98f, 0.90f));
+			_lblMilestoneSub.Text = CleanUnsupportedGlyphs($"由 {solverOrSub} 率先破解 · 全城士气大振");
+			_lblMilestoneSub.AddThemeColorOverride("font_color", new Color(0.90f, 0.95f, 1.0f));
+		}
+
+		_milestoneCenter.Visible = true;
+		_milestoneCard.PivotOffset = _milestoneCard.Size * 0.5f;
+		_milestoneCenter.Modulate = new Color(1f, 1f, 1f, 1f);
+		_milestoneCard.Scale = new Vector2(0.86f, 0.86f);
+	}
+
+	/// <summary>
+	/// 24h 无人值守直播专用：全结局（胜利/失败/全灭）动态落幕结算横幅，含实时自动下一局倒计时（无阻塞、零静态弹窗）
+	/// </summary>
+	public void ShowFinaleAutoNextOverlay(bool isVictory, string kickerText, string titleText, string summarySubText, float durationSec)
+	{
+		_milestoneIsGrand = true;
+		_isFinaleAutoNextActive = true;
+		_milestoneTotalSec = MathF.Max(2.0f, durationSec);
+		_milestoneRemainSec = _milestoneTotalSec;
+		_finaleBaseSubText = CleanUnsupportedGlyphs(summarySubText);
+
+		_milestoneCard.CustomMinimumSize = new Vector2(720f, 0f);
+		if (isVictory)
+		{
+			_milestoneCard.AddThemeStyleboxOverride("panel", MakeGlassStyle(
+				new Color(0.06f, 0.08f, 0.03f, 0.84f),
+				new Color(1.0f, 0.84f, 0.28f, 0.96f),
+				16, 40, 22));
+			_milestoneTopLine.Color = new Color(1.0f, 0.86f, 0.28f, 0.95f);
+			_milestoneBottomLine.Color = new Color(0.32f, 0.94f, 0.72f, 0.92f);
+			_lblMilestoneKicker.AddThemeColorOverride("font_color", new Color(1.0f, 0.88f, 0.36f));
+			_lblMilestoneTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.96f, 0.72f));
+		}
+		else
+		{
+			_milestoneCard.AddThemeStyleboxOverride("panel", MakeGlassStyle(
+				new Color(0.14f, 0.03f, 0.04f, 0.84f),
+				new Color(1.0f, 0.38f, 0.32f, 0.94f),
+				16, 40, 22));
+			_milestoneTopLine.Color = new Color(1.0f, 0.36f, 0.30f, 0.95f);
+			_milestoneBottomLine.Color = new Color(1.0f, 0.72f, 0.28f, 0.88f);
+			_lblMilestoneKicker.AddThemeColorOverride("font_color", new Color(1.0f, 0.56f, 0.48f));
+			_lblMilestoneTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.90f, 0.86f));
+		}
+
+		_lblMilestoneKicker.Text = CleanUnsupportedGlyphs(kickerText);
+		_lblMilestoneTitle.Text = CleanUnsupportedGlyphs(titleText);
+		_lblMilestoneTitle.AddThemeFontSizeOverride("font_size", 38);
+		_lblMilestoneSub.AddThemeColorOverride("font_color", new Color(0.92f, 0.96f, 1.0f));
+		_lblMilestoneSub.Text = $"{_finaleBaseSubText} · {MathF.Ceiling(durationSec):0}秒后自动进入下一场灾难";
+
+		_milestoneCenter.Visible = true;
+		_milestoneCard.PivotOffset = _milestoneCard.Size * 0.5f;
+		_milestoneCenter.Modulate = new Color(1f, 1f, 1f, 1f);
+		_milestoneCard.Scale = new Vector2(0.88f, 0.88f);
+	}
+
+	public void UpdateFinaleCountdownText(float remainSec)
+	{
+		if (!_isFinaleAutoNextActive || _lblMilestoneSub == null) return;
+		int secs = Math.Max(0, (int)MathF.Ceiling(remainSec));
+		_lblMilestoneSub.Text = secs > 0
+			? $"{_finaleBaseSubText} · {secs}秒后自动进入下一场灾难"
+			: $"{_finaleBaseSubText} · 正在加载下一场灾难...";
+	}
+
+	/// <summary>
+	/// 独立推进屏幕正中特写动画（在纯净观演模式与 F2 科研模式均可顺畅运行）
+	/// </summary>
+	public void TickMilestoneOverlay(float dtSec)
+	{
+		if (_milestoneRemainSec <= 0f)
+		{
+			if (_milestoneCenter.Visible) _milestoneCenter.Visible = false;
+			return;
+		}
+
+		_milestoneRemainSec = MathF.Max(0f, _milestoneRemainSec - MathF.Max(0f, dtSec));
+		float elapsed = _milestoneTotalSec - _milestoneRemainSec;
+
+		// 弹性弹出缩放（0~0.35s 从 0.86 → 1.04 → 1.0，大捷保持微弱呼吸脉冲）
+		float scale;
+		if (elapsed < 0.18f)
+		{
+			float t = elapsed / 0.18f;
+			scale = Mathf.Lerp(0.84f, 1.04f, 1f - MathF.Pow(1f - t, 3f));
+		}
+		else if (elapsed < 0.36f)
+		{
+			float t = (elapsed - 0.18f) / 0.18f;
+			scale = Mathf.Lerp(1.04f, 1.0f, t);
+		}
+		else if (_milestoneIsGrand)
+		{
+			scale = 1.0f + MathF.Sin(elapsed * 3.4f) * 0.018f;
+		}
+		else
+		{
+			scale = 1.0f;
+		}
+		_milestoneCard.PivotOffset = _milestoneCard.Size * 0.5f;
+		_milestoneCard.Scale = new Vector2(scale, scale);
+
+		// 末段 0.75s 平滑淡出
+		float alpha = _milestoneRemainSec < 0.75f
+			? Mathf.Clamp(_milestoneRemainSec / 0.75f, 0f, 1f)
+			: Mathf.Clamp(elapsed / 0.18f, 0f, 1f);
+		_milestoneCenter.Modulate = new Color(1f, 1f, 1f, alpha);
+		if (_milestoneRemainSec <= 0f)
+			_milestoneCenter.Visible = false;
+	}
+
+	public void PushNpcSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText)
+	{
+		_avatarStrip.PushSpeechBubble(npcId, npcName, occupation, isKol, speechText);
+	}
+
+	public void TickAvatars(Core.Simulation.SimulationEngine engine, IReadOnlyList<Core.Simulation.Agents.AppearanceGene>? genes, int selectedNpcId, bool revealSaboteurs, float dtSec)
+	{
+		_avatarStrip.Tick(engine, genes, selectedNpcId, revealSaboteurs, dtSec);
+	}
+
+	public void PushKillfeedEvent(BroadcastEvent evt)
+	{
+		Color accent = evt.Tier switch
+		{
+			BroadcastEventTier.S_Cataclysm => new Color(1.0f, 0.28f, 0.28f),
+			BroadcastEventTier.A_Drama     => new Color(1.0f, 0.56f, 0.24f),
+			BroadcastEventTier.B_Milestone => new Color(1.0f, 0.82f, 0.30f),
+			_                              => new Color(0.42f, 0.84f, 1.0f)
+		};
+
+		// 新消息推入槽位 0，原槽位 0 下移至槽位 1（最多展示 2 条保持画面干净）
+		_killfeed[1].Text = _killfeed[0].Text;
+		_killfeed[1].RemainingSec = _killfeed[0].RemainingSec;
+		_killfeed[1].Accent = _killfeed[0].Accent;
+
+		_killfeed[0].Text = evt.FormattedHeadline;
+		_killfeed[0].RemainingSec = 4.5f;
+		_killfeed[0].Accent = accent;
+		SyncKillfeedVisuals();
+	}
+
+	public void SetNarration(string text)
+	{
+		if (string.IsNullOrWhiteSpace(text)) return;
+		string[] parts = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+		_activeNarration = parts[0];
+		_activeNarrationEn = parts.Length > 1 ? parts[1] : string.Empty;
+	}
+
+	public void Tick(float dtSec, BroadcastHudSnapshot snapshot, DirectorShotCommand? shot, float shotProgress, string focusTitle, string focusMeta, SubtitleEntry? subtitle, float manualYieldRemainSec = 0f, Core.Simulation.Live.LivePkHudSnapshot? liveSnap = null)
+	{
+		// 1. 更新 8s 翻面定时器（无内奸局由 snapshot.ShowMysteryTab 自动锁定只展示互动页签）
+		_flipTimerSec += dtSec;
+		if (_flipTimerSec >= 8.0f)
+		{
+			_flipTimerSec = 0f;
+			_flipPageIndex++;
+		}
+
+		// 2. 顶部记分牌 + PK 拔河进度条
+		_lblDisaster.Text = snapshot.DisasterTitle;
+		_lblCountdown.Text = snapshot.CountdownLabel;
+		_lblCountdown.AddThemeColorOverride("font_color", snapshot.IsPostDisaster ? new Color(1.0f, 0.42f, 0.36f) : new Color(1.0f, 0.82f, 0.34f));
+		_lblAlive.Text = $"存活 {snapshot.AliveCount}/{snapshot.TotalCount}";
+		_lblClueLabel.Text = $"线索 {snapshot.SolvedSteps}/{snapshot.TotalSteps} · {snapshot.OverallCrisisProgressPct:F0}%";
+		int visibleTotal = Math.Clamp(snapshot.TotalSteps, 1, _cluePips.Length);
+		for (int i = 0; i < _cluePips.Length; i++)
+		{
+			_cluePips[i].Visible = i < visibleTotal;
+			if (i < visibleTotal)
+			{
+				var style = i < snapshot.SolvedSteps
+					? _cluePipOnStyle
+					: (i == snapshot.SolvedSteps && snapshot.ActiveStepProgressPct > 0 ? _cluePipActiveStyle : _cluePipOffStyle);
+				_cluePips[i].AddThemeStyleboxOverride("panel", style);
+			}
+		}
+		_lblHelipad.Text = $"机坪 {snapshot.HelipadBoarded}/{snapshot.HelipadCapacity} · {snapshot.HelipadTag}";
+
+		if (liveSnap != null && (liveSnap.TugBlueVotes + liveSnap.TugRedVotes) > 0)
+		{
+			_pkTugBar.Value = Math.Clamp(liveSnap.TugBlueRatio * 100f, 5f, 95f);
+		}
+		else
+		{
+			float solveRatio = snapshot.TotalSteps > 0 ? (float)snapshot.SolvedSteps / snapshot.TotalSteps : 0f;
+			float aliveRatio = snapshot.TotalCount > 0 ? (float)snapshot.AliveCount / snapshot.TotalCount : 1f;
+			_pkTugBar.Value = Math.Clamp(30f + solveRatio * 45f + aliveRatio * 20f, 10f, 92f);
+		}
+
+		// 3. 左中 Killfeed 4.5s 自动淡出
+		for (int i = 0; i < _killfeed.Length; i++)
+		{
+			if (_killfeed[i].RemainingSec > 0f)
+				_killfeed[i].RemainingSec = MathF.Max(0f, _killfeed[i].RemainingSec - dtSec);
+		}
+		SyncKillfeedVisuals();
+
+		// 4. 右上固定高度导播特写卡（手动接管时清晰显示剩余秒数与“恢复导播”按钮，杜绝进度条满格僵死误会）
+		bool isManual = manualYieldRemainSec > 0.1f;
+		_btnResumeDirector.Visible = isManual;
+		if (isManual)
+		{
+			_lblDirectorReason.Text = $"手动接管 · {MathF.Ceiling(manualYieldRemainSec):0}s 后恢复导播";
+			_lblDirectorReason.AddThemeColorOverride("font_color", new Color(1.0f, 0.80f, 0.30f));
+			_directorHoldBar.Value = Math.Clamp((manualYieldRemainSec / AutoDirector.ManualYieldDurationSec) * 100f, 0f, 100f);
+		}
+		else
+		{
+			_lblDirectorReason.Text = shot != null ? $"自动 · {shot.ReasonLabel}" : "自动导播巡游";
+			_lblDirectorReason.AddThemeColorOverride("font_color", new Color(0.46f, 0.88f, 1.0f));
+			_directorHoldBar.Value = Math.Clamp(shotProgress * 100f, 0f, 100f);
+		}
+		_lblDirectorName.Text = focusTitle;
+		_lblDirectorMeta.Text = focusMeta;
+
+		// 5. 底部极简警报提示（彻底拆除大字幕复读框：人物发言只在右侧头像旁以气泡形式呈现！）
+		if (liveSnap != null && liveSnap.ActiveClash != Core.Simulation.Live.LiveClashKind.None && !string.IsNullOrWhiteSpace(liveSnap.ActiveClashBanner))
+		{
+			_lblNarration.Text = $"{CleanUnsupportedGlyphs(liveSnap.ActiveClashBanner)}（余 {MathF.Ceiling(liveSnap.ActiveClashRemainSec):0}s）";
+			_lblNarration.Visible = true;
+		}
+		else
+		{
+			_lblNarration.Text = string.Empty;
+			_lblNarration.Visible = false;
+		}
+		_lblSubtitleMain.Visible = false;
+		_lblSubtitleSubEn.Visible = false;
+
+		// 6. 左下互动翻面小卡 + 常驻合规标识与实时秒级时钟（剥离部分 Windows 字体易异常显示的彩色 Emoji）
+		string cardTitle = CleanUnsupportedGlyphs(snapshot.FlipCardPageTitle);
+		string line1 = CleanUnsupportedGlyphs(snapshot.FlipCardLine1);
+		string line2 = CleanUnsupportedGlyphs(snapshot.FlipCardLine2);
+		if (liveSnap != null && snapshot.ShowMysteryTab && (FlipPageIndex % 2 == 0))
+		{
+			if (liveSnap.MysteryLocked)
+				cardTitle = $"[已锁票] {liveSnap.MysteryLockReason}";
+			var slots = snapshot.SuspectSlots;
+			if (slots.Count > 0)
+			{
+				var l1 = new List<string>(3);
+				var l2 = new List<string>(3);
+				for (int i = 0; i < slots.Count; i++)
+				{
+					int votes = i < liveSnap.MysterySlotVotes.Count ? liveSnap.MysterySlotVotes[i] : 0;
+					string item = votes > 0 ? $"#{slots[i].SlotNumber}{slots[i].DisplayName}({votes})" : $"#{slots[i].SlotNumber}{slots[i].DisplayName}";
+					if (i < 3) l1.Add(item); else l2.Add(item);
+				}
+				line1 = string.Join(" · ", l1);
+				line2 = string.Join(" · ", l2);
+			}
+		}
+		else if (liveSnap != null && (liveSnap.TugBlueVotes + liveSnap.TugRedVotes) > 0)
+		{
+			line1 = $"拔河 蓝{liveSnap.TugBlueVotes} : 红{liveSnap.TugRedVotes}（{MathF.Ceiling(liveSnap.TugRemainSec):0}s结算）";
+		}
+		_lblFlipTitle.Text = cardTitle;
+		_lblFlipLine1.Text = line1;
+		_lblFlipLine2.Text = line2;
+		_lblComplianceClock.Text = CleanUnsupportedGlyphs(snapshot.ComplianceBadgeText);
+
+		// 7. 右侧紧凑投票统计小符号徽章
+		if (liveSnap != null)
+		{
+			int camTotal = liveSnap.CamHelipadVotes + liveSnap.CamLeaderVotes + liveSnap.CamSuspectVotes;
+			int suspectTotal = 0;
+			for (int i = 0; i < liveSnap.MysterySlotVotes.Count; i++)
+				suspectTotal += liveSnap.MysterySlotVotes[i];
+			bool hasAnyStats = liveSnap.IsLiveActive || camTotal > 0 || suspectTotal > 0 || liveSnap.BlueSponsoredCount > 0 || liveSnap.RedSponsoredCount > 0 || liveSnap.MysteryLocked;
+			_voteStatsPanel.Visible = hasAnyStats;
+			if (hasAnyStats)
+			{
+				_lblVoteTug.Text = $"[战] 蓝{liveSnap.TugBlueVotes} : 红{liveSnap.TugRedVotes} ({MathF.Ceiling(liveSnap.TugRemainSec):0}s)";
+				_lblVoteCam.Text = $"[镜] 坪{liveSnap.CamHelipadVotes}/3 · 领{liveSnap.CamLeaderVotes}/3 · 疑{liveSnap.CamSuspectVotes}/3";
+				_lblVoteTitle.Text = $"[冠] 蓝{liveSnap.BlueSponsoredCount}/4 · 红{liveSnap.RedSponsoredCount}/4";
+				if (snapshot.ShowMysteryTab)
+				{
+					var sb = new System.Text.StringBuilder("[查]");
+					for (int i = 0; i < snapshot.SuspectSlots.Count && i < liveSnap.MysterySlotVotes.Count; i++)
+					{
+						if (i > 0) sb.Append(' ');
+						sb.Append($"#{snapshot.SuspectSlots[i].SlotNumber}:{liveSnap.MysterySlotVotes[i]}");
+					}
+					if (liveSnap.MysteryLocked) sb.Append(" [锁]");
+					_lblVoteSuspect.Text = sb.ToString();
+					_lblVoteSuspect.Visible = true;
+				}
+				else
+				{
+					_lblVoteSuspect.Visible = false;
+				}
+			}
+		}
+		else
+		{
+			_voteStatsPanel.Visible = false;
+		}
+	}
+
+	private static string CleanUnsupportedGlyphs(string text)
+	{
+		if (string.IsNullOrEmpty(text)) return string.Empty;
+		return text
+			.Replace("⚔️", "[互动]", StringComparison.Ordinal)
+			.Replace("⚔", "[互动]", StringComparison.Ordinal)
+			.Replace("🕵️", "[破案]", StringComparison.Ordinal)
+			.Replace("🕵", "[破案]", StringComparison.Ordinal)
+			.Replace("🤖", "[AI]", StringComparison.Ordinal)
+			.Replace("●", "▪", StringComparison.Ordinal)
+			.Trim();
+	}
+
+	private void SyncKillfeedVisuals()
+	{
+		for (int i = 0; i < _killfeed.Length; i++)
+		{
+			var slot = _killfeed[i];
+			bool show = slot.RemainingSec > 0.01f && !string.IsNullOrWhiteSpace(slot.Text);
+			slot.Panel.Visible = show;
+			if (!show) continue;
+			slot.Label.Text = slot.Text;
+			float alpha = slot.RemainingSec < 0.8f ? Mathf.Clamp(slot.RemainingSec / 0.8f, 0f, 1f) : 1f;
+			slot.Panel.Modulate = new Color(1f, 1f, 1f, alpha);
+			if (slot.Panel.GetThemeStylebox("panel") is StyleBoxFlat sb)
+				sb.BorderColor = new Color(slot.Accent.R, slot.Accent.G, slot.Accent.B, 0.78f * alpha);
+		}
+	}
+
+	private static Label MakeHudLabel(string text, int fontSize, Color color)
+	{
+		var lbl = new Label { Text = text, MouseFilter = Control.MouseFilterEnum.Ignore };
+		lbl.AddThemeFontSizeOverride("font_size", fontSize);
+		lbl.AddThemeColorOverride("font_color", color);
+		lbl.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.04f, 0.08f, 0.88f));
+		lbl.AddThemeConstantOverride("outline_size", 2);
+		return lbl;
+	}
+
+	private static Label MakeOutlinedSubtitleLabel(int fontSize, Color color, int outlineSize)
+	{
+		var lbl = new Label
+		{
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		lbl.AddThemeFontSizeOverride("font_size", fontSize);
+		lbl.AddThemeColorOverride("font_color", color);
+		lbl.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.03f, 0.06f, 0.96f));
+		lbl.AddThemeConstantOverride("outline_size", outlineSize);
+		return lbl;
+	}
+
+	private static StyleBoxFlat MakeGlassStyle(Color bg, Color border, int radius, int padX, int padY) => new()
+	{
+		BgColor = bg,
+		BorderColor = border,
+		CornerRadiusTopLeft = radius, CornerRadiusTopRight = radius,
+		CornerRadiusBottomLeft = radius, CornerRadiusBottomRight = radius,
+		BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+		ContentMarginLeft = padX, ContentMarginRight = padX, ContentMarginTop = padY, ContentMarginBottom = padY
+	};
+
+	private static StyleBoxFlat MakeSolidBar(Color color, int radius) => new()
+	{
+		BgColor = color,
+		CornerRadiusTopLeft = radius, CornerRadiusTopRight = radius,
+		CornerRadiusBottomLeft = radius, CornerRadiusBottomRight = radius
+	};
+}

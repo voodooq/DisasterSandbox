@@ -21,6 +21,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 	[Export] public Shader? CrowdShader { get; set; }
 	[Export] public Mesh? CustomHumanoidMesh { get; set; }
 	[Export] public bool ShowTacticalRings { get; set; } = false;
+	[Export] public bool CloudCpuLiteMode { get; set; } = false;
 	[Export] public float CharacterModelScale { get; set; } = 2.6f;
 	[Export] public float CharacterYawOffsetDeg { get; set; } = 0.0f;
 
@@ -35,9 +36,11 @@ public partial class CrowdMultiMeshRenderer : Node3D
 	// 兜底单网格 4 通道 Shader 池
 	private MultiMeshInstance3D? _fallbackBodyMmi;
 
-	// 动态配饰池
+	// 动态配饰池（背包、口罩、轻量手持作业块、任务演出脉冲细环、战术环）
 	private MultiMeshInstance3D _backpackMmi = null!;
 	private MultiMeshInstance3D _maskMmi = null!;
+	private MultiMeshInstance3D _toolPropMmi = null!;
+	private MultiMeshInstance3D _taskWorkRingMmi = null!;
 	private MultiMeshInstance3D _ringMmi = null!;
 
 	private float _animClock;
@@ -164,9 +167,75 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			new BoxMesh { Size = new Vector3(0.24f, 0.12f, 0.08f) },
 			new Color(0.92f, 0.97f, 1.0f));
 
+		// P1 轻量手持作业块池：持有 EquippedTool 或处于 Working 劳作态时渲染在右手前方，按功能主色区分
+		var toolMmi = new MultiMeshInstance3D { Name = "ToolProps", CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
+		var toolMat = new StandardMaterial3D
+		{
+			VertexColorUseAsAlbedo = true,
+			Roughness = 0.55f
+		};
+		var toolMm = new MultiMesh
+		{
+			TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+			UseColors = true,
+			UseCustomData = false,
+			InstanceCount = MaxPopulation,
+			VisibleInstanceCount = 0,
+			Mesh = new BoxMesh { Size = new Vector3(0.24f, 0.24f, 0.44f) }
+		};
+		toolMmi.MaterialOverride = toolMat;
+		toolMmi.Multimesh = toolMm;
+		AddChild(toolMmi);
+		_toolPropMmi = toolMmi;
+
+		// 现场任务执行演出细环池（仅对正在执行 Working 演出的市民显现，关闭雾效，按任务类别呈柔青/天蓝/暖琥珀/翠绿脉冲，与取消的红圈严格区隔）
+		var taskRingMmi = new MultiMeshInstance3D { Name = "TaskWorkRings", CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
+		var taskRingMat = new StandardMaterial3D
+		{
+			VertexColorUseAsAlbedo = true,
+			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+			DisableFog = true
+		};
+		var taskRingMm = new MultiMesh
+		{
+			TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+			UseColors = true,
+			UseCustomData = false,
+			InstanceCount = MaxPopulation,
+			VisibleInstanceCount = 0,
+			Mesh = new TorusMesh { InnerRadius = 0.78f, OuterRadius = 0.98f, Rings = 20, RingSegments = 6 }
+		};
+		taskRingMmi.MaterialOverride = taskRingMat;
+		taskRingMmi.Multimesh = taskRingMm;
+		AddChild(taskRingMmi);
+		_taskWorkRingMmi = taskRingMmi;
+
 		var ringMesh = new TorusMesh { InnerRadius = 0.42f, OuterRadius = 0.56f, Rings = 12, RingSegments = 6 };
 		_ringMmi = CreateSimpleAccessoryPool("StatusRings", ringMesh, new Color(0.22f, 0.74f, 0.97f));
 		_ringMmi.Visible = ShowTacticalRings;
+		if (CloudCpuLiteMode)
+			ApplyCloudCpuLiteMode();
+	}
+
+	/// <summary>
+	/// --cloud-cpu-lite 纯 CPU 轻量渲染模式：关闭全部角色与配饰阴影投射以大幅降低软光栅 CPU 占用
+	/// </summary>
+	public void ApplyCloudCpuLiteMode()
+	{
+		CloudCpuLiteMode = true;
+		var off = GeometryInstance3D.ShadowCastingSetting.Off;
+		foreach (var p in _maleCivilianPools) p.CastShadow = off;
+		foreach (var p in _femaleCivilianPools) p.CastShadow = off;
+		if (_workerPool != null) _workerPool.CastShadow = off;
+		if (_policePool != null) _policePool.CastShadow = off;
+		if (_zombiePool != null) _zombiePool.CastShadow = off;
+		if (_fallbackBodyMmi != null) _fallbackBodyMmi.CastShadow = off;
+		if (_backpackMmi != null) _backpackMmi.CastShadow = off;
+		if (_maskMmi != null) _maskMmi.CastShadow = off;
+		if (_toolPropMmi != null) _toolPropMmi.CastShadow = off;
+		if (_taskWorkRingMmi != null) _taskWorkRingMmi.CastShadow = off;
+		if (_ringMmi != null) _ringMmi.CastShadow = off;
 	}
 
 	private MultiMeshInstance3D CreateSimpleAccessoryPool(string name, Mesh mesh, Color albedo)
@@ -188,34 +257,74 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		return mmi;
 	}
 
+	// 20Hz 物理步 → 60/120/144Hz 满帧率丝滑步行视觉插值快照（零 GC、零影响物理判定）
+	private const int MaxInterpAgents = 4096;
+	private readonly float[] _prevNpcX = new float[MaxInterpAgents];
+	private readonly float[] _prevNpcZ = new float[MaxInterpAgents];
+	private readonly bool[] _prevNpcInit = new bool[MaxInterpAgents];
+
+	public void ResetVisualInterpolation()
+	{
+		Array.Clear(_prevNpcInit, 0, _prevNpcInit.Length);
+	}
+
+	public void CapturePrevVisualSnapshot(IReadOnlyList<NPCAgent> agents)
+	{
+		int count = Math.Min(agents.Count, MaxPopulation);
+		for (int i = 0; i < count; i++)
+		{
+			var a = agents[i];
+			if ((uint)a.Id >= MaxInterpAgents) continue;
+			_prevNpcX[a.Id] = a.X;
+			_prevNpcZ[a.Id] = a.Z;
+			_prevNpcInit[a.Id] = true;
+		}
+	}
+
+	private (float X, float Z) GetInterpolatedPos(NPCAgent npc, float alpha)
+	{
+		if ((uint)npc.Id < MaxInterpAgents && _prevNpcInit[npc.Id])
+		{
+			float dx = npc.X - _prevNpcX[npc.Id];
+			float dz = npc.Z - _prevNpcZ[npc.Id];
+			if (dx * dx + dz * dz < 144f)
+				return (_prevNpcX[npc.Id] + dx * alpha, _prevNpcZ[npc.Id] + dz * alpha);
+		}
+		return (npc.X, npc.Z);
+	}
+
 	/// <summary>
-	/// 每帧从纯 C# 的 Core.Simulation 同步千人快照到 GPU MultiMesh（支持 3D 地形贴地与人行道高度对齐）
+	/// 每帧从纯 C# 的 Core.Simulation 同步千人快照到 GPU MultiMesh（支持 3D 地形贴地、人行道高度对齐与高刷视觉插值）
 	/// </summary>
 	public void SyncFromSimulation(
 		IReadOnlyList<NPCAgent> agents,
 		IReadOnlyList<AppearanceGene> genes,
 		float deltaSec,
 		CityLayout? layout = null,
-		NavigationGrid? navGrid = null)
+		NavigationGrid? navGrid = null,
+		float renderAlpha = 1f)
 	{
 		_animClock += deltaSec;
+		float alpha = Math.Clamp(renderAlpha, 0f, 1f);
 
 		if (_useKenneyCharacters)
-			SyncKenneyCharacters(agents, genes, layout, navGrid);
+			SyncKenneyCharacters(agents, genes, layout, navGrid, alpha);
 		else
-			SyncFallbackCharacters(agents, genes, layout, navGrid);
+			SyncFallbackCharacters(agents, genes, layout, navGrid, alpha);
 	}
 
-	private void SyncKenneyCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid)
+	private void SyncKenneyCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid, float renderAlpha)
 	{
 		int count = Math.Min(agents.Count, MaxPopulation);
 		int[] maleCounters = new int[_maleCivilianPools.Count];
 		int[] femaleCounters = new int[_femaleCivilianPools.Count];
 		int workerIdx = 0, policeIdx = 0, zombieIdx = 0;
-		int bagIdx = 0, maskIdx = 0, ringIdx = 0;
+		int bagIdx = 0, maskIdx = 0, toolIdx = 0, taskRingIdx = 0, ringIdx = 0;
 
 		var bagMm = _backpackMmi.Multimesh;
 		var maskMm = _maskMmi.Multimesh;
+		var toolMm = _toolPropMmi.Multimesh;
+		var taskRingMm = _taskWorkRingMmi.Multimesh;
 		var ringMm = _ringMmi.Multimesh;
 		float yawOffsetRad = Mathf.DegToRad(CharacterYawOffsetDeg);
 
@@ -226,7 +335,14 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			if (npc.IsAlive && (npc.VehicleId != null || npc.ShelteredInId.HasValue || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
 
 			var gene = genes[i];
-			float yaw = Mathf.Atan2(npc.HeadingX, npc.HeadingZ) + yawOffsetRad;
+			// P1 视觉与逻辑严格分离：高刷插值后再叠加 VisualOffset，绝不影响物理距离判定！
+			var (ix, iz) = GetInterpolatedPos(npc, renderAlpha);
+			float drawX = ix + (npc.IsAlive ? npc.VisualOffsetX : 0f);
+			float drawZ = iz + (npc.IsAlive ? npc.VisualOffsetZ : 0f);
+			float hx = (npc.IsAlive && npc.HasVisualHeadingOverride) ? npc.VisualHeadingX : npc.HeadingX;
+			float hz = (npc.IsAlive && npc.HasVisualHeadingOverride) ? npc.VisualHeadingZ : npc.HeadingZ;
+			float yaw = Mathf.Atan2(hx, hz) + yawOffsetRad;
+
 			float curSpeed = MathF.Sqrt(npc.VelX * npc.VelX + npc.VelZ * npc.VelZ);
 			float speedFreq = npc.CurrentAction switch
 			{
@@ -236,19 +352,60 @@ public partial class CrowdMultiMeshRenderer : Node3D
 				_                     => 5.5f
 			};
 
-			// 仅在实际行进（速度 > 0.25 m/s）时播放步态起伏，驻足或微停时保持稳态绝不原地抽动
+			// 行进时步态起伏；驻足时按 VisualPose 叠加程序化劳作俯仰、聚谈点头与警觉环视微动作！
 			bool moving = (npc.IsAlive && curSpeed > 0.25f) || npc.IsZombie;
-			float phase = moving ? (_animClock * speedFreq + npc.Id * 0.73f) : 0f;
-			float bobY = moving ? MathF.Abs(MathF.Sin(phase)) * 0.08f : 0f;
-			float swayZ = moving ? MathF.Sin(phase) * 0.05f : 0f;
-
+			float bobY = 0f;
+			float swayZ = 0f;
 			float pitchX = (!npc.IsAlive && !npc.IsZombie) ? Mathf.Pi * 0.5f : 0f;
+
+			if (moving && npc.VisualPose is not (NpcVisualPose.Cheering or NpcVisualPose.Celebrating))
+			{
+				float phase = _animClock * speedFreq + npc.Id * 0.73f;
+				bobY = MathF.Abs(MathF.Sin(phase)) * 0.08f;
+				swayZ = MathF.Sin(phase) * 0.05f;
+			}
+			else if (npc.IsAlive)
+			{
+				float idleT = _animClock + npc.Id * 0.91f;
+				switch (npc.VisualPose)
+				{
+					case NpcVisualPose.Cheering:
+						// 线索突破全城欢呼：欢快蹦跳 + 左右摇臂 + 仰头挥舞
+						bobY = MathF.Abs(MathF.Sin(idleT * 7.2f)) * 0.48f;
+						swayZ = MathF.Sin(idleT * 5.0f) * 0.18f;
+						pitchX = -0.18f + MathF.Sin(idleT * 7.2f) * 0.14f;
+						yaw += MathF.Sin(idleT * 3.1f) * 0.45f;
+						break;
+					case NpcVisualPose.Celebrating:
+						// 全线破局盛大欢庆：更高频高跳 + 喜悦转身舞动 + 激情挥舞庆典光棒
+						bobY = MathF.Abs(MathF.Sin(idleT * 8.6f)) * 0.78f;
+						swayZ = MathF.Sin(idleT * 6.2f) * 0.24f;
+						pitchX = -0.24f + MathF.Sin(idleT * 8.6f) * 0.18f;
+						yaw += MathF.Sin(idleT * 2.8f) * 1.15f;
+						break;
+					case NpcVisualPose.Working:
+						// 强化任务现场演出幅度：明显前倾操作 + 双节拍俯仰起伏 + 左右扫探，在 52m~140m 长焦镜头下一眼可辨
+						pitchX = 0.28f + MathF.Sin(idleT * 4.4f) * 0.22f;
+						bobY = MathF.Abs(MathF.Sin(idleT * 4.4f)) * 0.08f;
+						swayZ = MathF.Sin(idleT * 2.2f) * 0.09f;
+						yaw += MathF.Sin(idleT * 1.9f) * 0.24f;
+						break;
+					case NpcVisualPose.Chatting:
+						pitchX = MathF.Max(0f, MathF.Sin(idleT * 2.6f)) * 0.08f;
+						swayZ = MathF.Sin(idleT * 1.4f) * 0.025f;
+						break;
+					case NpcVisualPose.AlertScan:
+						yaw += MathF.Sin(idleT * 1.15f) * 0.42f;
+						break;
+				}
+			}
+
 			float sW = gene.WidthScale * CharacterModelScale;
 			float sH = gene.HeightScale * CharacterModelScale;
 
 			float footY = WorldAndTrafficRenderer.SampleNpcFootY(npc, layout, navGrid);
 			var basis = Basis.FromEuler(new Vector3(pitchX, yaw, swayZ)).Scaled(new Vector3(sW, sH, sW));
-			var pos = new Vector3(npc.X, (npc.IsAlive || npc.IsZombie) ? footY + bobY : footY + 0.18f, npc.Z);
+			var pos = new Vector3(drawX, (npc.IsAlive || npc.IsZombie) ? footY + bobY : footY + 0.18f, drawZ);
 			var xform = new Transform3D(basis, pos);
 
 			// 按状态、性别与职业精准路由到对应的 Kenney 角色 MultiMesh 池（避免女性或少年错配男性胡子外观）
@@ -312,9 +469,43 @@ public partial class CrowdMultiMeshRenderer : Node3D
 				maskMm.SetInstanceTransform(maskIdx++, new Transform3D(accBasis, pos + maskOffset));
 			}
 
+			// 轻量手持作业块：持装备、Working 劳作态或欢呼/大捷庆典时举起挥舞荧光庆典棒！
+			bool cheeringNow = npc.VisualPose is NpcVisualPose.Cheering or NpcVisualPose.Celebrating;
+			if ((npc.EquippedTool != null || npc.VisualPose == NpcVisualPose.Working || cheeringNow) && toolIdx < MaxPopulation)
+			{
+				bool workingNow = npc.VisualPose == NpcVisualPose.Working;
+				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
+				float handBob = cheeringNow
+					? (0.62f + MathF.Sin(_animClock * (grandNow ? 10.5f : 8.0f) + npc.Id) * 0.26f)
+					: (workingNow ? MathF.Sin(_animClock * 7.2f + npc.Id) * 0.18f : 0f);
+				float propScale = grandNow ? 1.85f : (cheeringNow ? 1.65f : (workingNow ? 1.55f : 1.15f));
+				var toolRot = Basis.FromEuler(new Vector3(
+					cheeringNow ? -0.95f : (pitchX * 1.0f + handBob * 2.8f),
+					yaw + ((workingNow || cheeringNow) ? MathF.Sin(_animClock * (cheeringNow ? 6.4f : 3.6f) + npc.Id) * 0.35f : 0f),
+					cheeringNow ? MathF.Sin(_animClock * 7.5f + npc.Id) * 0.45f : 0f));
+				var handOffset = Basis.FromEuler(new Vector3(0f, yaw, 0f)) * new Vector3(0.46f * gene.WidthScale, (1.02f + handBob) * gene.HeightScale, (cheeringNow ? 0.25f : 0.48f) * gene.WidthScale);
+				toolMm.SetInstanceTransform(toolIdx, new Transform3D(toolRot.Scaled(new Vector3(gene.WidthScale * propScale, gene.HeightScale * propScale, gene.WidthScale * propScale)), pos + handOffset));
+				toolMm.SetInstanceColor(toolIdx, cheeringNow ? ResolveCelebrationColor(npc.Id, grandNow) : ResolveTaskOrToolColor(npc.ActiveTaskKind, npc.EquippedTool));
+				toolIdx++;
+			}
+
+			// 仅正在执行现场任务演出或欢呼/大捷欢庆的市民渲染柔和脉冲细环（非红圈！）
+			if ((npc.VisualPose == NpcVisualPose.Working || cheeringNow) && taskRingIdx < MaxPopulation)
+			{
+				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
+				float freq = grandNow ? 6.0f : (cheeringNow ? 4.8f : 3.8f);
+				float pulse = (grandNow ? 1.45f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.32f : 0.16f);
+				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.55f, 1.0f, pulse * 1.55f));
+				taskRingMm.SetInstanceTransform(taskRingIdx, new Transform3D(ringBasis, new Vector3(drawX, footY + 0.11f, drawZ)));
+				Color tc = cheeringNow ? ResolveCelebrationColor(npc.Id, grandNow) : ResolveTaskRingColor(npc.ActiveTaskKind);
+				tc.A = (grandNow ? 0.86f : 0.72f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * 0.14f;
+				taskRingMm.SetInstanceColor(taskRingIdx, tc);
+				taskRingIdx++;
+			}
+
 			if (ShowTacticalRings && ringIdx < MaxPopulation)
 			{
-				ringMm.SetInstanceTransform(ringIdx++, new Transform3D(Basis.Identity, new Vector3(npc.X, footY + 0.08f, npc.Z)));
+				ringMm.SetInstanceTransform(ringIdx++, new Transform3D(Basis.Identity, new Vector3(drawX, footY + 0.08f, drawZ)));
 			}
 		}
 
@@ -328,11 +519,69 @@ public partial class CrowdMultiMeshRenderer : Node3D
 
 		bagMm.VisibleInstanceCount = bagIdx;
 		maskMm.VisibleInstanceCount = maskIdx;
+		toolMm.VisibleInstanceCount = toolIdx;
+		taskRingMm.VisibleInstanceCount = taskRingIdx;
 		ringMm.VisibleInstanceCount = ringIdx;
 		_ringMmi.Visible = ShowTacticalRings;
 	}
 
-	private void SyncFallbackCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid)
+	private static Color ResolveTaskOrToolColor(NpcTaskKind taskKind, CraftedTool? tool)
+	{
+		if (taskKind != NpcTaskKind.None)
+		{
+			return taskKind switch
+			{
+				NpcTaskKind.Medical  => new Color(0.22f, 0.90f, 0.80f),
+				NpcTaskKind.Research => new Color(0.32f, 0.78f, 1.00f),
+				NpcTaskKind.Repair   => new Color(1.00f, 0.76f, 0.22f),
+				NpcTaskKind.Supply   => new Color(0.32f, 0.88f, 0.46f),
+				NpcTaskKind.Command  => new Color(1.00f, 0.88f, 0.34f),
+				NpcTaskKind.Rescue   => new Color(1.00f, 0.54f, 0.22f),
+				_                    => ResolveToolPropColor(tool)
+			};
+		}
+		return ResolveToolPropColor(tool);
+	}
+
+	private static Color ResolveCelebrationColor(int npcId, bool isGrand)
+	{
+		if (!isGrand)
+			return (Math.Abs(npcId) & 1) == 0 ? new Color(0.28f, 0.90f, 1.0f) : new Color(1.0f, 0.84f, 0.28f);
+		return (Math.Abs(npcId) % 4) switch
+		{
+			0 => new Color(1.0f, 0.86f, 0.24f), // 璀璨金
+			1 => new Color(0.26f, 0.94f, 0.68f), // 翡翠青
+			2 => new Color(0.32f, 0.82f, 1.00f), // 天穹蓝
+			_ => new Color(1.00f, 0.58f, 0.42f)  // 暖霞珊瑚
+		};
+	}
+
+	private static Color ResolveTaskRingColor(NpcTaskKind taskKind) => taskKind switch
+	{
+		NpcTaskKind.Medical  => new Color(0.22f, 0.90f, 0.80f, 0.78f),
+		NpcTaskKind.Research => new Color(0.32f, 0.78f, 1.00f, 0.78f),
+		NpcTaskKind.Repair   => new Color(1.00f, 0.76f, 0.22f, 0.82f),
+		NpcTaskKind.Supply   => new Color(0.32f, 0.88f, 0.46f, 0.78f),
+		NpcTaskKind.Command  => new Color(1.00f, 0.88f, 0.34f, 0.85f),
+		NpcTaskKind.Rescue   => new Color(1.00f, 0.54f, 0.22f, 0.82f),
+		_                    => new Color(0.95f, 0.78f, 0.24f, 0.72f)
+	};
+
+	private static Color ResolveToolPropColor(CraftedTool? tool)
+	{
+		if (tool == null) return new Color(0.95f, 0.78f, 0.24f); // 常规劳作工具：亮工程黄
+		if (tool.MedicalProtection >= tool.FireSuppression && tool.MedicalProtection >= tool.CombatPower && tool.MedicalProtection >= tool.BlastShielding && tool.MedicalProtection > 0.2f)
+			return new Color(0.24f, 0.88f, 0.82f); // 医疗防毒：青色
+		if (tool.FireSuppression >= tool.CombatPower && tool.FireSuppression >= tool.BlastShielding && tool.FireSuppression > 0.2f)
+			return new Color(1.0f, 0.50f, 0.18f); // 防火阻燃：橙色
+		if (tool.CombatPower >= tool.BlastShielding && tool.CombatPower > 0.2f)
+			return new Color(0.94f, 0.28f, 0.30f); // 防卫武器：赤红
+		if (tool.BlastShielding > 0.2f)
+			return new Color(0.32f, 0.64f, 1.0f); // 防护盾牌：蔚蓝
+		return new Color(0.95f, 0.78f, 0.24f);
+	}
+
+	private void SyncFallbackCharacters(IReadOnlyList<NPCAgent> agents, IReadOnlyList<AppearanceGene> genes, CityLayout? layout, NavigationGrid? navGrid, float renderAlpha)
 	{
 		if (_fallbackBodyMmi == null) return;
 
@@ -340,9 +589,10 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		var bodyMm = _fallbackBodyMmi.Multimesh;
 		var bagMm = _backpackMmi.Multimesh;
 		var maskMm = _maskMmi.Multimesh;
+		var taskRingMm = _taskWorkRingMmi.Multimesh;
 		var ringMm = _ringMmi.Multimesh;
 
-		int bodyIdx = 0, bagIdx = 0, maskIdx = 0, ringIdx = 0;
+		int bodyIdx = 0, bagIdx = 0, maskIdx = 0, taskRingIdx = 0, ringIdx = 0;
 
 		for (int i = 0; i < count; i++)
 		{
@@ -350,12 +600,23 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			if (npc.IsAlive && (npc.VehicleId != null || npc.ShelteredInId.HasValue || npc.IsBoardedEvacAircraft || npc.HasEscapedRegion)) continue;
 
 			var gene = genes[i];
+			var (ix, iz) = GetInterpolatedPos(npc, renderAlpha);
+			float drawX = ix + (npc.IsAlive ? npc.VisualOffsetX : 0f);
+			float drawZ = iz + (npc.IsAlive ? npc.VisualOffsetZ : 0f);
+			float hx = (npc.IsAlive && npc.HasVisualHeadingOverride) ? npc.VisualHeadingX : npc.HeadingX;
+			float hz = (npc.IsAlive && npc.HasVisualHeadingOverride) ? npc.VisualHeadingZ : npc.HeadingZ;
 			float footY = WorldAndTrafficRenderer.SampleNpcFootY(npc, layout, navGrid);
-			float yaw = Mathf.Atan2(npc.HeadingX, npc.HeadingZ);
+			float yaw = Mathf.Atan2(hx, hz);
 			var basis = Basis.FromEuler(new Vector3(npc.IsAlive ? 0f : Mathf.Pi * 0.5f, yaw, 0f));
 			basis = basis.Scaled(new Vector3(gene.WidthScale, gene.HeightScale, gene.WidthScale));
 
-			var pos = new Vector3(npc.X, npc.IsAlive ? footY : footY + 0.22f, npc.Z);
+			float celJumpY = 0f;
+			if (npc.IsAlive && npc.VisualPose is NpcVisualPose.Cheering or NpcVisualPose.Celebrating)
+			{
+				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
+				celJumpY = MathF.Abs(MathF.Sin((_animClock + npc.Id * 0.73f) * (grandNow ? 8.6f : 7.2f))) * (grandNow ? 0.78f : 0.48f);
+			}
+			var pos = new Vector3(drawX, npc.IsAlive ? footY + celJumpY : footY + 0.22f, drawZ);
 			bodyMm.SetInstanceTransform(bodyIdx, new Transform3D(basis, pos));
 
 			float zombieFrac = npc.IsZombie ? 0.95f : (npc.IsBitten ? 0.45f : 0.0f);
@@ -391,6 +652,18 @@ public partial class CrowdMultiMeshRenderer : Node3D
 				maskMm.SetInstanceTransform(maskIdx++, new Transform3D(basis, pos + maskOffset));
 			}
 
+			bool cheeringNow = npc.VisualPose is NpcVisualPose.Cheering or NpcVisualPose.Celebrating;
+			if ((npc.VisualPose == NpcVisualPose.Working || cheeringNow) && taskRingIdx < MaxPopulation)
+			{
+				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
+				float freq = grandNow ? 6.0f : (cheeringNow ? 4.8f : 3.8f);
+				float pulse = (grandNow ? 1.45f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.32f : 0.16f);
+				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.55f, 1.0f, pulse * 1.55f));
+				taskRingMm.SetInstanceTransform(taskRingIdx, new Transform3D(ringBasis, new Vector3(drawX, footY + 0.11f, drawZ)));
+				taskRingMm.SetInstanceColor(taskRingIdx, cheeringNow ? ResolveCelebrationColor(npc.Id, grandNow) : ResolveTaskRingColor(npc.ActiveTaskKind));
+				taskRingIdx++;
+			}
+
 			if (ShowTacticalRings && ringIdx < MaxPopulation)
 			{
 				ringMm.SetInstanceTransform(ringIdx++, new Transform3D(Basis.Identity, new Vector3(npc.X, footY + 0.06f, npc.Z)));
@@ -400,6 +673,7 @@ public partial class CrowdMultiMeshRenderer : Node3D
 		bodyMm.VisibleInstanceCount = bodyIdx;
 		bagMm.VisibleInstanceCount = bagIdx;
 		maskMm.VisibleInstanceCount = maskIdx;
+		taskRingMm.VisibleInstanceCount = taskRingIdx;
 		ringMm.VisibleInstanceCount = ringIdx;
 		_ringMmi.Visible = ShowTacticalRings;
 	}

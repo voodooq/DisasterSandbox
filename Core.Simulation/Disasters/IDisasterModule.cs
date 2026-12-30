@@ -301,6 +301,18 @@ public interface IDisasterModule
     string CoverageSummary => "常规随机扩散";
     string MechanicBrief => Name;
     float EstimatedCoveragePercent => 50f;
+    /// <summary>
+    /// 综合物理伤害维度强度和（供 CrisisComplexityCalculator 诚实评估超级单灾与经典加强灾害烈度）
+    /// </summary>
+    float SeverityWeightSum => 1.8f;
+    /// <summary>
+    /// 灾难持续强度倍率（默认 1.0；灾前完成部分危机破解步骤时按连续综合完成度下调至 [0.45, 1.0]，确保前期努力对持续蔓延灾场真实生效）
+    /// </summary>
+    float HazardIntensityScale { get => 1.0f; set { } }
+    /// <summary>
+    /// 经典灾难在「高危末日 / 灭世深渊」预设下的真实物理烈度倍率（>=1.0，同步增强覆幅与扩散速度，绝非假标签抬档）
+    /// </summary>
+    void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier) { }
 
     void OnPrecursorTick(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, float remainingHours, float simHour);
     void OnIgnite(WorldGridState grid, IReadOnlyList<NPCAgent> npcs, float simHour);

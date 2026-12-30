@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Core.Simulation;
+using Core.Simulation.Broadcast;
 using Core.Simulation.Disasters;
 using Core.Simulation.World;
 using Engine.Presentation.Camera;
@@ -26,8 +27,33 @@ public partial class DisasterVfxManager : Node3D
 		BlizzardSnow = 1,
 		AcidOrHeavyRain = 2,
 		VolcanicAsh = 3,
-		SporesOrNano = 4
+		SporesOrNano = 4,
+		Sandstorm = 5
 	}
+
+	private static bool IsSandstormDisasterName(string? name) =>
+		!string.IsNullOrEmpty(name)
+		&& (name.Contains("沙", StringComparison.Ordinal)
+			|| name.Contains("尘", StringComparison.Ordinal)
+			|| name.Contains("荒漠", StringComparison.Ordinal)
+			|| name.Contains("黑风", StringComparison.Ordinal));
+
+	private static bool IsBlizzardDisasterName(string? name) =>
+		!string.IsNullOrEmpty(name)
+		&& (name.Contains("雪", StringComparison.Ordinal)
+			|| name.Contains("冰", StringComparison.Ordinal)
+			|| name.Contains("寒", StringComparison.Ordinal)
+			|| name.Contains("冻", StringComparison.Ordinal)
+			|| name.Contains("霜", StringComparison.Ordinal));
+
+	private static bool IsTsunamiDisasterName(string? name) =>
+		!string.IsNullOrEmpty(name)
+		&& (name.Contains("海啸", StringComparison.Ordinal)
+			|| name.Contains("倒灌", StringComparison.Ordinal)
+			|| name.Contains("洪水", StringComparison.Ordinal)
+			|| name.Contains("潮", StringComparison.Ordinal)
+			|| name.Contains("浪", StringComparison.Ordinal)
+			|| name.Contains("淹", StringComparison.Ordinal));
 
 	private struct ActiveExplosion
 	{
@@ -110,9 +136,26 @@ public partial class DisasterVfxManager : Node3D
 		public float PeakEnergy;
 	}
 
+	private struct SkySmokeArc
+	{
+		public Vector3 Start;
+		public Vector3 Control;
+		public Vector3 End;
+		public float Age;
+		public float Duration;
+		public float Width;
+	}
+
+	private struct RubbleStamp
+	{
+		public Transform3D Transform;
+		public Color Color;
+	}
+
 	private MultiMeshInstance3D _flameMmi = null!;
 	private MultiMeshInstance3D _fireballMmi = null!;
 	private MultiMeshInstance3D _smokeMmi = null!;
+	private ShaderMaterial? _smokeShaderMat;
 	private MultiMeshInstance3D _hazardCloudMmi = null!;
 	private MultiMeshInstance3D _shockwaveMmi = null!;
 	private MultiMeshInstance3D _beamMmi = null!;
@@ -120,6 +163,9 @@ public partial class DisasterVfxManager : Node3D
 	private MultiMeshInstance3D _sparkMmi = null!;
 	private MultiMeshInstance3D _debrisMmi = null!;
 	private MultiMeshInstance3D _precipMmi = null!;
+	private MultiMeshInstance3D _scorchCraterMmi = null!;
+	private MultiMeshInstance3D _permRubbleMmi = null!;
+	private MultiMeshInstance3D _smokeArcMmi = null!;
 
 	private readonly List<ActiveExplosion> _explosions = new(32);
 	private readonly List<ActiveMeteor> _meteors = new(16);
@@ -127,9 +173,16 @@ public partial class DisasterVfxManager : Node3D
 	private readonly List<ActiveSmokePuff> _smokePuffs = new(260);
 	private readonly List<ActiveSpark> _sparks = new(760);
 	private readonly List<ActiveDebris> _debris = new(320);
+	private readonly List<SkySmokeArc> _smokeArcs = new(MiniatureBattlefieldConfig.MaxSkySmokeArcTrails);
+	private readonly BoundedRingBuffer<Transform3D> _scorchCraterRing = new(MiniatureBattlefieldConfig.MaxPermanentScorchCraters);
+	private readonly BoundedRingBuffer<RubbleStamp> _permRubbleRing = new(MiniatureBattlefieldConfig.MaxPermanentRubblePieces);
 	private readonly PrecipParticle[] _precipPool = new PrecipParticle[1100];
 	private readonly FlashLightSlot[] _flashLights = new FlashLightSlot[6];
 	private readonly Random _vfxRng = new();
+	private bool _craterDirty;
+	private bool _rubbleDirty;
+	private bool _cloudCpuLite;
+	private BiomeThemeProfile _activeBiomeTheme = MiniatureBattlefieldConfig.GetPreset(BiomeThemeKind.Temperate);
 
 	// 场景大气与相机引用（平滑演进真实天气光照与震屏）
 	private WorldEnvironment? _worldEnv;
@@ -137,21 +190,74 @@ public partial class DisasterVfxManager : Node3D
 	private GodCameraController? _camera;
 	private Color _curSkyTop = new(0.10f, 0.16f, 0.28f);
 	private Color _curSkyHorizon = new(0.24f, 0.30f, 0.42f);
-	private Color _curFogColor = new(0.14f, 0.19f, 0.29f);
-	private float _curFogDensity = 0.00045f;
-	private Color _curSunColor = new(1.0f, 0.96f, 0.88f);
-	private float _curSunEnergy = 1.15f;
-	private float _curAmbientEnergy = 0.75f;
+	private Color _curFogColor = new(MiniatureBattlefieldConfig.DefaultStudioBg.R, MiniatureBattlefieldConfig.DefaultStudioBg.G, MiniatureBattlefieldConfig.DefaultStudioBg.B);
+	private float _curFogDensity = MiniatureBattlefieldConfig.DefaultStudioFogDensity;
+	private Color _curSunColor = new(MiniatureBattlefieldConfig.DefaultStudioSunColor.R, MiniatureBattlefieldConfig.DefaultStudioSunColor.G, MiniatureBattlefieldConfig.DefaultStudioSunColor.B);
+	private Color _curAmbientColor = new(MiniatureBattlefieldConfig.DefaultStudioAmbientColor.R, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.G, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.B);
+	private float _curSunEnergy = MiniatureBattlefieldConfig.DefaultStudioSunEnergy;
+	private float _curAmbientEnergy = MiniatureBattlefieldConfig.DefaultStudioAmbientEnergy;
 
 	private float _clock;
 	private float _emberSpawnAccum;
+	private float _grandCelebrationRemainSec;
+	private float _celebrationFireworkAccum;
+	private readonly List<Vector3> _celebrationAnchors = new(8);
 	private float _lightningFlashBoost;
+	private Action<Color, float>? _onStudioStateUpdated;
 
-	public void BindSceneAtmosphere(WorldEnvironment? worldEnv, DirectionalLight3D? sunLight, GodCameraController? camera)
+	public void BindSceneAtmosphere(WorldEnvironment? worldEnv, DirectionalLight3D? sunLight, GodCameraController? camera, bool cloudCpuLite = false, Action<Color, float>? onStudioStateUpdated = null)
 	{
 		_worldEnv = worldEnv;
 		_sunLight = sunLight;
 		_camera = camera;
+		_cloudCpuLite = cloudCpuLite;
+		_onStudioStateUpdated = onStudioStateUpdated;
+		ApplyBattlefieldLightingSettings();
+	}
+
+	/// <summary>
+	/// 切换本局微缩战场地貌气候主题（灾前统一保持温暖日落桃金/沙褐摄影棚，随临近灾爆平滑过渡至对应灾种冷蓝/暗灰/烟红氛围）
+	/// </summary>
+	public void ApplyBiomeTheme(BiomeThemeProfile theme)
+	{
+		_activeBiomeTheme = theme;
+		_curSkyTop = new Color(MiniatureBattlefieldConfig.DefaultStudioBg.R, MiniatureBattlefieldConfig.DefaultStudioBg.G, MiniatureBattlefieldConfig.DefaultStudioBg.B);
+		_curSkyHorizon = _curSkyTop;
+		_curFogColor = _curSkyTop;
+		_curFogDensity = MiniatureBattlefieldConfig.DefaultStudioFogDensity;
+		_curSunColor = new Color(MiniatureBattlefieldConfig.DefaultStudioSunColor.R, MiniatureBattlefieldConfig.DefaultStudioSunColor.G, MiniatureBattlefieldConfig.DefaultStudioSunColor.B);
+		_curAmbientColor = new Color(MiniatureBattlefieldConfig.DefaultStudioAmbientColor.R, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.G, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.B);
+		_curSunEnergy = MiniatureBattlefieldConfig.DefaultStudioSunEnergy;
+		_curAmbientEnergy = MiniatureBattlefieldConfig.DefaultStudioAmbientEnergy;
+		ApplyBattlefieldLightingSettings();
+	}
+
+	private void ApplyBattlefieldLightingSettings()
+	{
+		if (_sunLight != null)
+		{
+			// 30° 低斜阳 + 34° 侧向偏航，在 26° 长焦下投射出电影感十足的修长微缩硬阴影
+			_sunLight.RotationDegrees = new Vector3(-MiniatureBattlefieldConfig.SunPitchDeg, 34.0f, 0f);
+			_sunLight.ShadowEnabled = !_cloudCpuLite;
+			_sunLight.DirectionalShadowMaxDistance = MiniatureBattlefieldConfig.ShadowMaxDistanceMeters;
+			_sunLight.DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel4Splits;
+		}
+
+		if (_worldEnv?.Environment is Godot.Environment env)
+		{
+			env.TonemapMode = Godot.Environment.ToneMapper.Aces;
+			env.GlowEnabled = !_cloudCpuLite;
+			env.GlowIntensity = 0.72f;
+			env.GlowStrength = 0.92f;
+			env.GlowBloom = 0.22f;
+			env.GlowHdrThreshold = MiniatureBattlefieldConfig.BloomHdrThreshold;
+			env.GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Additive;
+
+			// 长焦深度精调 SSAO 半径，--cloud-cpu-lite 自动降级关闭以保障 2核4G CPU 帧率
+			env.SsaoEnabled = !_cloudCpuLite;
+			env.SsaoRadius = MiniatureBattlefieldConfig.SsaoRadius;
+			env.SsaoIntensity = MiniatureBattlefieldConfig.SsaoIntensity;
+		}
 	}
 
 	public override void _Ready()
@@ -161,25 +267,37 @@ public partial class DisasterVfxManager : Node3D
 		var energyShader = ResourceLoader.Load<Shader>("res://Shaders/energy_shockwave.gdshader");
 		var cloudShader = ResourceLoader.Load<Shader>("res://Shaders/volumetric_hazard_cloud.gdshader");
 
-		// 1. 高细分摇曳烈焰簇
+		// 1. 高细分摇曳烈焰簇（渲染优先级 1，高于透明海湾 -2，低于 3D 浮牌 10）
 		var flameMesh = new CylinderMesh
 		{
 			TopRadius = 0.08f, BottomRadius = 0.65f, Height = 1.0f,
 			RadialSegments = 10, Rings = 6, CapTop = false, CapBottom = false
 		};
-		_flameMmi = CreateCustomPool("DynamicFlames", flameMesh, 4096, fireShader, useColors: false);
+		_flameMmi = CreateCustomPool("DynamicFlames", flameMesh, 4096, fireShader, useColors: false, renderPriority: 1);
 
 		// 2. 爆炸火球与坠落陨石炽核
 		var fireballMesh = new SphereMesh { Radius = 0.5f, RadialSegments = 14, Rings = 10 };
-		_fireballMmi = CreateCustomPool("ExplosionFireballs", fireballMesh, 160, fireShader, useColors: false);
+		_fireballMmi = CreateCustomPool("ExplosionFireballs", fireballMesh, 160, fireShader, useColors: false, renderPriority: 1);
 
-		// 3. 翻滚火灾与爆炸黑烟团
+		// 3. 翻滚火灾与爆炸黑烟团（保存 ShaderMaterial 引用以每帧注入方向光 u_sun_dir / u_sun_color）
 		var smokeMesh = new SphereMesh { Radius = 0.55f, RadialSegments = 12, Rings = 8 };
-		_smokeMmi = CreateCustomPool("RollingSmoke", smokeMesh, 2048, smokeShader, useColors: false);
+		_smokeMmi = CreateCustomPool("RollingSmoke", smokeMesh, 2048, smokeShader, useColors: false, renderPriority: 1);
+		_smokeShaderMat = _smokeMmi.MaterialOverride as ShaderMaterial;
+
+		// 3.5 V1 永久焦黑弹坑环形复用池（<= 100，贴地 QuadMesh + 柔边焦黑纹理，兼容 Forward+ 与 gl_compatibility）
+		_scorchCraterMmi = CreateScorchCraterPool("PermanentScorchCraters", MiniatureBattlefieldConfig.MaxPermanentScorchCraters);
+
+		// 3.6 V1 永久碎瓦砾 MultiMesh 环形复用池（<= 400）
+		var permRubbleMesh = new BoxMesh { Size = new Vector3(1.0f, 0.45f, 0.85f) };
+		_permRubbleMmi = CreateLitDebrisPool("PermanentRubblePool", permRubbleMesh, MiniatureBattlefieldConfig.MaxPermanentRubblePieces);
+
+		// 3.7 V1 高对比白色烟弧弹道拖尾（<= 24 条 × 12 段）
+		var arcSegMesh = new BoxMesh { Size = new Vector3(1.0f, 1.0f, 1.0f) };
+		_smokeArcMmi = CreateColorPool("SkySmokeArcTrails", arcSegMesh, MiniatureBattlefieldConfig.MaxSkySmokeArcTrails * 12, transparentAlpha: 0.62f);
 
 		// 4. 体积感灾害翻滚云海 + 龙卷风漏斗柱 + 地震尘暴云（彻底取代假塑料圆柱！）
 		var cloudMesh = new SphereMesh { Radius = 0.58f, RadialSegments = 12, Rings = 8 };
-		_hazardCloudMmi = CreateCustomPool("VolumetricHazardClouds", cloudMesh, 2600, cloudShader, useColors: true);
+		_hazardCloudMmi = CreateCustomPool("VolumetricHazardClouds", cloudMesh, 2600, cloudShader, useColors: true, renderPriority: 1);
 
 		// 5. 地面冲击波光环
 		var ringMesh = new TorusMesh { InnerRadius = 0.78f, OuterRadius = 1.0f, Rings = 24, RingSegments = 8 };
@@ -235,7 +353,7 @@ public partial class DisasterVfxManager : Node3D
 		}
 	}
 
-	private MultiMeshInstance3D CreateCustomPool(string name, Mesh mesh, int capacity, Shader? shader, bool useColors)
+	private MultiMeshInstance3D CreateCustomPool(string name, Mesh mesh, int capacity, Shader? shader, bool useColors, int renderPriority = 0)
 	{
 		var mmi = new MultiMeshInstance3D
 		{
@@ -243,7 +361,11 @@ public partial class DisasterVfxManager : Node3D
 			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
 		};
 		if (shader != null)
-			mmi.MaterialOverride = new ShaderMaterial { Shader = shader };
+		{
+			var sm = new ShaderMaterial { Shader = shader };
+			sm.RenderPriority = renderPriority;
+			mmi.MaterialOverride = sm;
+		}
 
 		mmi.Multimesh = new MultiMesh
 		{
@@ -305,6 +427,59 @@ public partial class DisasterVfxManager : Node3D
 		return mmi;
 	}
 
+	private MultiMeshInstance3D CreateScorchCraterPool(string name, int capacity)
+	{
+		// 程序化生成 128×128 柔边焦黑弹坑贴图（中心深炭焦黑 → 烧灼褐环 → 透明羽化边缘）
+		const int sz = 128;
+		var img = Godot.Image.CreateEmpty(sz, sz, false, Godot.Image.Format.Rgba8);
+		float half = (sz - 1) * 0.5f;
+		for (int y = 0; y < sz; y++)
+		{
+			for (int x = 0; x < sz; x++)
+			{
+				float nx = (x - half) / half;
+				float ny = (y - half) / half;
+				float r = MathF.Sqrt(nx * nx + ny * ny);
+				float ang = MathF.Atan2(ny, nx);
+				float jag = 0.08f * MathF.Sin(ang * 7f) + 0.05f * MathF.Cos(ang * 13f);
+				float rn = r + jag;
+				if (rn >= 1.0f)
+				{
+					img.SetPixel(x, y, new Color(0f, 0f, 0f, 0f));
+					continue;
+				}
+				float core = Math.Clamp(1f - rn * 1.45f, 0f, 1f);
+				float alpha = Math.Clamp(1f - rn * rn, 0f, 1f) * 0.76f;
+				Color col = new Color(0.16f, 0.13f, 0.11f, alpha).Lerp(new Color(0.03f, 0.025f, 0.025f, alpha), core);
+				img.SetPixel(x, y, col);
+			}
+		}
+		var tex = ImageTexture.CreateFromImage(img);
+		var quad = new PlaneMesh { Size = new Vector2(1f, 1f) };
+		var mmi = new MultiMeshInstance3D
+		{
+			Name = name,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoTexture = tex,
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				Roughness = 0.98f,
+				DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled
+			}
+		};
+		mmi.Multimesh = new MultiMesh
+		{
+			TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+			UseColors = false,
+			InstanceCount = capacity,
+			VisibleInstanceCount = 0,
+			Mesh = quad
+		};
+		AddChild(mmi);
+		return mmi;
+	}
+
 	public void ResetAll()
 	{
 		_explosions.Clear();
@@ -313,7 +488,15 @@ public partial class DisasterVfxManager : Node3D
 		_smokePuffs.Clear();
 		_sparks.Clear();
 		_debris.Clear();
+		_smokeArcs.Clear();
+		_scorchCraterRing.Clear();
+		_permRubbleRing.Clear();
+		_craterDirty = true;
+		_rubbleDirty = true;
 		_lightningFlashBoost = 0f;
+		_grandCelebrationRemainSec = 0f;
+		_celebrationFireworkAccum = 0f;
+		_celebrationAnchors.Clear();
 		for (int i = 0; i < _flashLights.Length; i++)
 		{
 			_flashLights[i].Duration = 0f;
@@ -441,7 +624,11 @@ public partial class DisasterVfxManager : Node3D
 		}
 
 		if (!isOrbital)
+		{
 			SpawnDebrisBurst(pos, radius * 0.75f, count: 14, new Color(0.24f, 0.22f, 0.20f), new Color(0.45f, 0.36f, 0.28f));
+			StampPermanentCrater(pos, radius);
+		}
+		SpawnSkySmokeArc(pos, radius);
 
 		for (int i = 0; i < 6 && _smokePuffs.Count < 245; i++)
 		{
@@ -560,6 +747,122 @@ public partial class DisasterVfxManager : Node3D
 		}
 	}
 
+	private void StampPermanentCrater(Vector3 pos, float radius)
+	{
+		float yaw = (float)(_vfxRng.NextDouble() * Math.PI * 2);
+		float diam = Math.Clamp(radius * 0.92f, 8.0f, 34.0f);
+		var basis = Basis.FromEuler(new Vector3(0f, yaw, 0f)).Scaled(new Vector3(diam, 1f, diam));
+		_scorchCraterRing.Push(new Transform3D(basis, new Vector3(pos.X, pos.Y + 0.14f, pos.Z)));
+		_craterDirty = true;
+
+		// 同步向永久碎瓦砾池写入 4 块焦黑碎石（总上限 400 循环覆盖，零帧率泄漏）
+		for (int i = 0; i < 4; i++)
+		{
+			float ang = (float)(_vfxRng.NextDouble() * Math.PI * 2);
+			float dist = diam * (0.28f + (float)_vfxRng.NextDouble() * 0.35f);
+			float sx = 0.75f + (float)_vfxRng.NextDouble() * 1.4f;
+			var rb = Basis.FromEuler(new Vector3(
+				(float)_vfxRng.NextDouble() * 0.6f,
+				(float)_vfxRng.NextDouble() * 6.28f,
+				(float)_vfxRng.NextDouble() * 0.6f)).Scaled(new Vector3(sx, sx * 0.55f, sx * 0.85f));
+			Color rc = new Color(0.18f, 0.16f, 0.15f).Lerp(new Color(0.38f, 0.34f, 0.30f), (float)_vfxRng.NextDouble());
+			_permRubbleRing.Push(new RubbleStamp
+			{
+				Transform = new Transform3D(rb, new Vector3(pos.X + MathF.Cos(ang) * dist, pos.Y + sx * 0.16f, pos.Z + MathF.Sin(ang) * dist)),
+				Color = rc
+			});
+		}
+		_rubbleDirty = true;
+	}
+
+	private void SpawnSkySmokeArc(Vector3 targetPos, float radius)
+	{
+		if (_smokeArcs.Count >= MiniatureBattlefieldConfig.MaxSkySmokeArcTrails)
+			_smokeArcs.RemoveAt(0);
+		float ang = (float)(_vfxRng.NextDouble() * Math.PI * 2);
+		float span = Math.Clamp(radius * 4.5f + 75f, 85f, 185f);
+		Vector3 start = targetPos + new Vector3(MathF.Cos(ang) * span, 72f + (float)_vfxRng.NextDouble() * 35f, MathF.Sin(ang) * span);
+		Vector3 ctrl = start.Lerp(targetPos, 0.5f) + Vector3.Up * (55f + (float)_vfxRng.NextDouble() * 35f);
+		_smokeArcs.Add(new SkySmokeArc
+		{
+			Start = start,
+			Control = ctrl,
+			End = targetPos + Vector3.Up * 3.0f,
+			Age = 0f,
+			Duration = 4.2f + (float)_vfxRng.NextDouble() * 2.0f,
+			Width = 1.25f + (float)_vfxRng.NextDouble() * 0.85f
+		});
+	}
+
+	private void UpdatePermanentBattlefieldLayers(float deltaSec)
+	{
+		if (_craterDirty)
+		{
+			_craterDirty = false;
+			var mm = _scorchCraterMmi.Multimesh;
+			int n = _scorchCraterRing.Count;
+			for (int i = 0; i < n; i++)
+				mm.SetInstanceTransform(i, _scorchCraterRing[i]);
+			mm.VisibleInstanceCount = n;
+		}
+
+		if (_rubbleDirty)
+		{
+			_rubbleDirty = false;
+			var mm = _permRubbleMmi.Multimesh;
+			int n = _permRubbleRing.Count;
+			for (int i = 0; i < n; i++)
+			{
+				var item = _permRubbleRing[i];
+				mm.SetInstanceTransform(i, item.Transform);
+				mm.SetInstanceColor(i, item.Color);
+			}
+			mm.VisibleInstanceCount = n;
+		}
+
+		var arcMm = _smokeArcMmi.Multimesh;
+		int arcIdx = 0;
+		const int segs = 12;
+		for (int i = _smokeArcs.Count - 1; i >= 0; i--)
+		{
+			var a = _smokeArcs[i];
+			a.Age += deltaSec;
+			if (a.Age >= a.Duration)
+			{
+				_smokeArcs.RemoveAt(i);
+				continue;
+			}
+			_smokeArcs[i] = a;
+
+			float u = a.Age / a.Duration;
+			float alpha = u < 0.12f ? (u / 0.12f) : (1f - (u - 0.12f) / 0.88f);
+			Color arcCol = new(0.95f, 0.96f, 0.98f, Math.Clamp(alpha * 0.72f, 0f, 0.72f));
+
+			Vector3 prev = a.Start;
+			for (int s = 1; s <= segs && arcIdx < arcMm.InstanceCount; s++)
+			{
+				float t = s / (float)segs;
+				float inv = 1f - t;
+				Vector3 p = inv * inv * a.Start + 2f * inv * t * a.Control + t * t * a.End;
+				Vector3 delta = p - prev;
+				float len = delta.Length();
+				if (len > 0.1f)
+				{
+					Vector3 dir = delta / len;
+					Vector3 up = MathF.Abs(dir.Y) > 0.95f ? Vector3.Right : Vector3.Up;
+					Vector3 right = dir.Cross(up).Normalized();
+					Vector3 orthoUp = right.Cross(dir).Normalized();
+					float th = a.Width * (0.65f + (1f - t) * 0.85f + u * 1.15f);
+					var basis = new Basis(right, orthoUp, -dir).Scaled(new Vector3(th, th, len * 1.05f));
+					arcMm.SetInstanceTransform(arcIdx, new Transform3D(basis, (prev + p) * 0.5f));
+					arcMm.SetInstanceColor(arcIdx++, arcCol);
+				}
+				prev = p;
+			}
+		}
+		arcMm.VisibleInstanceCount = arcIdx;
+	}
+
 	private void TriggerDistanceScaledShake(Vector3 worldPos, float baseIntensity, float duration)
 	{
 		if (_camera == null) return;
@@ -588,6 +891,232 @@ public partial class DisasterVfxManager : Node3D
 		_flashLights[best].PeakEnergy = peakEnergy;
 	}
 
+	/// <summary>
+	/// 触发一次线索攻克礼花彩带绽放，或启动全城大捷多波次 3D 烟花雨演出（复用现有辉光星火与彩屑池，零改 Shader！）
+	/// </summary>
+	public void SpawnCelebrationSalute(Vector3 worldGroundPos, bool isGrandVictory)
+	{
+		Vector3 burstCenter = worldGroundPos + Vector3.Up * (isGrandVictory ? 40f : 22f);
+		Color[] palette = isGrandVictory
+			? new[]
+			{
+				new Color(1.0f, 0.86f, 0.24f),
+				new Color(0.26f, 0.95f, 0.68f),
+				new Color(0.32f, 0.82f, 1.00f),
+				new Color(1.00f, 0.46f, 0.66f),
+				new Color(1.00f, 0.62f, 0.24f)
+			}
+			: new[]
+			{
+				new Color(0.30f, 0.90f, 1.00f),
+				new Color(1.00f, 0.84f, 0.28f),
+				new Color(0.32f, 0.92f, 0.56f)
+			};
+
+		Color flashCol = palette[_vfxRng.Next(palette.Length)];
+		TriggerFlashLight(burstCenter, flashCol, peakEnergy: isGrandVictory ? 6.0f : 3.6f, duration: 0.72f);
+
+		// 1) 高空径向绽放烟花星火球
+		int sparkCount = isGrandVictory ? 68 : 44;
+		for (int i = 0; i < sparkCount && _sparks.Count < 760; i++)
+		{
+			float theta = (float)(_vfxRng.NextDouble() * Math.PI * 2.0);
+			float phi = MathF.Acos(1f - 2f * (float)_vfxRng.NextDouble());
+			float speed = (isGrandVictory ? 20f : 14f) * (0.65f + (float)_vfxRng.NextDouble() * 0.55f);
+			var dir = new Vector3(
+				MathF.Sin(phi) * MathF.Cos(theta),
+				MathF.Cos(phi) * 0.9f + 0.15f,
+				MathF.Sin(phi) * MathF.Sin(theta));
+			_sparks.Add(new ActiveSpark
+			{
+				Pos = burstCenter,
+				Vel = dir * speed,
+				Age = 0f,
+				Duration = (isGrandVictory ? 1.65f : 1.15f) + (float)_vfxRng.NextDouble() * 0.75f,
+				Scale = (isGrandVictory ? 1.45f : 1.15f) * (0.7f + (float)_vfxRng.NextDouble() * 0.6f),
+				IsPlasma = (i % 2 == 0)
+			});
+		}
+
+		// 2) 彩色旋转飘落彩带纸屑
+		int confettiCount = isGrandVictory ? 54 : 36;
+		for (int i = 0; i < confettiCount && _debris.Count < 310; i++)
+		{
+			float ang = (float)(_vfxRng.NextDouble() * Math.PI * 2.0);
+			float spread = (float)_vfxRng.NextDouble() * (isGrandVictory ? 26f : 14f);
+			var col = palette[i % palette.Length];
+			_debris.Add(new ActiveDebris
+			{
+				Pos = burstCenter + new Vector3(MathF.Cos(ang) * spread * 0.4f, (float)_vfxRng.NextDouble() * 6f, MathF.Sin(ang) * spread * 0.4f),
+				Vel = new Vector3(MathF.Cos(ang) * (5f + (float)_vfxRng.NextDouble() * 12f), 5f + (float)_vfxRng.NextDouble() * 12f, MathF.Sin(ang) * (5f + (float)_vfxRng.NextDouble() * 12f)),
+				Rot = new Vector3((float)_vfxRng.NextDouble() * 6f, (float)_vfxRng.NextDouble() * 6f, (float)_vfxRng.NextDouble() * 6f),
+				AngVel = new Vector3((float)(_vfxRng.NextDouble() * 8 - 4), (float)(_vfxRng.NextDouble() * 8 - 4), (float)(_vfxRng.NextDouble() * 8 - 4)),
+				Scale = new Vector3(1.15f, 0.24f, 0.68f) * (isGrandVictory ? 1.25f : 1.0f),
+				Color = col,
+				Age = 0f,
+				Duration = (isGrandVictory ? 3.8f : 2.8f) + (float)_vfxRng.NextDouble() * 1.6f
+			});
+		}
+	}
+
+	/// <summary>
+	/// 开启持续多波次全城大捷烟花秀（覆盖资料馆、广场、医院、超市、北山、停机坪上方高空）
+	/// </summary>
+	public void StartGrandCelebrationShow(CityLayout layout, float durationSec = 18.0f)
+	{
+		_grandCelebrationRemainSec = MathF.Max(_grandCelebrationRemainSec, durationSec);
+		_celebrationFireworkAccum = 0f;
+		_celebrationAnchors.Clear();
+		_celebrationAnchors.Add(new Vector3(layout.LibraryPoint.X, layout.SampleTerrainHeight(layout.LibraryPoint.X, layout.LibraryPoint.Z), layout.LibraryPoint.Z));
+		_celebrationAnchors.Add(new Vector3(layout.CenterSquarePoint.X, layout.SampleTerrainHeight(layout.CenterSquarePoint.X, layout.CenterSquarePoint.Z), layout.CenterSquarePoint.Z));
+		_celebrationAnchors.Add(new Vector3(layout.HospitalPoint.X, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z), layout.HospitalPoint.Z));
+		_celebrationAnchors.Add(new Vector3(layout.SupermarketPoint.X, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z), layout.SupermarketPoint.Z));
+		_celebrationAnchors.Add(new Vector3(0f, layout.SampleTerrainHeight(0f, layout.SafeZoneZ - 24f), layout.SafeZoneZ - 24f));
+		_celebrationAnchors.Add(new Vector3(layout.HelipadPoint.X, layout.HelipadBaseY, layout.HelipadPoint.Z));
+
+		// 开场双发齐鸣，立刻点燃全城欢庆氛围！
+		SpawnCelebrationSalute(_celebrationAnchors[1], isGrandVictory: true);
+		SpawnCelebrationSalute(_celebrationAnchors[0], isGrandVictory: true);
+	}
+
+	/// <summary>
+	/// 怪兽从东南海湾破水登岸时触发白色水花浪圈（复用现有辉光水珠与白色浪花片池，零新增 Shader）
+	/// </summary>
+	public void SpawnWaterSplashRing(Vector3 worldGroundPos, float radius = 26f)
+	{
+		Vector3 center = worldGroundPos + Vector3.Up * 0.8f;
+		TriggerFlashLight(center + Vector3.Up * 6f, new Color(0.72f, 0.94f, 1.0f), peakEnergy: 4.2f, duration: 0.55f);
+
+		const int dropletCount = 46;
+		for (int i = 0; i < dropletCount && _sparks.Count < 760; i++)
+		{
+			float ang = (float)(i / (double)dropletCount * Math.PI * 2.0 + _vfxRng.NextDouble() * 0.14);
+			float r = radius * (0.35f + (float)_vfxRng.NextDouble() * 0.35f);
+			float outSpeed = 8f + (float)_vfxRng.NextDouble() * 14f;
+			float upSpeed = 12f + (float)_vfxRng.NextDouble() * 16f;
+			_sparks.Add(new ActiveSpark
+			{
+				Pos = center + new Vector3(MathF.Cos(ang) * r, 0.5f, MathF.Sin(ang) * r),
+				Vel = new Vector3(MathF.Cos(ang) * outSpeed, upSpeed, MathF.Sin(ang) * outSpeed),
+				Age = 0f,
+				Duration = 0.85f + (float)_vfxRng.NextDouble() * 0.55f,
+				Scale = 1.05f + (float)_vfxRng.NextDouble() * 0.8f,
+				IsPlasma = true
+			});
+		}
+
+		const int foamCount = 28;
+		Color whiteFoam = new(0.95f, 0.99f, 1.0f);
+		Color cyanSpray = new(0.68f, 0.90f, 0.96f);
+		for (int i = 0; i < foamCount && _debris.Count < 310; i++)
+		{
+			float ang = (float)(i / (double)foamCount * Math.PI * 2.0);
+			float r = radius * (0.45f + (float)_vfxRng.NextDouble() * 0.28f);
+			float outSpeed = 6f + (float)_vfxRng.NextDouble() * 9f;
+			_debris.Add(new ActiveDebris
+			{
+				Pos = center + new Vector3(MathF.Cos(ang) * r, 0.6f, MathF.Sin(ang) * r),
+				Vel = new Vector3(MathF.Cos(ang) * outSpeed, 5f + (float)_vfxRng.NextDouble() * 8f, MathF.Sin(ang) * outSpeed),
+				Rot = new Vector3(0f, ang, 0f),
+				AngVel = new Vector3(2f, 3f, 2f),
+				Scale = new Vector3(2.8f, 0.55f, 1.6f),
+				Color = i % 2 == 0 ? whiteFoam : cyanSpray,
+				Age = 0f,
+				Duration = 1.35f + (float)_vfxRng.NextDouble() * 0.6f
+			});
+		}
+	}
+
+	/// <summary>
+	/// 全灾种 7 大演出家族一次性登场/满破拦截 3D 特效（复用现有弹坑/碎瓦砾/白烟弧线/闪电/毒云池，--cloud-cpu-lite 自动跳过高密粒子）
+	/// </summary>
+	public void PlayOnsetFamilyBurst(SimulationEngine engine, DisasterOnsetPlan plan, bool cloudCpuLite)
+	{
+		if (cloudCpuLite) return; // 轻量渲染模式保留运镜、标题带与核心水位/覆雪变色
+
+		var layout = engine.Layout;
+		Vector3 focus = new(plan.FocusX, layout.SampleTerrainHeight(plan.FocusX, plan.FocusZ), plan.FocusZ);
+
+		if (plan.IsMitigated)
+		{
+			// 4s 满破拦截逆转：蓝金高空拦截礼花 + 清澈冲击波
+			SpawnCelebrationSalute(focus + Vector3.Up * 12f, isGrandVictory: false);
+			SpawnVisualEvent(DisasterVfxType.OrbitalBeam, focus.X, focus.Z, focus.Y, 26f);
+			return;
+		}
+
+		switch (plan.Family)
+		{
+			case DisasterOnsetFamily.TsunamiFlood:
+				SpawnWaterSplashRing(new Vector3(focus.X, MathF.Max(focus.Y, CityLayout.SeaLevelBaseY), focus.Z), 44f);
+				SpawnVisualEvent(DisasterVfxType.ShockRing, focus.X, focus.Z, CityLayout.SeaLevelBaseY, 36f);
+				break;
+
+			case DisasterOnsetFamily.BlizzardFreeze:
+				SpawnVisualEvent(DisasterVfxType.ToxicPlume, 0f, -layout.HalfSize * 0.18f, layout.SampleTerrainHeight(0f, -layout.HalfSize * 0.18f), 42f);
+				SpawnVisualEvent(DisasterVfxType.ToxicPlume, 0f, 10f, layout.SampleTerrainHeight(0f, 10f), 38f);
+				break;
+
+			case DisasterOnsetFamily.QuakeRift:
+				// 主街连续炸开 5 座永久焦坑/碎瓦砾/受光黑烟 + 北山滚石
+				for (int i = -2; i <= 2; i++)
+				{
+					float qx = layout.CenterSquarePoint.X + i * 26f;
+					float qz = layout.CenterSquarePoint.Z + (i % 2 == 0 ? 6f : -8f);
+					float qy = layout.SampleTerrainHeight(qx, qz);
+					SpawnVisualEvent(DisasterVfxType.BombExplosion, qx, qz, qy, 18f);
+				}
+				SpawnDebrisBurst(new Vector3(0f, layout.SampleTerrainHeight(0f, -layout.HalfSize * 0.45f) + 8f, -layout.HalfSize * 0.45f), 28f, 22, new Color(0.45f, 0.38f, 0.32f), new Color(0.28f, 0.24f, 0.20f));
+				break;
+
+			case DisasterOnsetFamily.MeteorVolcanoBomb:
+				// 天际划下 4 条白烟弧线弹道砸落 HDR 火核 + 永久弹坑
+				for (int i = 0; i < 4; i++)
+				{
+					float ang = i * 1.57f + 0.4f;
+					float mx = MathF.Cos(ang) * 58f;
+					float mz = layout.UrbanCenterZ + MathF.Sin(ang) * 48f;
+					SpawnVisualEvent(DisasterVfxType.MeteorImpact, mx, mz, layout.SampleTerrainHeight(mx, mz), 26f);
+				}
+				break;
+
+			case DisasterOnsetFamily.StormEmpAlien:
+				// 东北铁塔 -> 广场连劈 3 道紫白巨雷 + 电磁脉冲环
+				SpawnJaggedLightning(new Vector3(layout.HelipadPoint.X * 0.7f, layout.SampleTerrainHeight(layout.HelipadPoint.X * 0.7f, layout.HelipadPoint.Z * 0.7f), layout.HelipadPoint.Z * 0.7f), 32f);
+				SpawnJaggedLightning(focus, 28f);
+				SpawnJaggedLightning(new Vector3(layout.CenterSquarePoint.X, layout.SampleTerrainHeight(layout.CenterSquarePoint.X, layout.CenterSquarePoint.Z), layout.CenterSquarePoint.Z), 26f);
+				break;
+
+			case DisasterOnsetFamily.PlagueToxicSpore:
+				SpawnVisualEvent(DisasterVfxType.ToxicPlume, focus.X, focus.Z, focus.Y, 34f);
+				SpawnVisualEvent(DisasterVfxType.ToxicPlume, focus.X + 20f, focus.Z + 12f, layout.SampleTerrainHeight(focus.X + 20f, focus.Z + 12f), 28f);
+				break;
+
+			case DisasterOnsetFamily.KaijuInvasion:
+				if (plan.KaijuArchetype == KaijuArchetypeId.BreathTitan)
+					SpawnWaterSplashRing(new Vector3(focus.X, MathF.Max(focus.Y, CityLayout.SeaLevelBaseY), focus.Z), 40f);
+				else if (plan.KaijuArchetype == KaijuArchetypeId.SkySovereign)
+				{
+					SpawnSkySmokeArc(focus + Vector3.Left * 12f, 24f);
+					SpawnSkySmokeArc(focus + Vector3.Right * 12f, 24f);
+				}
+				else if (plan.KaijuArchetype == KaijuArchetypeId.SubterraneanWorm)
+				{
+					StampPermanentCrater(focus, 32f);
+					SpawnVisualEvent(DisasterVfxType.BombExplosion, focus.X, focus.Z, focus.Y, 24f);
+				}
+				else if (plan.KaijuArchetype == KaijuArchetypeId.BroodMatriarch)
+				{
+					SpawnVisualEvent(DisasterVfxType.ToxicPlume, focus.X, focus.Z, focus.Y, 30f);
+				}
+				else
+				{
+					SpawnVisualEvent(DisasterVfxType.ShockRing, focus.X, focus.Z, focus.Y, 30f);
+				}
+				break;
+		}
+	}
+
 	public void Sync(SimulationEngine engine, float deltaSec)
 	{
 		_clock += deltaSec;
@@ -613,11 +1142,26 @@ public partial class DisasterVfxManager : Node3D
 		// 3. 渲染火场、翻滚黑烟、体积感柔和灾害云海（暴雪/毒云/尘霾）与 175m 龙卷风漏斗柱
 		SyncFireSmokeAndVolumetricClouds(engine, grid, layout, deltaSec);
 
+		// 3.5 全城大捷烟花秀定时连发
+		if (_grandCelebrationRemainSec > 0f && _celebrationAnchors.Count > 0)
+		{
+			_grandCelebrationRemainSec = MathF.Max(0f, _grandCelebrationRemainSec - deltaSec);
+			_celebrationFireworkAccum += deltaSec;
+			if (_celebrationFireworkAccum >= 0.72f)
+			{
+				_celebrationFireworkAccum = 0f;
+				var anchor = _celebrationAnchors[_vfxRng.Next(_celebrationAnchors.Count)];
+				var jitter = new Vector3((float)(_vfxRng.NextDouble() * 44 - 22), 0f, (float)(_vfxRng.NextDouble() * 44 - 22));
+				SpawnCelebrationSalute(anchor + jitter, isGrandVictory: true);
+			}
+		}
+
 		// 4. 渲染高空斜坠陨石弹道、爆炸火球、外星通天光柱、锯齿闪电、物理碎石与 3D 空间天气降水
 		UpdateMeteorsExplosionsAndBeams(deltaSec);
 		UpdateLightnings(deltaSec);
 		UpdateSparks(deltaSec);
 		UpdateDebris(engine, deltaSec);
+		UpdatePermanentBattlefieldLayers(deltaSec);
 		UpdateWeatherPrecipitation(engine, deltaSec);
 		UpdateFlashLights(deltaSec);
 	}
@@ -626,23 +1170,24 @@ public partial class DisasterVfxManager : Node3D
 	{
 		if (_worldEnv?.Environment == null && _sunLight == null) return;
 
-		// 基准晴朗白天氛围
-		Color tgtSkyTop = new(0.14f, 0.25f, 0.45f);
-		Color tgtSkyHor = new(0.46f, 0.58f, 0.74f);
-		Color tgtFogCol = new(0.40f, 0.49f, 0.62f);
-		float tgtFogDen = 0.00038f;
-		Color tgtSunCol = new(1.0f, 0.96f, 0.88f);
-		float tgtSunE = 1.18f;
-		float tgtAmbE = 0.78f;
+		// V2-A 灾前默认采用温暖日落桃金/沙褐摄影棚（暖琥珀斜阳 + 暖紫灰柔和阴影），随着临近灾爆平滑过渡至对应灾种影棚氛围
+		Color tgtSkyTop = new(MiniatureBattlefieldConfig.DefaultStudioBg.R, MiniatureBattlefieldConfig.DefaultStudioBg.G, MiniatureBattlefieldConfig.DefaultStudioBg.B);
+		Color tgtSkyHor = tgtSkyTop;
+		Color tgtFogCol = tgtSkyTop;
+		float tgtFogDen = MiniatureBattlefieldConfig.DefaultStudioFogDensity;
+		Color tgtSunCol = new(MiniatureBattlefieldConfig.DefaultStudioSunColor.R, MiniatureBattlefieldConfig.DefaultStudioSunColor.G, MiniatureBattlefieldConfig.DefaultStudioSunColor.B);
+		Color tgtAmbCol = new(MiniatureBattlefieldConfig.DefaultStudioAmbientColor.R, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.G, MiniatureBattlefieldConfig.DefaultStudioAmbientColor.B);
+		float tgtSunE = MiniatureBattlefieldConfig.DefaultStudioSunEnergy;
+		float tgtAmbE = MiniatureBattlefieldConfig.DefaultStudioAmbientEnergy;
 
-		// 根据距离爆发的倒计时平滑过渡“山雨欲来 → 正式爆发”的氛围强度 [0, 1]
+		// 根据距离爆发的倒计时平滑过渡“温暖日落桃金 → 灾变前兆冷/暗/红 → 正式爆发”的氛围强度 [0, 1]
 		float severity = 0f;
 		if (engine.EndState != SimulationEndState.DisasterAvertedVictory)
 		{
 			if (engine.RemainingCountdownHours <= 0f)
 				severity = 1.0f;
-			else if (engine.RemainingCountdownHours < 6.0f)
-				severity = Math.Clamp((6.0f - engine.RemainingCountdownHours) / 6.0f * 0.55f, 0f, 0.55f);
+			else if (engine.RemainingCountdownHours < 10.0f)
+				severity = Math.Clamp((10.0f - engine.RemainingCountdownHours) / 10.0f * 0.62f, 0f, 0.62f);
 		}
 
 		if (severity > 0.01f)
@@ -661,91 +1206,121 @@ public partial class DisasterVfxManager : Node3D
 				else if (d is ZombieDisasterModule) hasZombie = true;
 			}
 
-			Color disSkyTop = new(0.18f, 0.16f, 0.18f);
+			Color disSkyTop = new(0.24f, 0.22f, 0.24f);
 			Color disSkyHor = new(0.42f, 0.34f, 0.28f);
-			Color disFogCol = new(0.36f, 0.30f, 0.26f);
-			float disFogDen = 0.00115f;
+			Color disFogCol = new(0.38f, 0.34f, 0.34f);
+			float disFogDen = 0.00105f;
 			Color disSunCol = new(0.95f, 0.72f, 0.52f);
-			float disSunE = 0.75f;
+			Color disAmbCol = new(0.58f, 0.54f, 0.58f);
+			float disSunE = 0.78f;
 			float disAmbE = 0.56f;
 
 			if (primaryProc != null)
 			{
 				var pr = primaryProc.Profile;
-				if (pr.ThermalExtreme >= 0.6f && pr.FireHeat < 0.35f)
+				if (IsSandstormDisasterName(pr.Name))
 				{
-					// 极寒暴风雪：苍白冷灰冰蓝、高浓风雪白雾、微弱冷日光
-					disSkyTop = new(0.32f, 0.42f, 0.52f);
-					disSkyHor = new(0.72f, 0.80f, 0.88f);
-					disFogCol = new(0.74f, 0.82f, 0.90f);
-					disFogDen = 0.00195f;
-					disSunCol = new(0.84f, 0.92f, 1.0f);
-					disSunE = 0.62f;
-					disAmbE = 0.82f;
+					// 沙尘暴 / 黑风暴：电影级昏黄琥珀沙尘风暴摄影棚 + 浓黄沙雾
+					disSkyTop = new(0.48f, 0.34f, 0.19f);
+					disSkyHor = new(0.78f, 0.58f, 0.31f);
+					disFogCol = new(0.74f, 0.54f, 0.28f);
+					disFogDen = 0.00205f;
+					disSunCol = new(1.00f, 0.78f, 0.44f);
+					disAmbCol = new(0.68f, 0.52f, 0.32f);
+					disSunE = 0.86f;
+					disAmbE = 0.66f;
+				}
+				else if ((pr.ThermalExtreme >= 0.45f && pr.FireHeat < 0.35f) || IsBlizzardDisasterName(pr.Name))
+				{
+					// 极寒暴风雪：冷蓝冰灰摄影棚 + 柔和冷白日光
+					disSkyTop = new(0.52f, 0.62f, 0.74f);
+					disSkyHor = new(0.68f, 0.77f, 0.86f);
+					disFogCol = new(0.68f, 0.77f, 0.86f);
+					disFogDen = 0.00175f;
+					disSunCol = new(0.86f, 0.93f, 1.0f);
+					disAmbCol = new(0.64f, 0.72f, 0.84f);
+					disSunE = 0.72f;
+					disAmbE = 0.78f;
+				}
+				else if (IsTsunamiDisasterName(pr.Name))
+				{
+					// 超级海啸 / 沿海倒灌：阴沉青灰风暴海洋摄影棚 + 湿重海雾
+					disSkyTop = new(0.16f, 0.24f, 0.30f);
+					disSkyHor = new(0.30f, 0.42f, 0.48f);
+					disFogCol = new(0.28f, 0.38f, 0.44f);
+					disFogDen = 0.00155f;
+					disSunCol = new(0.76f, 0.88f, 0.94f);
+					disAmbCol = new(0.46f, 0.56f, 0.64f);
+					disSunE = 0.68f;
+					disAmbE = 0.62f;
 				}
 				else if (pr.FireHeat >= 0.55f || (pr.ThermalExtreme >= 0.6f && pr.FireHeat >= 0.35f))
 				{
-					// 火山熔岩 / 陨石火海 / 酷热热穹顶：末日暗橙红映天
-					disSkyTop = new(0.24f, 0.09f, 0.06f);
-					disSkyHor = new(0.68f, 0.30f, 0.14f);
-					disFogCol = new(0.48f, 0.24f, 0.14f);
-					disFogDen = 0.00135f;
-					disSunCol = new(1.0f, 0.58f, 0.28f);
-					disSunE = 0.95f;
+					// 火山熔岩 / 陨石火海 / 酷热热穹顶：烟红暗琥珀摄影棚
+					disSkyTop = new(0.34f, 0.16f, 0.14f);
+					disSkyHor = new(0.58f, 0.28f, 0.20f);
+					disFogCol = new(0.48f, 0.25f, 0.20f);
+					disFogDen = 0.00125f;
+					disSunCol = new(1.0f, 0.58f, 0.30f);
+					disAmbCol = new(0.58f, 0.42f, 0.42f);
+					disSunE = 1.02f;
 					disAmbE = 0.52f;
 				}
 				else if (pr.EmpDisrupt >= 0.65f)
 				{
-					// 太阳风暴 / 磁暴雷云 / 纳米云：深邃紫蓝低云 + 电离极光
-					disSkyTop = new(0.08f, 0.09f, 0.22f);
-					disSkyHor = new(0.34f, 0.22f, 0.48f);
-					disFogCol = new(0.24f, 0.20f, 0.36f);
-					disFogDen = 0.00125f;
-					disSunCol = new(0.74f, 0.78f, 1.0f);
-					disSunE = 0.58f;
+					// 太阳风暴 / 磁暴雷云 / 纳米云：深邃冷紫灰摄影棚
+					disSkyTop = new(0.20f, 0.20f, 0.34f);
+					disSkyHor = new(0.34f, 0.28f, 0.46f);
+					disFogCol = new(0.28f, 0.25f, 0.40f);
+					disFogDen = 0.00118f;
+					disSunCol = new(0.76f, 0.80f, 1.0f);
+					disAmbCol = new(0.50f, 0.48f, 0.66f);
+					disSunE = 0.66f;
 					disAmbE = 0.54f;
 				}
 				else if (pr.ToxicBio >= 0.55f || pr.BioMutation >= 0.55f)
 				{
-					// 强酸雨 / 氯气毒云 / 深红孢子：铅灰暗黄绿/暗红低垂压抑毒天
+					// 强酸雨 / 氯气毒云 / 深红孢子：烟灰枯黄绿摄影棚
 					Color tint = new(pr.ColorR, pr.ColorG, pr.ColorB);
-					disSkyTop = new Color(0.14f, 0.18f, 0.12f).Lerp(tint * 0.35f, 0.55f);
-					disSkyHor = new Color(0.38f, 0.42f, 0.22f).Lerp(tint * 0.68f, 0.60f);
-					disFogCol = new Color(0.34f, 0.38f, 0.22f).Lerp(tint * 0.62f, 0.55f);
-					disFogDen = 0.00165f;
-					disSunCol = new Color(0.88f, 0.90f, 0.62f).Lerp(tint, 0.30f);
-					disSunE = 0.68f;
-					disAmbE = 0.60f;
+					disSkyTop = new Color(0.24f, 0.26f, 0.22f).Lerp(tint * 0.45f, 0.45f);
+					disSkyHor = new Color(0.42f, 0.44f, 0.32f).Lerp(tint * 0.62f, 0.48f);
+					disFogCol = new Color(0.38f, 0.40f, 0.30f).Lerp(tint * 0.56f, 0.46f);
+					disFogDen = 0.00145f;
+					disSunCol = new Color(0.90f, 0.90f, 0.68f).Lerp(tint, 0.26f);
+					disAmbCol = new(0.52f, 0.54f, 0.46f);
+					disSunE = 0.72f;
+					disAmbE = 0.58f;
 				}
 				else
 				{
-					// 强烈地震 / 超级龙卷风 / 泥石流：阴沉尘灰风暴天
-					disSkyTop = new(0.18f, 0.20f, 0.22f);
-					disSkyHor = new(0.46f, 0.44f, 0.38f);
-					disFogCol = new(0.44f, 0.41f, 0.36f);
-					disFogDen = 0.00155f;
-					disSunCol = new(0.86f, 0.80f, 0.70f);
-					disSunE = 0.65f;
+					// 强烈地震 / 海啸 / 龙卷风 / 泥石流：阴沉暗灰风暴摄影棚
+					disSkyTop = new(0.26f, 0.28f, 0.31f);
+					disSkyHor = new(0.40f, 0.42f, 0.44f);
+					disFogCol = new(0.38f, 0.40f, 0.42f);
+					disFogDen = 0.00135f;
+					disSunCol = new(0.84f, 0.84f, 0.82f);
+					disAmbCol = new(0.54f, 0.56f, 0.60f);
+					disSunE = 0.70f;
 					disAmbE = 0.58f;
 				}
 			}
 			else if (hasAlien)
 			{
-				disSkyTop = new(0.05f, 0.07f, 0.16f); disSkyHor = new(0.16f, 0.26f, 0.42f);
-				disFogCol = new(0.12f, 0.18f, 0.28f); disFogDen = 0.0011f;
-				disSunCol = new(0.68f, 0.82f, 1.0f); disSunE = 0.55f; disAmbE = 0.48f;
+				disSkyTop = new(0.14f, 0.17f, 0.28f); disSkyHor = new(0.24f, 0.30f, 0.46f);
+				disFogCol = new(0.20f, 0.26f, 0.38f); disFogDen = 0.00105f;
+				disSunCol = new(0.70f, 0.84f, 1.0f); disAmbCol = new(0.48f, 0.54f, 0.68f); disSunE = 0.62f; disAmbE = 0.50f;
 			}
 			else if (hasFire || hasWar)
 			{
-				disSkyTop = new(0.24f, 0.11f, 0.08f); disSkyHor = new(0.62f, 0.32f, 0.18f);
-				disFogCol = new(0.44f, 0.26f, 0.18f); disFogDen = 0.00125f;
-				disSunCol = new(1.0f, 0.64f, 0.36f); disSunE = 0.88f; disAmbE = 0.54f;
+				disSkyTop = new(0.34f, 0.16f, 0.14f); disSkyHor = new(0.56f, 0.28f, 0.20f);
+				disFogCol = new(0.48f, 0.25f, 0.20f); disFogDen = 0.00120f;
+				disSunCol = new(1.0f, 0.62f, 0.34f); disAmbCol = new(0.58f, 0.42f, 0.42f); disSunE = 0.94f; disAmbE = 0.54f;
 			}
 			else if (hasPlague || hasZombie)
 			{
-				disSkyTop = new(0.14f, 0.19f, 0.15f); disSkyHor = new(0.36f, 0.42f, 0.30f);
-				disFogCol = new(0.30f, 0.35f, 0.26f); disFogDen = 0.00135f;
-				disSunCol = new(0.84f, 0.88f, 0.72f); disSunE = 0.68f; disAmbE = 0.58f;
+				disSkyTop = new(0.22f, 0.26f, 0.22f); disSkyHor = new(0.36f, 0.40f, 0.32f);
+				disFogCol = new(0.34f, 0.38f, 0.30f); disFogDen = 0.00125f;
+				disSunCol = new(0.86f, 0.88f, 0.72f); disAmbCol = new(0.50f, 0.54f, 0.48f); disSunE = 0.70f; disAmbE = 0.58f;
 			}
 
 			tgtSkyTop = tgtSkyTop.Lerp(disSkyTop, severity);
@@ -753,6 +1328,7 @@ public partial class DisasterVfxManager : Node3D
 			tgtFogCol = tgtFogCol.Lerp(disFogCol, severity);
 			tgtFogDen = Mathf.Lerp(tgtFogDen, disFogDen, severity);
 			tgtSunCol = tgtSunCol.Lerp(disSunCol, severity);
+			tgtAmbCol = tgtAmbCol.Lerp(disAmbCol, severity);
 			tgtSunE = Mathf.Lerp(tgtSunE, disSunE, severity);
 			tgtAmbE = Mathf.Lerp(tgtAmbE, disAmbE, severity);
 		}
@@ -763,29 +1339,37 @@ public partial class DisasterVfxManager : Node3D
 		_curFogColor = _curFogColor.Lerp(tgtFogCol, k);
 		_curFogDensity = Mathf.Lerp(_curFogDensity, tgtFogDen, k);
 		_curSunColor = _curSunColor.Lerp(tgtSunCol, k);
+		_curAmbientColor = _curAmbientColor.Lerp(tgtAmbCol, k);
 		_curSunEnergy = Mathf.Lerp(_curSunEnergy, tgtSunE, k);
 		_curAmbientEnergy = Mathf.Lerp(_curAmbientEnergy, tgtAmbE, k);
 
-		// 闪电劈落瞬间给全城加短暂白蓝强闪感
+		// 闪电劈落瞬间给全城加短暂白蓝强闪感；V2-A 统一使用纯色无缝摄影棚背景（彻底消除天空盒地平线）
 		float flash = _lightningFlashBoost;
+		Color studioCol = _curFogColor.Lerp(new Color(0.85f, 0.92f, 1.0f), flash * 0.40f);
 		if (_worldEnv?.Environment is Godot.Environment env)
 		{
+			env.BackgroundMode = Godot.Environment.BGMode.Color;
+			env.BackgroundColor = studioCol;
 			env.FogEnabled = true;
-			env.FogLightColor = _curFogColor.Lerp(new Color(0.85f, 0.92f, 1.0f), flash * 0.45f);
+			env.FogLightColor = studioCol;
 			env.FogDensity = _curFogDensity;
+			env.AmbientLightColor = _curAmbientColor;
 			env.AmbientLightEnergy = _curAmbientEnergy + flash * 0.65f;
-			if (env.Sky?.SkyMaterial is ProceduralSkyMaterial sky)
-			{
-				sky.SkyTopColor = _curSkyTop.Lerp(new Color(0.65f, 0.78f, 1.0f), flash * 0.35f);
-				sky.SkyHorizonColor = _curSkyHorizon.Lerp(new Color(0.85f, 0.92f, 1.0f), flash * 0.45f);
-				sky.GroundHorizonColor = _curFogColor;
-			}
 		}
+		_onStudioStateUpdated?.Invoke(studioCol, severity);
 
 		if (_sunLight != null)
 		{
 			_sunLight.LightColor = _curSunColor.Lerp(new Color(0.85f, 0.94f, 1.0f), flash * 0.5f);
 			_sunLight.LightEnergy = _curSunEnergy + flash * 1.1f;
+
+			// 实时同步太阳方向与光色给受光立体浓烟 Shader（迎光面暖亮 / 背光面炭黑）
+			if (_smokeShaderMat != null)
+			{
+				Vector3 toSun = _sunLight.GlobalTransform.Basis.Z.Normalized();
+				_smokeShaderMat.SetShaderParameter("u_sun_dir", toSun);
+				_smokeShaderMat.SetShaderParameter("u_sun_color", _sunLight.LightColor);
+			}
 		}
 	}
 
@@ -897,6 +1481,160 @@ public partial class DisasterVfxManager : Node3D
 						Age = 0f,
 						Duration = 1.9f
 					});
+				}
+			}
+		}
+
+		// B.5 沙尘暴推进沙墙、暴风雪贴地白毛风带与海啸奔涌巨浪水墙（零改 Shader，复用羽化体积云与星火彩屑池！）
+		bool showWeatherHero = engine.RemainingCountdownHours <= 5.0f && engine.EndState != SimulationEndState.DisasterAvertedVictory;
+		if (showWeatherHero)
+		{
+			bool anySand = false, anyBlizzard = false, anyTsunami = false;
+			for (int dIdx = 0; dIdx < engine.Disasters.Count; dIdx++)
+			{
+				var d = engine.Disasters[dIdx];
+				string dName = d.Name;
+				if (IsSandstormDisasterName(dName)) anySand = true;
+				if (IsBlizzardDisasterName(dName) || (d is ProceduralDisasterModule pmB && pmB.Profile.ThermalExtreme >= 0.45f && pmB.Profile.FireHeat < 0.35f))
+					anyBlizzard = true;
+				if (IsTsunamiDisasterName(dName)) anyTsunami = true;
+			}
+
+			float heroPower = engine.RemainingCountdownHours <= 0f
+				? 1.0f
+				: Math.Clamp((5.0f - engine.RemainingCountdownHours) / 5.0f * 0.55f, 0.12f, 0.55f);
+
+			float mapHalf = layout.HalfSize;
+
+			// 1) 沙尘暴：沿真实风向横扫推进两排高 45~90m 的土黄/赤褐厚重沙墙云团
+			if (anySand)
+			{
+				float wdX = MathF.Abs(grid.WindDirX) + MathF.Abs(grid.WindDirZ) > 0.1f ? grid.WindDirX : -0.92f;
+				float wdZ = MathF.Abs(grid.WindDirX) + MathF.Abs(grid.WindDirZ) > 0.1f ? grid.WindDirZ : -0.38f;
+				float perpX = -wdZ, perpZ = wdX;
+
+				for (int wave = 0; wave < 2; wave++)
+				{
+					float travel = ((_clock * (22f + wave * 6f) + wave * mapHalf * 0.85f) % (mapHalf * 2.15f)) - mapHalf * 1.05f;
+					for (int k = -9; k <= 9 && cloudIdx < cloudMm.InstanceCount; k++)
+					{
+						float spread = k * (mapHalf * 0.115f);
+						float wx = wdX * travel + perpX * spread;
+						float wz = layout.UrbanCenterZ + wdZ * travel + perpZ * spread;
+						float gy = layout.SampleTerrainHeight(wx, wz);
+						float hSeed = MathF.Abs(MathF.Sin(k * 12.7f + wave * 3.1f));
+						float wRad = 52f + hSeed * 36f;
+						float hRad = (42f + hSeed * 46f) * (0.65f + 0.35f * heroPower);
+						var col = new Color(0.76f, 0.56f, 0.29f).Lerp(new Color(0.58f, 0.38f, 0.19f), hSeed);
+
+						var basis = Basis.FromEuler(new Vector3(0f, _clock * 0.18f + k * 0.6f, 0f)).Scaled(new Vector3(wRad, hRad, wRad * 0.72f));
+						cloudMm.SetInstanceTransform(cloudIdx, new Transform3D(basis, new Vector3(wx, gy + hRad * 0.44f, wz)));
+						cloudMm.SetInstanceColor(cloudIdx, col);
+						cloudMm.SetInstanceCustomData(cloudIdx++, new Color(k * 5.1f + wave * 19f, 0.9f, 0.05f, (0.34f + 0.26f * heroPower)));
+					}
+				}
+
+				if (spawnFireEmbers && _debris.Count < 280)
+				{
+					for (int s = 0; s < 3; s++)
+					{
+						float rx = (float)(_vfxRng.NextDouble() * mapHalf * 1.4 - mapHalf * 0.7);
+						float rz = (float)(_vfxRng.NextDouble() * mapHalf * 1.4 - mapHalf * 0.7) + layout.UrbanCenterZ * 0.5f;
+						float rgy = layout.SampleTerrainHeight(rx, rz);
+						_debris.Add(new ActiveDebris
+						{
+							Pos = new Vector3(rx, rgy + 2f + (float)_vfxRng.NextDouble() * 16f, rz),
+							Vel = new Vector3(wdX * 32f, 2f + (float)_vfxRng.NextDouble() * 6f, wdZ * 32f),
+							Rot = Vector3.Zero,
+							AngVel = new Vector3(6f, 8f, 5f),
+							Scale = new Vector3(1.1f, 0.35f, 0.8f),
+							Color = new Color(0.76f, 0.58f, 0.32f),
+							Age = 0f,
+							Duration = 1.6f
+						});
+					}
+				}
+			}
+
+			// 2) 暴风雪：贴地疾掠全城的冰白吹雪白毛风雾带（与斜飞雪片及海湾冻冰联动）
+			if (anyBlizzard)
+			{
+				const int driftCount = 30;
+				for (int b = 0; b < driftCount && cloudIdx < cloudMm.InstanceCount; b++)
+				{
+					float phase = (b * 0.61803f) % 1.0f;
+					float speed = 34f + (b % 4) * 9f;
+					float x = mapHalf - ((_clock * speed + phase * mapHalf * 2.2f) % (mapHalf * 2.2f));
+					float z = -mapHalf * 0.85f + ((b / (float)driftCount) * mapHalf * 1.85f) + MathF.Sin(_clock * 0.9f + b) * 18f;
+					float gy = layout.SampleTerrainHeight(x, z);
+					float sx = 54f + (b % 3) * 20f;
+					float sy = 10f + (b % 2) * 8f;
+					var basis = Basis.FromEuler(new Vector3(0f, -0.35f + _clock * 0.14f, 0f)).Scaled(new Vector3(sx, sy, sx * 0.55f));
+					cloudMm.SetInstanceTransform(cloudIdx, new Transform3D(basis, new Vector3(x, gy + sy * 0.42f, z)));
+					cloudMm.SetInstanceColor(cloudIdx, new Color(0.86f, 0.93f, 1.0f));
+					cloudMm.SetInstanceCustomData(cloudIdx++, new Color(b * 4.3f, 0.95f, 0.12f, 0.24f + 0.24f * heroPower));
+				}
+			}
+
+			// 3) 海啸 / 沿海倒灌：沿东南正弦海岸线奔涌推进的两排巨型弧形涌浪水墙 + 高光白沫浪冠 + 拍岸水花
+			if (anyTsunami)
+			{
+				// 海岸线法线由东南深海 (-0.707, -0.707) 扑向城市西北岸
+				const float invSqrt2 = 0.70710678f;
+				float coastSum = layout.CoastlineBaseSum;
+				float maxAdvance = engine.RemainingCountdownHours <= 0f ? 112f : 42f;
+				for (int wave = 0; wave < 2; wave++)
+				{
+					float cycle = (_clock * 0.26f + wave * 0.5f) % 1.0f;
+					float distFromSea = -92f + cycle * (92f + maxAdvance); // 从深海 -92m 一路扑上沙滩/低洼街区
+					float waveAlpha = MathF.Sin(cycle * MathF.PI) * (0.45f + 0.52f * heroPower);
+					float crestH = (16f + 22f * MathF.Sin(cycle * MathF.PI)) * (0.55f + 0.45f * heroPower);
+					float baseSum = coastSum - distFromSea;
+
+					for (int s = -8; s <= 8 && cloudIdx + 1 < cloudMm.InstanceCount; s++)
+					{
+						float tangent = s * 22f;
+						float cx = baseSum * 0.5f + tangent * invSqrt2;
+						float cz = baseSum * 0.5f - tangent * invSqrt2;
+						if (MathF.Abs(cx) > mapHalf * 1.02f || MathF.Abs(cz) > mapHalf * 1.02f) continue;
+
+						float gy = MathF.Max(-4f, layout.SampleTerrainHeight(cx, cz));
+						float sway = MathF.Sin(_clock * 1.8f + s * 0.9f + wave) * 2.2f;
+
+						// 下层深青蓝涌浪水墙
+						var bodyBasis = Basis.FromEuler(new Vector3(0f, MathF.PI * 0.25f, 0f)).Scaled(new Vector3(28f, crestH, 16f));
+						cloudMm.SetInstanceTransform(cloudIdx, new Transform3D(bodyBasis, new Vector3(cx, gy + crestH * 0.36f, cz)));
+						cloudMm.SetInstanceColor(cloudIdx, new Color(0.08f, 0.36f, 0.52f));
+						cloudMm.SetInstanceCustomData(cloudIdx++, new Color(s * 3.1f + wave * 11f, 1.0f, 0.08f, Math.Clamp(waveAlpha * 0.92f, 0.16f, 0.78f)));
+
+						// 顶缘纯白翻滚浪花泡沫冠
+						var foamBasis = Basis.FromEuler(new Vector3(0f, MathF.PI * 0.25f + _clock * 0.3f, 0f)).Scaled(new Vector3(26f, crestH * 0.42f, 13f));
+						cloudMm.SetInstanceTransform(cloudIdx, new Transform3D(foamBasis, new Vector3(cx - invSqrt2 * 4f, gy + crestH * 0.74f + sway * 0.3f, cz - invSqrt2 * 4f)));
+						cloudMm.SetInstanceColor(cloudIdx, new Color(0.88f, 0.96f, 1.0f));
+						cloudMm.SetInstanceCustomData(cloudIdx++, new Color(s * 7.3f + wave * 23f, 1.2f, 0.22f, Math.Clamp(waveAlpha, 0.20f, 0.85f)));
+					}
+
+					// 浪峰逼近岸线时迸射晶亮海沫水珠与白沫碎片
+					if (cycle > 0.38f && spawnFireEmbers && _sparks.Count < 740)
+					{
+						for (int sp = 0; sp < 5; sp++)
+						{
+							float tangent = (float)(_vfxRng.NextDouble() * 240 - 120);
+							float px = baseSum * 0.5f + tangent * invSqrt2;
+							float pz = baseSum * 0.5f - tangent * invSqrt2;
+							if (MathF.Abs(px) > mapHalf || MathF.Abs(pz) > mapHalf) continue;
+							float pgy = MathF.Max(0f, layout.SampleTerrainHeight(px, pz));
+							_sparks.Add(new ActiveSpark
+							{
+								Pos = new Vector3(px, pgy + crestH * 0.55f, pz),
+								Vel = new Vector3(-invSqrt2 * (8f + (float)_vfxRng.NextDouble() * 14f), 8f + (float)_vfxRng.NextDouble() * 12f, -invSqrt2 * (8f + (float)_vfxRng.NextDouble() * 14f)),
+								Age = 0f,
+								Duration = 1.1f + (float)_vfxRng.NextDouble() * 0.7f,
+								Scale = 0.85f + (float)_vfxRng.NextDouble() * 0.55f,
+								IsPlasma = true
+							});
+						}
+					}
 				}
 			}
 		}
@@ -1305,12 +2043,12 @@ public partial class DisasterVfxManager : Node3D
 	}
 
 	/// <summary>
-	/// 3D 空间动态天气降水（暴风雪白毛风 / 酸雨暴雨丝 / 火山灰 / 孢子微粒），并按空间覆盖场自然显隐！
+	/// 3D 空间动态天气降水（沙尘暴狂沙 / 暴风雪白毛风 / 海啸风暴暴雨 / 火山灰 / 孢子微粒），并按空间覆盖场自然显隐！
 	/// </summary>
 	private void UpdateWeatherPrecipitation(SimulationEngine engine, float deltaSec)
 	{
 		var mm = _precipMmi.Multimesh;
-		if (engine.RemainingCountdownHours > 2.5f || engine.EndState == SimulationEndState.DisasterAvertedVictory)
+		if (engine.RemainingCountdownHours > 6.0f || engine.EndState == SimulationEndState.DisasterAvertedVictory)
 		{
 			mm.VisibleInstanceCount = 0;
 			return;
@@ -1323,11 +2061,32 @@ public partial class DisasterVfxManager : Node3D
 		for (int i = 0; i < engine.Disasters.Count; i++)
 		{
 			var d = engine.Disasters[i];
+			if (IsSandstormDisasterName(d.Name))
+			{
+				mode = WeatherPrecipMode.Sandstorm;
+				precipCol = new Color(0.86f, 0.66f, 0.36f);
+				if (d is ProceduralDisasterModule pmS) procMod = pmS;
+				break;
+			}
+			if (IsBlizzardDisasterName(d.Name))
+			{
+				mode = WeatherPrecipMode.BlizzardSnow;
+				precipCol = new Color(0.93f, 0.97f, 1.0f);
+				if (d is ProceduralDisasterModule pmBl) procMod = pmBl;
+				break;
+			}
+			if (IsTsunamiDisasterName(d.Name))
+			{
+				mode = WeatherPrecipMode.AcidOrHeavyRain;
+				precipCol = new Color(0.76f, 0.88f, 0.96f);
+				if (d is ProceduralDisasterModule pmTs) procMod = pmTs;
+				break;
+			}
 			if (d is ProceduralDisasterModule pm)
 			{
 				procMod = pm;
 				var pr = pm.Profile;
-				if (pr.ThermalExtreme >= 0.55f && pr.FireHeat < 0.35f)
+				if (pr.ThermalExtreme >= 0.45f && pr.FireHeat < 0.35f)
 				{
 					mode = WeatherPrecipMode.BlizzardSnow;
 					precipCol = new Color(0.92f, 0.96f, 1.0f);
@@ -1372,7 +2131,7 @@ public partial class DisasterVfxManager : Node3D
 
 		float ramp = engine.RemainingCountdownHours <= 0f
 			? 1.0f
-			: Math.Clamp((2.5f - engine.RemainingCountdownHours) / 2.5f * 0.45f, 0f, 0.45f);
+			: Math.Clamp((6.0f - engine.RemainingCountdownHours) / 6.0f * 0.52f, 0.08f, 0.52f);
 
 		Vector3 anchor = _camera != null ? _camera.FocusTarget : Vector3.Zero;
 		float span = _camera != null ? Math.Clamp(_camera.Distance * 0.72f, 85f, 220f) : 140f;
@@ -1381,8 +2140,9 @@ public partial class DisasterVfxManager : Node3D
 
 		Vector3 fallVel = mode switch
 		{
-			WeatherPrecipMode.BlizzardSnow    => new Vector3(-28f, -15f, -12f),
-			WeatherPrecipMode.AcidOrHeavyRain => new Vector3(-12f, -72f, -5f),
+			WeatherPrecipMode.Sandstorm       => new Vector3(-46f, -6.5f, -18f),
+			WeatherPrecipMode.BlizzardSnow    => new Vector3(-32f, -16f, -14f),
+			WeatherPrecipMode.AcidOrHeavyRain => new Vector3(-14f, -72f, -6f),
 			WeatherPrecipMode.VolcanicAsh     => new Vector3(-9f, -5.5f, -4f),
 			_                                 => new Vector3(-4.5f, -2.0f, 3.2f)
 		};
@@ -1399,8 +2159,8 @@ public partial class DisasterVfxManager : Node3D
 		for (int i = 0; i < activeBudget && idx < mm.InstanceCount; i++)
 		{
 			ref var p = ref _precipPool[i];
-			Vector3 turb = mode is WeatherPrecipMode.BlizzardSnow or WeatherPrecipMode.VolcanicAsh or WeatherPrecipMode.SporesOrNano
-				? new Vector3(MathF.Sin(_clock * 2.1f + p.Phase) * 6.5f, 0f, MathF.Cos(_clock * 1.7f + p.Phase) * 6.5f)
+			Vector3 turb = mode is WeatherPrecipMode.Sandstorm or WeatherPrecipMode.BlizzardSnow or WeatherPrecipMode.VolcanicAsh or WeatherPrecipMode.SporesOrNano
+				? new Vector3(MathF.Sin(_clock * (mode == WeatherPrecipMode.Sandstorm ? 3.6f : 2.1f) + p.Phase) * (mode == WeatherPrecipMode.Sandstorm ? 11.0f : 6.5f), 0f, MathF.Cos(_clock * 1.7f + p.Phase) * 6.5f)
 				: Vector3.Zero;
 
 			p.Offset += (fallVel * p.SpeedMul + turb) * deltaSec;
@@ -1428,7 +2188,8 @@ public partial class DisasterVfxManager : Node3D
 			Basis basis = mode switch
 			{
 				WeatherPrecipMode.AcidOrHeavyRain => rainAlign.Scaled(new Vector3(0.45f * p.SizeMul, 6.2f * p.SizeMul, 0.45f * p.SizeMul)),
-				WeatherPrecipMode.BlizzardSnow    => rainAlign.Scaled(new Vector3(1.55f * p.SizeMul, 2.4f * p.SizeMul, 1.55f * p.SizeMul)),
+				WeatherPrecipMode.Sandstorm       => rainAlign.Scaled(new Vector3(0.95f * p.SizeMul, 7.6f * p.SizeMul, 0.95f * p.SizeMul)),
+				WeatherPrecipMode.BlizzardSnow    => rainAlign.Scaled(new Vector3(1.85f * p.SizeMul, 2.8f * p.SizeMul, 1.85f * p.SizeMul)),
 				WeatherPrecipMode.VolcanicAsh     => Basis.FromEuler(new Vector3(_clock + p.Phase, _clock * 1.4f, p.Phase)).Scaled(new Vector3(1.4f * p.SizeMul, 0.45f * p.SizeMul, 1.4f * p.SizeMul)),
 				_                                 => Basis.FromEuler(new Vector3(0f, _clock + p.Phase, 0f)).Scaled(new Vector3(1.25f * p.SizeMul, 1.25f * p.SizeMul, 1.25f * p.SizeMul))
 			};

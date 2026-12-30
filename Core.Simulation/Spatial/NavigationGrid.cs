@@ -141,6 +141,18 @@ public sealed class NavigationGrid
                 }
             }
         }
+
+        // 5. V2 东南深水海湾硬障碍阻挡：严禁平民走入深水区（浅滩仍允许紧急涉水避险）
+        for (int gz = 0; gz < r; gz++)
+        {
+            float wz = -HalfSize + (gz + 0.5f) * CellSize;
+            for (int gx = 0; gx < r; gx++)
+            {
+                float wx = -HalfSize + (gx + 0.5f) * CellSize;
+                if (layout.IsInDeepWater(wx, wz))
+                    BaseCost[gz * r + gx] = CostBlocked;
+            }
+        }
     }
 
     public int ToCellIndex(float worldX, float worldZ)

@@ -1,8 +1,11 @@
 shader_type spatial;
 render_mode blend_mix, depth_draw_never, cull_back, unshaded;
 
-// 翻滚升腾火灾/爆炸浓烟 Shader：噪声凹凸团块 + 柔和边缘菲涅尔衰减 + 底部烈火暗红映照
+// 翻滚升腾火灾/爆炸浓烟 Shader（V1 升级：加入太阳光方向受光暖亮面 + 背光炭黑阴影面层次分界）
 // INSTANCE_CUSTOM: x=随机相位, y=底部火光映照强度(0..1), z=深黑程度(0=灰烟, 1=爆炸黑烟), w=透明度(0..1)
+
+uniform vec3 u_sun_dir = vec3(0.55, 0.50, 0.67);
+uniform vec3 u_sun_color : source_color = vec3(1.0, 0.90, 0.72);
 
 varying vec4 v_custom;
 varying vec3 v_local_pos;
@@ -51,20 +54,26 @@ void fragment() {
 	float alpha_mul = clamp(v_custom.w, 0.0, 1.0);
 
 	float n = noise2d(v_local_pos.xz * 2.0 + vec2(v_local_pos.y * 1.5 - TIME * 0.8, seed));
-	float ndv = abs(dot(normalize(v_normal_w), normalize(v_view_dir)));
+	vec3 nrm = normalize(v_normal_w);
+	float ndv = abs(dot(nrm, normalize(v_view_dir)));
 
 	// 中心厚重、轮廓柔和虚化，消除硬边灰球观感
-	float soft_edge = smoothstep(0.18, 0.78, ndv + (n - 0.5) * 0.28);
+	float soft_edge = smoothstep(0.16, 0.78, ndv + (n - 0.5) * 0.30);
 
-	vec3 base_gray = mix(vec3(0.24, 0.26, 0.30), vec3(0.07, 0.07, 0.09), darkness);
-	// 顶部受日光微微提亮，底部受下方大火反射暗红火光
-	float top_lit = smoothstep(-0.3, 0.7, v_normal_w.y);
-	vec3 smoke_col = base_gray * (0.68 + top_lit * 0.55 + n * 0.22);
+	// 方向光受光立体分界：迎光侧受斜阳染暖亮，背光侧压入冷炭黑阴影
+	float sun_ndl = smoothstep(-0.28, 0.68, dot(nrm, normalize(u_sun_dir)) + (n - 0.5) * 0.32);
+	float top_lit = smoothstep(-0.35, 0.75, nrm.y);
 
-	float bottom_glow = smoothstep(0.35, -0.75, v_normal_w.y) * fire_bounce;
-	smoke_col += vec3(0.95, 0.28, 0.04) * bottom_glow * 0.85;
+	vec3 shadow_col = mix(vec3(0.16, 0.17, 0.21), vec3(0.05, 0.05, 0.07), darkness);
+	vec3 lit_col = mix(vec3(0.56, 0.54, 0.50), vec3(0.26, 0.23, 0.21), darkness) * u_sun_color;
+	vec3 smoke_col = mix(shadow_col, lit_col, sun_ndl * 0.78 + top_lit * 0.22);
+	smoke_col *= (0.86 + n * 0.28);
 
-	float final_alpha = clamp(soft_edge * alpha_mul * 0.78, 0.0, 0.82);
+	// 底部受下方烈焰/火核强烈反照暖橙红光
+	float bottom_glow = smoothstep(0.35, -0.75, nrm.y) * fire_bounce;
+	smoke_col += vec3(1.15, 0.34, 0.05) * bottom_glow * 0.90;
+
+	float final_alpha = clamp(soft_edge * alpha_mul * 0.84, 0.0, 0.88);
 	if (final_alpha < 0.03) discard;
 
 	ALBEDO = smoke_col;

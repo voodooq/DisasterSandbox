@@ -13,6 +13,17 @@ public sealed class AlienInvasionModule : IDisasterModule
 {
     public string Name => "外星人入侵";
     public bool IsActive { get; private set; }
+    public float HazardIntensityScale { get; set; } = 1.0f;
+    public float EstimatedCoveragePercent => _boostedCoveragePercent;
+    public float SeverityWeightSum => 1.8f * _intensityBoostMultiplier;
+    private float _boostedCoveragePercent = 62f;
+    private float _intensityBoostMultiplier = 1.0f;
+
+    public void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier)
+    {
+        _boostedCoveragePercent = Math.Clamp(coveragePercent, 50f, 96f);
+        _intensityBoostMultiplier = Math.Clamp(intensityMultiplier, 1.0f, 1.75f);
+    }
 
     private bool _engineerAlerted;
     private bool _mothershipRevealed;
@@ -104,9 +115,10 @@ public sealed class AlienInvasionModule : IDisasterModule
         }
 
         // 2. 随机周期发射轨道光束：1 束锁定全图最热聚集点，1 束带随机扫描扰动防止单点死刷
+        float alienScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier;
         _strikeCooldownSec -= dtSec;
         if (_strikeCooldownSec > 0f) return;
-        _strikeCooldownSec = 8.5f + (float)rng.NextDouble() * 4.5f;
+        _strikeCooldownSec = (8.5f + (float)rng.NextDouble() * 4.5f) / MathF.Max(0.50f, alienScale);
 
         int top1 = -1, top2 = -1;
         float max1 = 3.5f, max2 = 3.5f;
@@ -154,7 +166,7 @@ public sealed class AlienInvasionModule : IDisasterModule
             if (d2 <= blastR2)
             {
                 // 取消安全区低伤特权，依靠自建地下防空洞、掩体固守或自制防爆/隔热护盾有效减伤
-                float dmg = n.CurrentAction == ActionType.FortifyShelter ? 0.50f : 0.88f;
+                float dmg = (n.CurrentAction == ActionType.FortifyShelter ? 0.50f : 0.88f) * Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier;
                 if (n.ActiveShelterBlastMitigation > 0.05f)
                     dmg *= MathF.Max(0.16f, 1f - n.ActiveShelterBlastMitigation);
                 float shield = n.ActiveBlastShield;

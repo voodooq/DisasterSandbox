@@ -82,19 +82,32 @@ public sealed class CrisisResolutionFixesTests
         var plan = BuildThreeStepNanoPlan();
         engine.InstallCrisisPlan(plan);
 
-        // 1. 第 1 步未破时，GetEvaluableSteps 同时开放第 1、2 步（不锁死第 2 步）
+        // 1. 严格步骤顺序锁：第 1 步未达 80% 前仅开放第 1 步，禁止跳步抢跑第 2/3 步
+        var lockedEval = plan.GetEvaluableSteps();
+        Assert.Contains(lockedEval, s => s.StepIndex == 1);
+        Assert.DoesNotContain(lockedEval, s => s.StepIndex == 2);
+        Assert.DoesNotContain(lockedEval, s => s.StepIndex == 3);
+
+        // 第 1 步推进至 80% 后，解锁第 2 步协同推进（第 3 步仍需前序全破才开放）
+        plan.Steps[0].ProgressPercent = 80;
         var evalSteps = plan.GetEvaluableSteps();
         Assert.Contains(evalSteps, s => s.StepIndex == 1);
         Assert.Contains(evalSteps, s => s.StepIndex == 2);
         Assert.DoesNotContain(evalSteps, s => s.StepIndex == 3);
 
-        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索接力攻克第 2 步（单次受物理上限 35% 封顶 + 2.2h 硬核验冷却 + 实体工具与跨人协作门槛！）
+        // 2. 退伍工兵（非写死的“电网工程师”）依据 0.3MHz 线索接力攻克第 2 步
         var actor = new NPCAgent { Id = engine.Agents[0].Id, Name = "朱思远", Occupation = "退伍工兵", EquippedTool = new CraftedTool { Name = "频谱干扰器", MobilityUtility = 0.7f } };
         var partner = new NPCAgent { Id = engine.Agents[1].Id, Name = "林梅", Occupation = "社区电工" };
         var verifier = new NPCAgent { Id = engine.Agents[2].Id, Name = "陈工", Occupation = "通信维修工" };
         engine.Agents[0].EquippedTool = actor.EquippedTool;
+        engine.Agents[0].X = actor.X; engine.Agents[0].Z = actor.Z;
         actor.KnownClues.Add("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
         actor.KnownClues.Add("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
+
+        // 公开前序线索满足 >40% 线索门槛
+        plan.TryAddPublicClue("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
+        plan.TryAddPublicClue("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
+        plan.TryAddPublicClue("城郊废弃信号塔铁门焊死且留有高频灼蚀痕迹");
 
         var detEval = LLMScheduler.EvaluateCrisisAttemptDeterministically(
             evalSteps,
@@ -105,23 +118,38 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(2, detEval.MatchedStepIndex);
         Assert.True(detEval.Advanced);
 
-        // 第 1 次接力：受单次物理上限（Ⅰ级 35%）封顶，不能 1 句话瞬秒 100%
+        // 第 1 次接力：受单次物理上限（Ⅰ级 24%）封顶，不能 1~2 句话瞬秒 100%
         engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz电子干扰阻断装置", detEval);
-        Assert.Equal(35, plan.Steps[1].ProgressPercent);
+        Assert.Equal(24, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
-        Assert.Equal(0, plan.Steps[0].ProgressPercent); // 未错误累加到第 1 步
+        Assert.Equal(80, plan.Steps[0].ProgressPercent); // 未错误累加到第 1 步
 
-        // 推进 2.5h 物理验证落地 -> 第 2 位同伴接力推至 70%
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        // 同伴站在 28m 内协同实操（禁隔空借用装备）-> 第 2 位同伴接力推至 48%
+        partner.X = actor.X + 5f; partner.Z = actor.Z + 5f;
+        verifier.X = actor.X + 8f; verifier.Z = actor.Z + 4f;
+        verifier.EquippedTool = new CraftedTool { Name = "频谱校验仪", BlastShielding = 0.6f };
+        engine.Agents[1].X = partner.X; engine.Agents[1].Z = partner.Z;
+        engine.Agents[2].X = verifier.X; engine.Agents[2].Z = verifier.Z;
+        engine.Agents[2].EquippedTool = verifier.EquippedTool;
+
         engine.ApplyCrisisAttemptEvaluation(
             partner,
             "联合测试0.3MHz电子干扰发射参数",
             new CrisisEvaluationResult(true, true, 100, "参数验证有效", null, MatchedStepIndex: 2));
-        Assert.Equal(70, plan.Steps[1].ProgressPercent);
+        Assert.Equal(48, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
 
-        // 再推进 2.5h -> 第 3 位同伴收口推至 100% 攻克第 2 步
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        // 第 3 次、第 4 次、第 5 次跨人现场接力推满 100% 攻克第 2 步
+        engine.ApplyCrisisAttemptEvaluation(
+            verifier,
+            "完成0.3MHz电子干扰发射实测",
+            new CrisisEvaluationResult(true, true, 100, "实测有效", null, MatchedStepIndex: 2));
+        Assert.Equal(72, plan.Steps[1].ProgressPercent);
+        engine.ApplyCrisisAttemptEvaluation(
+            actor,
+            "复测调谐干扰功率",
+            new CrisisEvaluationResult(true, true, 100, "功率达标", null, MatchedStepIndex: 2));
+        Assert.Equal(96, plan.Steps[1].ProgressPercent);
         engine.ApplyCrisisAttemptEvaluation(
             verifier,
             "完成0.3MHz电子干扰阻断装置终验",
@@ -133,21 +161,15 @@ public sealed class CrisisResolutionFixesTests
         // 第 3 步为汇总最终落地执行步骤，物理上需等第 1、2 步均查明后才开放，防止未定位源头就提前封堵
         Assert.DoesNotContain(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
 
-        // 3 轮跨人接力（含 >=2.2h 硬核验间隔）补齐第 1 步后，第 3 步立即开放
-        engine.ApplyCrisisAttemptEvaluation(
-            actor,
-            "勘查城郊废弃信号塔灼蚀铁门定位载波发射器",
-            new CrisisEvaluationResult(true, true, 100, "初步定位信号源", null, MatchedStepIndex: 1));
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
-        engine.ApplyCrisisAttemptEvaluation(
-            partner,
-            "复测信号塔地下机房载波强度",
-            new CrisisEvaluationResult(true, true, 100, "复测确认异常源", null, MatchedStepIndex: 1));
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
-        engine.ApplyCrisisAttemptEvaluation(
-            verifier,
-            "核实城郊废弃信号塔地下机房载波坐标",
-            new CrisisEvaluationResult(true, true, 100, "已精准定位信号源", plan.Steps[0].UnlockClueOnComplete, MatchedStepIndex: 1));
+        // 5 轮跨人接力补齐第 1 步后，第 3 步立即开放
+        NPCAgent[] relay = { actor, partner, verifier, actor, partner };
+        for (int r = 0; r < relay.Length; r++)
+        {
+            engine.ApplyCrisisAttemptEvaluation(
+                relay[r],
+                $"协同勘查信号塔载波源头第{r + 1}次验证",
+                new CrisisEvaluationResult(true, true, 100, "定位推进", r == relay.Length - 1 ? plan.Steps[0].UnlockClueOnComplete : null, MatchedStepIndex: 1));
+        }
         Assert.Contains(plan.GetEvaluableSteps(), s => s.StepIndex == 3);
     }
 
@@ -162,56 +184,64 @@ public sealed class CrisisResolutionFixesTests
         var a1 = engine.Agents[0];
         var a2 = engine.Agents[1];
         var a3 = engine.Agents[2];
+        // 满足顺序锁、线索发掘前置门槛与 28m 现场面对面协同
+        plan.Steps[0].ProgressPercent = 100;
+        plan.Steps[0].IsSolved = true;
+        plan.TryAddPublicClue("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
+        plan.TryAddPublicClue("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
+        plan.TryAddPublicClue("城郊废弃信号塔铁门焊死且留有高频灼蚀痕迹");
+        a1.X = 10f; a1.Z = 10f;
+        a2.X = 14f; a2.Z = 10f;
+        a3.X = 18f; a3.Z = 10f;
 
-        // 1. 首次推进第 2 步（RequiresCollaboration=true & RequiresToolOrResearch=true，Ⅰ级单次封顶 35%）
+        // 1. 首次推进第 2 步（RequiresCollaboration=true & RequiresToolOrResearch=true，Ⅰ级单次封顶 24%）
         engine.ApplyCrisisAttemptEvaluation(a1, "拆解0.3MHz载波模块", new CrisisEvaluationResult(true, true, 100, "首轮推进", null, MatchedStepIndex: 2));
-        Assert.Equal(35, plan.Steps[1].ProgressPercent);
+        Assert.Equal(24, plan.Steps[1].ProgressPercent);
 
-        // 2. 同一人短时间（<3.5h）连续自刷同一步 -> 必须被拦截（delta = 0）且反馈说明原因
+        // 2. 同一人连续独自连刷同一步（即使不再有时间冷却）-> 必须被拦截（delta = 0），强制换另一位同伴协作接力！
         engine.ApplyCrisisAttemptEvaluation(a1, "我再自己验证一次载波模块", new CrisisEvaluationResult(true, true, 100, "自刷尝试", null, MatchedStepIndex: 2));
-        Assert.Equal(35, plan.Steps[1].ProgressPercent);
-        Assert.Contains("同一人短时间内不可连续刷满进度", plan.AttemptHistory[0].Feedback);
+        Assert.Equal(24, plan.Steps[1].ProgressPercent);
+        Assert.Contains("不可由同一人连续独自推进", plan.AttemptHistory[0].Feedback);
 
-        // 3. 另一人于 < 2.2h 硬核验冷却期内提交 -> 严格 delta = 0（彻底杜绝 7 人 0.8h 内每人+8% 蚂蚁搬家！）
-        engine.Step(1.0f, simHoursPerSec: 0.4f);
-        engine.ApplyCrisisAttemptEvaluation(a2, "趁热协助测量载波频谱", new CrisisEvaluationResult(true, true, 100, "冷却期协助", null, MatchedStepIndex: 2));
-        Assert.Equal(35, plan.Steps[1].ProgressPercent);
-        Assert.Contains("现场核验尚在进行", plan.AttemptHistory[0].Feedback);
-
-        // 4. 跨越 2.5h 后全城仍无实体工具 -> 第 2 步(RequiresToolOrResearch)理论推演最高止步 60%！
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
-        engine.ApplyCrisisAttemptEvaluation(a2, "口头提出干扰方案但未造实体装置", new CrisisEvaluationResult(true, true, 100, "方向可行", null, MatchedStepIndex: 2));
+        // 3. 已取消步骤时间冷却：换同伴接力无等待，但全城/现场无实体装备时最高止步 60%！
+        engine.ApplyCrisisAttemptEvaluation(a2, "立即接力协助测量载波频谱", new CrisisEvaluationResult(true, true, 100, "同伴接力", null, MatchedStepIndex: 2));
+        Assert.Equal(48, plan.Steps[1].ProgressPercent);
+        engine.ApplyCrisisAttemptEvaluation(a3, "继续理论测算但无实体装备", new CrisisEvaluationResult(true, true, 100, "理论测算", null, MatchedStepIndex: 2));
         Assert.Equal(60, plan.Steps[1].ProgressPercent);
         Assert.Contains("最高止步60%", plan.AttemptHistory[0].Feedback);
 
-        // 5. 50% 以上若裁判评语含“缺乏/尚缺”核心条件 -> 严禁再靠半成品硬堆进度（delta = 0）！
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
+        // 4. 50% 以上若裁判评语含“缺乏/尚缺”核心条件 -> 严禁再靠半成品硬堆进度（delta = 0）！
         a2.EquippedTool = new CraftedTool { Name = "频谱屏蔽器", BlastShielding = 0.7f };
-        engine.ApplyCrisisAttemptEvaluation(a3, "半成品排查", new CrisisEvaluationResult(true, false, 25, "方向正确，但缺乏全城同步阻断机制", null, MatchedStepIndex: 2));
+        a3.EquippedTool = new CraftedTool { Name = "校准仪", BlastShielding = 0.6f };
+        engine.ApplyCrisisAttemptEvaluation(a2, "半成品排查", new CrisisEvaluationResult(true, false, 25, "方向正确，但缺乏全城同步阻断机制", null, MatchedStepIndex: 2));
         Assert.Equal(60, plan.Steps[1].ProgressPercent);
         Assert.Contains("50%以上须补齐所缺环节", plan.AttemptHistory[0].Feedback);
 
-        // 6. 检验协作步骤单人封顶 75% 护栏：把第 2 步重置为仅由 a1 推进至 60% 且已有实体工具并跨越 4.0h 后，a1 独自再推仍只能停在 75%
+        // 5. 检验协作步骤单人封顶 75% 护栏：单人历史不足 2 人仍止步 75%
         plan.Steps[1].ProgressPercent = 60;
         plan.Steps[1].ContributorNpcIds.Clear();
         plan.Steps[1].ContributorNpcIds.Add(a1.Id);
-        plan.Steps[1].LastContributorNpcId = a1.Id;
-        plan.Steps[1].LastProgressSimHour = engine.ElapsedSimHours - 4.0f;
+        plan.Steps[1].LastContributorNpcId = -1;
+        a1.EquippedTool = new CraftedTool { Name = "频谱探测仪", BlastShielding = 0.7f };
 
         engine.ApplyCrisisAttemptEvaluation(a1, "独自尝试组装完0.3MHz干扰器", new CrisisEvaluationResult(true, true, 100, "独自推进", null, MatchedStepIndex: 2));
         Assert.Equal(75, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
-        Assert.Contains("至少2位同伴协作接力验证", plan.AttemptHistory[0].Feedback);
+        Assert.Contains("至少2位不同市民接力验证", plan.AttemptHistory[0].Feedback);
 
-        // 7. 推进 2.5h 后由第 2 位同伴 a3 协同收口 -> 顺利越过 75% 攻克第 2 步！
-        engine.Step(1.0f, simHoursPerSec: 2.5f);
-        engine.ApplyCrisisAttemptEvaluation(a3, "协同接入电源完成0.3MHz干扰器实测", new CrisisEvaluationResult(true, true, 100, "协同攻克", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
+        // 6. 由第 2 位持工具同伴 a3 立即协同接力 -> 越过 75% 并在下一步收口攻克第 2 步！
+        engine.ApplyCrisisAttemptEvaluation(a3, "协同接入电源完成0.3MHz干扰器实测", new CrisisEvaluationResult(true, true, 100, "协同推进", null, MatchedStepIndex: 2));
+        Assert.Equal(99, plan.Steps[1].ProgressPercent);
+        engine.ApplyCrisisAttemptEvaluation(a2, "协同收口定型0.3MHz干扰器", new CrisisEvaluationResult(true, true, 100, "协同攻克", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
         Assert.True(plan.Steps[1].IsSolved);
         Assert.Equal(100, plan.Steps[1].ProgressPercent);
 
-        // 8. 检验 EnsureSpecCompliance 补齐的线索绝不把 SecretMethodSummary 解决方案原文直接剧透出来
+        // 7. 检验 EnsureSpecCompliance 补齐的线索绝不把 SecretMethodSummary 解决方案原文直接剧透出来
         var t2Spec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier2_RegionalCrisis);
-        Assert.Equal(32, t2Spec.SingleAttemptProgressCap);
+        Assert.Equal(4, t2Spec.StepCount);
+        Assert.Equal(22, t2Spec.SingleAttemptProgressCap);
+        Assert.Equal(0f, t2Spec.StepCooldownHours, precision: 2);
+        Assert.Equal(2.2f, t2Spec.FinalDeploymentHours, precision: 2);
         var freshPlan = BuildThreeStepNanoPlan();
         freshPlan.EnsureSpecCompliance(t2Spec, engine.Agents, 4109);
         foreach (var step in freshPlan.Steps)
@@ -219,12 +249,15 @@ public sealed class CrisisResolutionFixesTests
             Assert.DoesNotContain(freshPlan.InitialClues, c => c.ClueText.Contains(step.SecretMethodSummary, StringComparison.Ordinal));
         }
 
-        // 9. 社会分工防碰壁校验：当剩余可评估步处于冷却或卡 60% 等实体工具时，空手非专业市民被拦截避免刷屏碰壁，专业持工具人员放行
+        // 8. 特殊能力者与团队协作分工校验（无时间冷却，仅拦不具备工具/专业或同人连刷）
         var divPlan = BuildThreeStepNanoPlan();
+        foreach (var cl in divPlan.InitialClues)
+            if (!cl.IsNoise) divPlan.TryAddPublicClue(cl.ClueText);
         divPlan.Steps[0].IsSolved = true;
         divPlan.Steps[0].ProgressPercent = 100;
         divPlan.Steps[1].ProgressPercent = 60;
         divPlan.Steps[1].LastProgressSimHour = 1.0f;
+        divPlan.Steps[1].LastContributorNpcId = 99;
 
         var courier = new NPCAgent { Id = 10, Name = "程雅婷", Occupation = "外卖骑手" };
         var specialistWithTool = new NPCAgent
@@ -233,20 +266,17 @@ public sealed class CrisisResolutionFixesTests
             EquippedTool = new CraftedTool { Name = "生化采样监测仪", MedicalProtection = 0.8f }
         };
 
-        // 冷却期内（simHour = 2.0h < 1.0 + 2.2h）：所有人均应等待冷却不重复提交
-        Assert.True(divPlan.ShouldSkipRedundantAttempt(courier, currentSimHour: 2.0f, cityToolCount: 0, qualifiedKolCount: 0, out string coolReason));
-        Assert.Contains("冷却", coolReason);
-        Assert.True(divPlan.ShouldSkipRedundantAttempt(specialistWithTool, currentSimHour: 2.0f, cityToolCount: 1, qualifiedKolCount: 0, out _));
-
-        // 冷却结束后（simHour = 5.0h）但全城 0 工具：空手外卖骑手被挡（等待专业道具），持工具专家放行推进！
-        Assert.True(divPlan.ShouldSkipRedundantAttempt(courier, currentSimHour: 5.0f, cityToolCount: 0, qualifiedKolCount: 0, out string waitToolReason));
+        // 即使刚过 0.1h（无时间冷却）：空手外卖骑手被挡（缺现场装备/专业），持工具专家立即放行推进！
+        Assert.True(divPlan.ShouldSkipRedundantAttempt(courier, currentSimHour: 1.1f, cityToolCount: 0, qualifiedKolCount: 0, out string waitToolReason));
         Assert.Contains("工具", waitToolReason);
-        Assert.False(divPlan.ShouldSkipRedundantAttempt(specialistWithTool, currentSimHour: 5.0f, cityToolCount: 1, qualifiedKolCount: 0, out _));
+        Assert.False(divPlan.ShouldSkipRedundantAttempt(specialistWithTool, currentSimHour: 1.1f, cityToolCount: 1, qualifiedKolCount: 0, out _));
 
-        // 10. 需 KOL 统一领导步骤（最终步/外交步）校验：无达标 KOL 或单打独斗散客严格止步 50%，正式 KOL(>=2追随者)带队方可突破！
+        // 9. 需 KOL 统一领导步骤（最终步/外交步）校验：无达标 KOL 或单打独斗散客严格止步 50%，正式 KOL 带队携现场装备协同攻克！
         var kolCfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 4111, maxKols: 5);
         var kolEngine = new SimulationEngine(kolCfg, new IDisasterModule[] { new FireDisasterModule() });
         var kolPlan = BuildThreeStepNanoPlan();
+        foreach (var cl in kolPlan.InitialClues)
+            if (!cl.IsNoise) kolPlan.TryAddPublicClue(cl.ClueText);
         kolEngine.InstallCrisisPlan(kolPlan);
         kolPlan.Steps[0].IsSolved = true; kolPlan.Steps[0].ProgressPercent = 100;
         kolPlan.Steps[1].IsSolved = true; kolPlan.Steps[1].ProgressPercent = 100;
@@ -254,34 +284,42 @@ public sealed class CrisisResolutionFixesTests
         var loneWolf = kolEngine.Agents[0];
         loneWolf.EquippedTool = new CraftedTool { Name = "干扰发射器", BlastShielding = 0.8f };
         var leader = kolEngine.Agents[1];
+        leader.EquippedTool = new CraftedTool { Name = "总控增幅器", BlastShielding = 0.85f };
         var member = kolEngine.Agents[2];
+        member.X = leader.X + 5f; member.Z = leader.Z + 5f;
 
-        // 全城 0 达标 KOL 时，单干散客推最终步最高止步 50%（先推到 35%，再过冷却推被卡在 50%）
+        // 全城 0 达标 KOL 时，散客互推最终步最高止步 50%（0 等待，但缺乏 KOL 组织领导永远过不了 50%）
         kolEngine.ApplyCrisisAttemptEvaluation(loneWolf, "独自尝试全城同步广播", new CrisisEvaluationResult(true, true, 100, "初探", null, 3));
-        Assert.Equal(35, kolPlan.Steps[2].ProgressPercent);
-        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
+        Assert.Equal(24, kolPlan.Steps[2].ProgressPercent);
         kolEngine.ApplyCrisisAttemptEvaluation(member, "另一散客尝试同步广播", new CrisisEvaluationResult(true, true, 100, "散客续推", null, 3));
+        Assert.Equal(48, kolPlan.Steps[2].ProgressPercent);
+        kolEngine.ApplyCrisisAttemptEvaluation(loneWolf, "再探同步广播", new CrisisEvaluationResult(true, true, 100, "止步50", null, 3));
         Assert.Equal(50, kolPlan.Steps[2].ProgressPercent);
         Assert.Contains("正式KOL", kolPlan.AttemptHistory[0].Feedback);
 
-        // 此时 ShouldSkipRedundantAttempt 拦截无达标 KOL 的继续碰壁
-        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
-        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 0, out string kolWait, kolEngine.Agents));
+        // 此时 ShouldSkipRedundantAttempt 拦截无达标 KOL 的继续碰壁（测非上一位提交者的其他散客）
+        Assert.True(kolPlan.ShouldSkipRedundantAttempt(member, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 0, out string kolWait, kolEngine.Agents));
         Assert.Contains("KOL", kolWait);
 
-        // 一旦全城诞生达标 KOL（率领 >=2 名真实追随者）：单干散客仍被拒之门外，而达标 KOL 本人及其阵营成员可顺利突破 50% 推进至启动部署！
+        // 一旦全城诞生达标 KOL（率领 >=2 名真实追随者）：单干散客仍被拒之门外，而达标 KOL 阵营接力协同攻克第 3 步！
         leader.IsKol = true;
         member.FollowingKolId = leader.Id;
         kolEngine.Agents[3].FollowingKolId = leader.Id;
         leader.FollowerCount = 2;
-        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 1, out _, kolEngine.Agents));
-        Assert.False(kolPlan.ShouldSkipRedundantAttempt(leader, kolEngine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 1, out _, kolEngine.Agents));
+        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 1, out _, kolEngine.Agents));
+        Assert.False(kolPlan.ShouldSkipRedundantAttempt(leader, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 1, out _, kolEngine.Agents));
 
-        kolEngine.ApplyCrisisAttemptEvaluation(leader, "KOL 统一指挥全城阵营同步启动干扰覆盖", new CrisisEvaluationResult(true, true, 100, "领袖统筹大步推进", null, 3));
-        Assert.Equal(85, kolPlan.Steps[2].ProgressPercent);
-        kolEngine.Step(1.0f, simHoursPerSec: 2.5f);
-        kolEngine.ApplyCrisisAttemptEvaluation(member, "阵营成员协同完成最终同步启动", new CrisisEvaluationResult(true, true, 100, "协同启动部署", null, 3));
+        kolEngine.ApplyCrisisAttemptEvaluation(leader, "KOL 统一指挥全城阵营同步启动干扰覆盖", new CrisisEvaluationResult(true, true, 100, "领袖统筹推进", null, 3));
+        Assert.Equal(74, kolPlan.Steps[2].ProgressPercent);
+        kolEngine.ApplyCrisisAttemptEvaluation(member, "阵营成员协同部署中继节点", new CrisisEvaluationResult(true, true, 100, "协同部署", null, 3));
+        Assert.Equal(98, kolPlan.Steps[2].ProgressPercent);
+        kolEngine.ApplyCrisisAttemptEvaluation(leader, "全城阵营完成最终同步封控", new CrisisEvaluationResult(true, true, 100, "全面完成", null, 3));
         Assert.True(kolPlan.FinalDeploymentActive);
+        Assert.Equal(SimulationEndState.Running, kolEngine.EndState);
+        for (int t = 0; t < 80 && !kolEngine.IsCompleted; t++)
+            kolEngine.Step(0.5f, simHoursPerSec: 0.4f);
+        Assert.True(kolPlan.IsFullySolved);
+        Assert.Equal(SimulationEndState.DisasterAvertedVictory, kolEngine.EndState);
     }
 
     [Fact]
@@ -301,26 +339,32 @@ public sealed class CrisisResolutionFixesTests
         var a1 = engine.Agents[1];
         var a2 = engine.Agents[2];
         a0.EquippedTool = new CraftedTool { Name = "应急干扰装置", BlastShielding = 0.7f };
+        a1.EquippedTool = new CraftedTool { Name = "辅助干扰器", BlastShielding = 0.6f };
+        a2.EquippedTool = new CraftedTool { Name = "便携电源", BlastShielding = 0.6f };
         a0.IsKol = true;
         a0.FollowerCount = 3;
         a1.FollowingKolId = a0.Id;
         a2.FollowingKolId = a0.Id;
-        // 每步经 3 轮跨人接力验证（含 >=2.2h 硬核验间隔 + 实体工具与达标 KOL 团队统领）攻克
+        a0.X = 0f; a0.Z = 0f;
+        a1.X = 4f; a1.Z = 0f;
+        a2.X = 8f; a2.Z = 0f;
+        plan.TryAddPublicClue("实验室监测显示噬硅纳米体依赖0.3MHz特定载波频率增殖");
+        plan.TryAddPublicClue("民用电台在0.3MHz附近出现强烈啸叫，电子干扰或许能阻断信号");
+        plan.TryAddPublicClue("城郊废弃信号塔铁门焊死且留有高频灼蚀痕迹");
+        plan.TryAddPublicClue("东区配电站检测到0.3MHz高频谐振波");
+        // 具备现场实体装备与达标 KOL 团队、跨人协作接力推进全部 3 步后，最终步触发真实物理部署倒计时！
+        NPCAgent[] relayTeam = { a0, a1, a2, a0, a1 };
         for (int stepIdx = 1; stepIdx <= 3; stepIdx++)
         {
-            engine.ApplyCrisisAttemptEvaluation(a0, $"推进第{stepIdx}步-1", new CrisisEvaluationResult(true, true, 100, "推进1", null, stepIdx));
-            engine.Step(1.0f, simHoursPerSec: 2.5f);
-            engine.ApplyCrisisAttemptEvaluation(a1, $"推进第{stepIdx}步-2", new CrisisEvaluationResult(true, true, 100, "推进2", null, stepIdx));
-            engine.Step(1.0f, simHoursPerSec: 2.5f);
-            engine.ApplyCrisisAttemptEvaluation(a2, $"收口第{stepIdx}步-3", new CrisisEvaluationResult(true, true, 100, "攻克", null, stepIdx));
-            if (stepIdx < 3) engine.Step(1.0f, simHoursPerSec: 2.5f);
+            for (int r = 0; r < relayTeam.Length; r++)
+                engine.ApplyCrisisAttemptEvaluation(relayTeam[r], $"推进第{stepIdx}步-{r + 1}", new CrisisEvaluationResult(true, true, 100, $"推进{r + 1}", null, stepIdx));
         }
+
         Assert.True(plan.FinalDeploymentActive);
         Assert.Equal(SimulationEndState.Running, engine.EndState);
-
-        // 推进模拟时间完成物理部署倒计时 -> 触发灾前化解大捷
-        for (int i = 0; i < 60 && !engine.IsCompleted; i++)
-            engine.Step(0.5f, simHoursPerSec: 0.25f);
+        // 推进模拟时钟完成最终物理部署倒计时（1.5h）后宣告灾前大捷！
+        for (int tick = 0; tick < 60 && !engine.IsCompleted; tick++)
+            engine.Step(0.5f, simHoursPerSec: 0.4f);
 
         Assert.Equal(SimulationEndState.DisasterAvertedVictory, engine.EndState);
 
@@ -364,51 +408,56 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(CrisisComplexityTier.Tier1_LocalAnomaly, s1.Tier);
         Assert.Equal(3, s1.StepCount);
         Assert.Equal(8, s1.InitialClueCount);
-        Assert.Equal(1.2f, s1.StepCooldownHours, precision: 2);
+        Assert.Equal(0f, s1.StepCooldownHours, precision: 2);
+        Assert.Equal(1.5f, s1.FinalDeploymentHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier2_RegionalCrisis, s2.Tier);
-        Assert.Equal(3, s2.StepCount);
-        Assert.Equal(10, s2.InitialClueCount);
-        Assert.Equal(1.3f, s2.StepCooldownHours, precision: 2);
+        Assert.Equal(4, s2.StepCount);
+        Assert.Equal(12, s2.InitialClueCount);
+        Assert.Equal(0f, s2.StepCooldownHours, precision: 2);
+        Assert.Equal(2.2f, s2.FinalDeploymentHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3.Tier);
         Assert.Equal(CrisisComplexityTier.Tier3_CityExtinction, s3Comp.Tier);
-        Assert.Equal(3, s3.StepCount);
-        Assert.Equal(12, s3.InitialClueCount);
-        Assert.Equal(1.4f, s3.StepCooldownHours, precision: 2);
+        Assert.Equal(5, s3.StepCount);
+        Assert.Equal(15, s3.InitialClueCount);
+        Assert.Equal(0f, s3.StepCooldownHours, precision: 2);
+        Assert.Equal(2.8f, s3.FinalDeploymentHours, precision: 2);
 
         Assert.Equal(CrisisComplexityTier.Tier4_Apocalypse, s4.Tier);
-        Assert.Equal(3, s4.StepCount);
-        Assert.Equal(14, s4.InitialClueCount);
-        Assert.Equal(1.5f, s4.StepCooldownHours, precision: 2);
+        Assert.Equal(6, s4.StepCount);
+        Assert.Equal(18, s4.InitialClueCount);
+        Assert.Equal(0f, s4.StepCooldownHours, precision: 2);
+        Assert.Equal(3.5f, s4.FinalDeploymentHours, precision: 2);
 
-        // 2. 验证 EnsureSpecCompliance 自动对齐 3 步与含噪点线索数
+        // 2. 验证 EnsureSpecCompliance 自动对齐 6 步与 18 条含噪点线索数
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4106, maxKols: 5);
         var engine = new SimulationEngine(cfg, new IDisasterModule[] { t4ModA, t4ModB });
         var plan = CrisisSolutionPlan.CreateRandomizedFallback("灭世双灾", engine.Agents, 4106);
         plan.InitialClues.Add(new InitialCrisisClue("航天总师", "模拟编造的城内不存在职业线索", IsNoise: false));
         plan.EnsureSpecCompliance(s4, engine.Agents, 4106);
-        Assert.Equal(3, plan.Steps.Count);
-        Assert.Equal(14, plan.InitialClues.Count);
-        Assert.True(plan.InitialClues.Count(c => c.IsNoise) >= 3);
+        Assert.Equal(6, plan.Steps.Count);
+        Assert.Equal(18, plan.InitialClues.Count);
+        Assert.True(plan.InitialClues.Count(c => c.IsNoise) >= 4);
         Assert.All(plan.InitialClues, cl =>
             Assert.Contains(engine.Agents, a => a.Occupation.Contains(cl.PreferredOccupationKeyword, StringComparison.Ordinal)));
 
-        // 3. 验证灾爆前攻克了部分步骤（2/3 步）但未完工 -> 灾爆时按比例物理削弱初始灾场（最高 35%）
+        // 3. 验证灾爆前攻克了部分步骤（4/6 步）但未完工 -> 灾爆时按连续综合完成度削弱灾场（最高 55%，最低保留 0.45 原始强度）
         engine.InstallCrisisPlan(plan);
-        plan.Steps[0].IsSolved = true;
-        plan.Steps[0].ProgressPercent = 100;
-        plan.Steps[1].IsSolved = true;
-        plan.Steps[1].ProgressPercent = 100;
+        for (int s = 0; s < 4; s++)
+        {
+            plan.Steps[s].IsSolved = true;
+            plan.Steps[s].ProgressPercent = 100;
+        }
 
         float expectedMit = plan.ComputePreIgniteMitigationRatio();
-        Assert.True(expectedMit >= 0.15f && expectedMit <= 0.35f);
+        Assert.True(expectedMit >= 0.30f && expectedMit <= 0.55f);
 
         while (engine.RemainingCountdownHours > 0f)
             engine.Step(1.0f, simHoursPerSec: 10f);
 
         Assert.True(plan.IsPartialMitigationApplied);
-        Assert.True(plan.AppliedMitigationPercent >= 15f);
+        Assert.True(plan.AppliedMitigationPercent >= 30f);
     }
 
     [Fact]
@@ -488,13 +537,13 @@ public sealed class CrisisResolutionFixesTests
             new CrisisEvaluationResult(false, false, 0, "未命中关键特征", "城郊信号塔存在异常强电磁脉冲", MatchedStepIndex: 1));
         Assert.DoesNotContain(plan.DiscoveredClues, c => c.Contains("异常强电磁脉冲"));
 
-        // 4. 评审真正推进/攻克后的客观物理事实必须正常入池
+        // 4. 评审真正推进/攻克后的客观物理事实必须正常入池（按顺序锁先在已解锁的第 1 步推进）
         string cleanFact = "实测0.3MHz反向电子干扰波可使噬硅纳米体失活";
         Assert.True(CrisisSolutionPlan.IsCleanCrisisClue(cleanFact));
         engine.ApplyCrisisAttemptEvaluation(
             actor,
-            "组装0.3MHz电子干扰装置",
-            new CrisisEvaluationResult(true, true, 100, "突破成功", cleanFact, MatchedStepIndex: 2));
+            "实地勘查信号塔排查0.3MHz载波源头",
+            new CrisisEvaluationResult(true, true, 100, "突破成功", cleanFact, MatchedStepIndex: 1));
         Assert.Contains(cleanFact, plan.DiscoveredClues);
     }
 
@@ -681,6 +730,170 @@ public sealed class CrisisResolutionFixesTests
         {
             if (File.Exists(tmpLineage)) File.Delete(tmpLineage);
         }
+    }
+
+    [Fact]
+    public void CrisisBottleneck_TriggersCitywideMeetingBriefing_StopsBlindRetry_AndUnlocksOnRealCollabWithTools()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4288, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+
+        var plan = new CrisisSolutionPlan
+        {
+            Title = "地壳撕裂阻断行动",
+            DisasterType = "地壳撕裂巨震",
+            DifficultySpec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier2_RegionalCrisis),
+            Steps =
+            {
+                new CrisisStep
+                {
+                    StepIndex = 1,
+                    GoalTitle = "电磁与物理阻尼联合稳固断层",
+                    SecretMethodSummary = "专业人员造出电磁隔离仪与阻尼锚固件现场联合部署",
+                    SuggestedProfessions = "工程师/电网调度员/汽修师傅",
+                    RequiresCollaboration = true,
+                    RequiresToolOrResearch = true,
+                    ProgressPercent = 70
+                },
+                new CrisisStep
+                {
+                    StepIndex = 2,
+                    GoalTitle = "全城KOL统领最终同步稳压封堵",
+                    SecretMethodSummary = "全城统一协同完成最终断层阻断",
+                    SuggestedProfessions = "社区领袖/电网调度员",
+                    RequiresCollaboration = true,
+                    RequiresDiplomacy = true,
+                    ProgressPercent = 0
+                }
+            }
+        };
+        engine.InstallCrisisPlan(plan);
+
+        // 先确保全城有 1 件普通工具（验证旧逻辑仅靠 cityToolCount==0 失效时，新会诊门禁依然能彻底拦住暴力碰壁！）
+        var toolHolder = engine.Agents[0];
+        toolHolder.EquippedTool = new CraftedTool { Name = "普通防尘口罩", MedicalProtection = 0.5f };
+
+        var tester1 = engine.Agents[2];
+        var tester2 = engine.Agents[3];
+        var bystander = engine.Agents[4];
+        bystander.AiDecisionCount = 1; // 模拟已觉醒市民
+
+        // 1. 连续 2 次受挫 → 自动触发全城障碍会诊通报，全城同步知情卡点！
+        var failEval = new CrisisEvaluationResult(false, false, 0, "已有70%进度，缺少重型阻尼锚固件与现场专业协同", null, MatchedStepIndex: 1);
+        engine.ApplyCrisisAttemptEvaluation(tester1, "空口建议阻断断层", failEval);
+        Assert.Equal(1, plan.Steps[0].ConsecutiveFailureCount);
+        Assert.False(plan.Steps[0].BottleneckMeetingAnnounced);
+
+        engine.ApplyCrisisAttemptEvaluation(tester2, "再次空口提议加固", failEval);
+        Assert.Equal(2, plan.Steps[0].ConsecutiveFailureCount);
+        Assert.True(plan.Steps[0].BottleneckMeetingAnnounced);
+        Assert.Contains(engine.RecentWorldEvents, e => e.Text.Contains("全城会诊通报"));
+        Assert.Contains(bystander.Memories, m => m.Summary.Contains("全城会诊通报"));
+
+        // 2. 展板必须如实公开 sharedBottlenecks、stopBlindRetry=true 与 cityKeyAssets，驱动 AI 分析缺口而非暴力盲试
+        var jsonOpts = new System.Text.Json.JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+        string boardJson = System.Text.Json.JsonSerializer.Serialize(
+            plan.BuildNonSpoilerBoardForAi(engine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 0, allAgents: engine.Agents),
+            jsonOpts);
+        Assert.Contains("\"stopBlindRetry\":true", boardJson);
+        Assert.Contains("sharedBottlenecks", boardJson);
+        Assert.Contains("cityKeyAssets", boardJson);
+        Assert.Contains("全城会诊共识", boardJson);
+
+        // 3. 第 3 个单人市民（即便手上有旧工具但独自一人远在城郊、无现场同伴且全城无新装备）企图继续暴力试错 → 必须被严格拦截！
+        var blindRetryNpc = engine.Agents.First(a => a.Id >= 5 && a.EquippedTool == null);
+        blindRetryNpc.EquippedTool = toolHolder.EquippedTool;
+        blindRetryNpc.X = -200f;
+        blindRetryNpc.Z = 200f;
+        bool skipped = plan.ShouldSkipRedundantAttempt(blindRetryNpc, engine.ElapsedSimHours, cityToolCount: 1, qualifiedKolCount: 0, out string skipReason, engine.Agents);
+        Assert.True(skipped, "连续受挫触发全城会诊后，单人无新准备的暴力盲试必须被拦截");
+        Assert.Contains("禁止盲目单试", skipReason);
+
+        // 4. 当专业人员新造出对症实体装备，并与另一位专家/持线索同伴在 28m 内真实面对面汇合 → 立即解除锁定放行精准突破！
+        var specialist = engine.Agents.First(a => CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation) && a.Id != toolHolder.Id);
+        specialist.EquippedTool = new CraftedTool { Name = "重型阻尼锚固件", BlastShielding = 0.85f };
+        specialist.X = toolHolder.X + 8f;
+        specialist.Z = toolHolder.Z + 6f;
+
+        bool skippedAfterCollab = plan.ShouldSkipRedundantAttempt(specialist, engine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 0, out _, engine.Agents);
+        Assert.False(skippedAfterCollab, "造出新对症实体装备并在28m内真实面对面汇合同伴后，应立刻放行团队联合突破");
+    }
+
+    [Fact]
+    public void CrisisPhysicalDifficulty_BlocksRemoteToolBorrowing_AndEnforcesTier3KolAndDualToolRequirements()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 4295, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new IDisasterModule[] { new FireDisasterModule() });
+
+        var plan = new CrisisSolutionPlan
+        {
+            Title = "T-9毒株源头封控",
+            DisasterType = "高烈度复合毒雾",
+            DifficultySpec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier3_CityExtinction),
+            Steps =
+            {
+                new CrisisStep { StepIndex = 1, GoalTitle = "溯源", IsSolved = true, ProgressPercent = 100 },
+                new CrisisStep { StepIndex = 2, GoalTitle = "制备阻断剂", RequiresCollaboration = true, RequiresToolOrResearch = true, ProgressPercent = 55 },
+                new CrisisStep { StepIndex = 3, GoalTitle = "全城封控筑墙", RequiresCollaboration = true, RequiresDiplomacy = true, RequiresToolOrResearch = true, ProgressPercent = 50 }
+            }
+        };
+        engine.InstallCrisisPlan(plan);
+
+        // 1. 禁止隔空远程推进与借用装备：专家 A 手里有解毒阻断仪但在城南 (200, 200)，专家 B 在城北 (-150, -150) 独身空手提交 → 被 40%+ 现场协同硬门禁拦截，进度不涨！
+        var holderFarAway = engine.Agents[0];
+        holderFarAway.X = 200f; holderFarAway.Z = 200f;
+        holderFarAway.EquippedTool = new CraftedTool { Name = "特种解毒阻断仪", MedicalProtection = 0.9f };
+
+        var remoteActor = engine.Agents.First(a => a.Id != holderFarAway.Id && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+        remoteActor.X = -150f; remoteActor.Z = -150f;
+        remoteActor.EquippedTool = null;
+
+        engine.ApplyCrisisAttemptEvaluation(remoteActor, "利用远处同伴的解毒阻断仪中和毒株", new CrisisEvaluationResult(true, true, 100, "方向正确", null, MatchedStepIndex: 2));
+        Assert.Equal(55, plan.Steps[1].ProgressPercent);
+        Assert.Contains("40%以上进入实地协同期", plan.AttemptHistory[0].Feedback);
+
+        // 即使身边 28m 内有普通无装备同伴，仍因现场无实体装备而严格止步 60%（不可隔空借用城南工具）！
+        var bareHelper = engine.Agents.First(a => a.Id != holderFarAway.Id && a.Id != remoteActor.Id);
+        bareHelper.X = remoteActor.X + 5f; bareHelper.Z = remoteActor.Z + 5f;
+        bareHelper.EquippedTool = null;
+        bareHelper.KnownClues.Add("普通现场线索");
+        engine.ApplyCrisisAttemptEvaluation(remoteActor, "与身旁无装备同伴远程借用城南阻断仪", new CrisisEvaluationResult(true, true, 100, "方向正确", null, MatchedStepIndex: 2));
+        Assert.Equal(60, plan.Steps[1].ProgressPercent);
+        Assert.Contains("不可隔空空喊借用工具", plan.AttemptHistory[0].Feedback);
+
+        // 一旦 remoteActor 真开车/走到 holderFarAway 身边 10m 内面对面汇合 → 立即突破 60%（Ⅲ级单次 +20% → 75%/80%）！
+        var peer2 = engine.Agents.First(a => a.Id != holderFarAway.Id && a.Id != remoteActor.Id && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+        peer2.X = holderFarAway.X + 8f; peer2.Z = holderFarAway.Z + 6f;
+        engine.ApplyCrisisAttemptEvaluation(peer2, "现场面对面协同操作解毒阻断仪", new CrisisEvaluationResult(true, true, 100, "现场操作有效", null, MatchedStepIndex: 2));
+        Assert.True(plan.Steps[1].ProgressPercent > 60, "28m内面对面汇合持装备专家后应突破60%实操线");
+
+        // 2. Ⅲ 级灭城危局最终第 3 步：须 KOL 率领 >= 4 名追随者且团队汇聚 >= 2 件实体装备！
+        plan.Steps[1].IsSolved = true;
+        plan.Steps[1].ProgressPercent = 100;
+
+        var kol = engine.Agents[5];
+        kol.IsKol = true;
+        kol.FollowerCount = 2; // 仅 2 名追随者不足以统领 Ⅲ 级灭城封控（需 >= 4）
+        kol.EquippedTool = new CraftedTool { Name = "冷库封控阀", BlastShielding = 0.8f };
+        engine.ApplyCrisisAttemptEvaluation(kol, "率2人小队封控全城", new CrisisEvaluationResult(true, true, 100, "推进", null, MatchedStepIndex: 3));
+        Assert.Equal(50, plan.Steps[2].ProgressPercent);
+        Assert.Contains("至少4名追随者", plan.AttemptHistory[0].Feedback);
+
+        // 追随者涨至 4 人，但团队仍只有 1 件工具 → 最高止步 60%！
+        kol.FollowerCount = 4;
+        var fol1 = engine.Agents[6]; fol1.FollowingKolId = kol.Id;
+        engine.ApplyCrisisAttemptEvaluation(kol, "率4人阵营携单件装备封控", new CrisisEvaluationResult(true, true, 100, "推进", null, MatchedStepIndex: 3));
+        Assert.Equal(60, plan.Steps[2].ProgressPercent);
+        Assert.Contains("至少2件实体装备", plan.AttemptHistory[0].Feedback);
+
+        // 阵营成员再造出第 2 件实体装备且现场协同 → 顺利越过 60%！
+        fol1.EquippedTool = new CraftedTool { Name = "全城消毒喷淋网", MedicalProtection = 0.85f };
+        fol1.X = kol.X + 6f; fol1.Z = kol.Z + 6f;
+        engine.ApplyCrisisAttemptEvaluation(fol1, "双装备协同封控冷库与全城防线", new CrisisEvaluationResult(true, true, 100, "协同推进", null, MatchedStepIndex: 3));
+        Assert.True(plan.Steps[2].ProgressPercent > 60);
     }
 
     private sealed class CaptureUserPromptHandler : HttpMessageHandler

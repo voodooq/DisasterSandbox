@@ -113,6 +113,16 @@ public sealed class TriggerGate
     /// 尝试按优先级与限流策略提取一批（最多 4~6 名）NPC 供异步 LLM 网关发送
     /// </summary>
     public bool TryDequeueBatch(double nowSec, List<TriggerRequest> outputBatch)
+        => TryDequeueBatch(nowSec, outputBatch, fairScoreProvider: null);
+
+    /// <summary>
+    /// 支持动态公平性评分的出队接口：P0 玩家点击永远置顶，其余请求按 fairScoreProvider 降序竞争，
+    /// 彻底避免静态 P1 优先级长期饿死 P2/低思考次数市民。
+    /// </summary>
+    public bool TryDequeueBatch(
+        double nowSec,
+        List<TriggerRequest> outputBatch,
+        Func<TriggerRequest, double>? fairScoreProvider)
     {
         outputBatch.Clear();
 
@@ -149,11 +159,31 @@ public sealed class TriggerGate
 
             // 排序挑选最高优先级的最多 MaxBatchSize 条请求
             var sorted = new List<TriggerRequest>(_pending.Values);
-            sorted.Sort(static (a, b) =>
+            if (fairScoreProvider != null)
             {
-                int p = a.Priority.CompareTo(b.Priority);
-                return p != 0 ? p : a.EnqueuedAtSec.CompareTo(b.EnqueuedAtSec);
-            });
+                var scores = new Dictionary<int, double>(sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                    scores[sorted[i].NpcId] = fairScoreProvider(sorted[i]);
+
+                sorted.Sort((a, b) =>
+                {
+                    bool aP0 = a.Priority == TriggerPriority.P0_PlayerSelected;
+                    bool bP0 = b.Priority == TriggerPriority.P0_PlayerSelected;
+                    if (aP0 != bP0) return aP0 ? -1 : 1;
+
+                    int sCmp = scores[b.NpcId].CompareTo(scores[a.NpcId]);
+                    if (sCmp != 0) return sCmp;
+                    return a.EnqueuedAtSec.CompareTo(b.EnqueuedAtSec);
+                });
+            }
+            else
+            {
+                sorted.Sort(static (a, b) =>
+                {
+                    int p = a.Priority.CompareTo(b.Priority);
+                    return p != 0 ? p : a.EnqueuedAtSec.CompareTo(b.EnqueuedAtSec);
+                });
+            }
 
             int take = Math.Min(_options.MaxBatchSize, sorted.Count);
             for (int i = 0; i < take; i++)

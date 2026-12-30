@@ -107,15 +107,62 @@ public sealed class CityLayout
     public float SlopeTopZ { get; }
     public float SafeCampPlateauY { get; }
 
+    // V2 背山面海立体微缩沙盘：东北高台岬角停机坪 + 东南海岸斜坡与海湾几何参数
+    public const float SeaLevelBaseY = 0.0f;
+    public const float DeepWaterThresholdY = -0.9f;
+    public const float DioramaSkirtBottomY = -28.0f;
+    public float CoastlineBaseSum { get; }
+    public float HelipadRampStartX { get; }
+    public float HelipadRampEndX { get; }
+    public float HelipadPlateauZ { get; }
+
     public RoadGraph Roads { get; }
     public List<OrthogonalRoadTile> RoadTiles { get; } = new();
     public List<BuildingFootprint> Buildings { get; } = new();
     public List<TreePlacement> Trees { get; } = new();
 
     public (float X, float Z) CentralParkCenter { get; private set; }
+    public (float X, float Z) CenterSquarePoint => (CentralParkCenter.X, MathF.Min(HalfSize - 24f, CentralParkCenter.Z + 22f));
     public (float X, float Z) LibraryPoint { get; private set; }
     public (float X, float Z) SupermarketPoint { get; private set; }
     public (float X, float Z) HospitalPoint { get; private set; }
+
+    /// <summary>
+    /// 全系统统一地标坐标解析器（将 center 广场集散点与 library 资料馆物理分离 22m，避免全城挤在同一坐标上）
+    /// </summary>
+    public bool TryResolveLandmarkPoint(string landmark, out float x, out float z, float helipadX = 0f, float helipadZ = 0f, bool hasHelipad = false)
+    {
+        float half = HalfSize;
+        switch ((landmark ?? string.Empty).Trim().ToLowerInvariant())
+        {
+            case "library":
+                x = LibraryPoint.X; z = LibraryPoint.Z; return true;
+            case "center":
+                var cp = CenterSquarePoint;
+                x = cp.X; z = cp.Z; return true;
+            case "hospital":
+                x = HospitalPoint.X; z = HospitalPoint.Z; return true;
+            case "supermarket":
+                x = SupermarketPoint.X; z = SupermarketPoint.Z; return true;
+            case "helipad":
+                x = hasHelipad ? helipadX : HelipadPoint.X;
+                z = hasHelipad ? helipadZ : HelipadPoint.Z;
+                return true;
+            case "north_camp":
+                x = 0f; z = SafeZoneZ - 24f; return true;
+            case "south_gate":
+                x = 0f; z = half * 0.85f; return true;
+            case "east_suburb":
+                x = half * 0.85f; z = UrbanCenterZ;
+                if (IsInDeepWater(x, z))
+                    x = MathF.Min(x, BeltwayRadiusX + 18f);
+                return true;
+            case "west_suburb":
+                x = -half * 0.85f; z = UrbanCenterZ; return true;
+            default:
+                x = 0f; z = 0f; return false;
+        }
+    }
     /// <summary>
     /// 城郊平坦空地的固定应急停机坪坐标与拍平地面基准高度（唯一可乘机脱离受灾城市的固定枢纽）
     /// </summary>
@@ -175,13 +222,19 @@ public sealed class CityLayout
         for (int i = 0; i < _buildingBuckets.Length; i++)
             _buildingBuckets[i] = new List<int>(4);
 
-        // 停机坪对齐至东南郊区正交格网（留足与地图边界及建筑的开阔间距，并由一条正交专用支路垂直直连）
+        // 东北高台岬角停机坪（垫出 +9.5m 岩石平台承载直升机与红色通讯铁塔，留出东南整片海岸斜坡与树脂海湾！）
         int helipadGx = Math.Min((int)MathF.Floor((HalfSize - 50f) / RoadTileSize), OuterRingHalfXGrid + 4);
-        int helipadGz = Math.Min((int)MathF.Floor((HalfSize - 50f) / RoadTileSize), SouthRingGridZ + 2);
+        int helipadGz = NorthRingGridZ + 1; // 位于北外环内侧一格（严格处于 y=0 城区平地东延线）
         float hx = helipadGx * RoadTileSize;
         float hz = helipadGz * RoadTileSize;
         HelipadPoint = (hx, hz);
-        HelipadBaseY = SampleRawTerrainHeight(hx, hz);
+        HelipadBaseY = 9.5f; // +8m ~ +12m 东北高台岩石岬角平台
+        HelipadRampStartX = GridToWorld(OuterRingHalfXGrid) + RoadTileSize * 0.5f;
+        HelipadRampEndX = hx - 22.0f;
+        HelipadPlateauZ = hz;
+
+        // 东南正弦海岸线基准（以真正的东南外环角 OuterRingHalfXGrid + SouthRingGridZ 为基点再外推 118m，确保大/中/小三档预设全部路格与建筑零踩水！）
+        CoastlineBaseSum = (OuterRingHalfXGrid + SouthRingGridZ) * RoadTileSize + 118.0f;
 
         Roads = new RoadGraph();
         BuildOrthogonalRoadNetwork(config, helipadGx, helipadGz);
@@ -227,14 +280,63 @@ public sealed class CityLayout
         return ZoneType.SuburbanRural;
     }
 
+    /// <summary>
+    /// 东南正弦海岸线判据：返回当前 (x, z) 距离海岸线（入海为正）的有符号距离（米）
+    /// </summary>
+    public float SampleSignedCoastDistance(float x, float z)
+    {
+        float wave = MathF.Sin((x - z) * 0.017f + _seedPhaseX) * 16.0f
+                   + MathF.Cos((x + z) * 0.009f + _seedPhaseZ) * 8.0f;
+        return (x + z) - (CoastlineBaseSum + wave);
+    }
+
+    /// <summary>
+    /// 判断指定坐标是否落入东南深水海湾（水深 >= 0.9m，NavigationGrid 标为 Blocked 禁行）
+    /// </summary>
+    public bool IsInDeepWater(float x, float z)
+    {
+        if (SampleSignedCoastDistance(x, z) <= 10.0f) return false;
+        return SampleTerrainHeight(x, z) <= DeepWaterThresholdY;
+    }
+
+    /// <summary>
+    /// 判断指定坐标是否处于城镇-沙滩过渡带（适合放置沙袋工事、应急帐篷与车辙土路）
+    /// </summary>
+    public bool IsOnBeachShoreline(float x, float z)
+    {
+        float d = SampleSignedCoastDistance(x, z);
+        return d >= -26.0f && d <= 22.0f && x > 0f && z > 0f;
+    }
+
     private float SampleRawTerrainHeight(float x, float z)
     {
         float flatHalfX = (OuterRingHalfXGrid + 3.6f) * RoadTileSize;
         float flatSouthZ = (SouthRingGridZ + 3.6f) * RoadTileSize;
 
-        // 1. 城区及东西南郊区平地（一直延伸至北山 2 格纯直道起坡脚 SlopeFootZ）：中心走廊平整 y = 0
+        // 0. 东南海岸斜坡（~20% 区域）：按平滑正弦海岸线平稳下降至 Y = -12m 海床（严格避开中部核心路网！）
+        float coastDist = SampleSignedCoastDistance(x, z);
+        if (coastDist > -20f && x > 20f && z > 20f)
+        {
+            float shoreT = Math.Clamp((coastDist + 20f) / 145f, 0f, 1f);
+            float shoreSmooth = shoreT * shoreT * (3f - 2f * shoreT);
+            float seabedUndulation = (MathF.Sin(x * 0.045f + _seedPhaseX) * MathF.Cos(z * 0.042f + _seedPhaseZ)) * 0.75f;
+            float targetY = -12.0f * shoreSmooth + seabedUndulation * shoreSmooth;
+            return MathF.Min(0f, targetY);
+        }
+
+        // 1. 城区及东西南郊区平地（一直延伸至北山 2 格纯直道起坡脚 SlopeFootZ）：中心走廊严格保持 Y = 0 平整
         if (z >= SlopeFootZ)
         {
+            // 西北/正西侧边缘略微过渡抬升，衔接西北圆润山崖森林
+            if (x < -flatHalfX && z < UrbanCenterZ + 60f)
+            {
+                float westOut = Math.Clamp((-x - flatHalfX) / 88f, 0f, 1f);
+                float nwBlend = westOut * westOut * (3f - 2f * westOut);
+                float zFade = Math.Clamp((UrbanCenterZ + 60f - z) / 180f, 0f, 1f);
+                float terrace = 18.0f + (MathF.Sin(x * 0.025f + _seedPhaseX) * MathF.Cos(z * 0.024f + _seedPhaseZ) * 0.5f + 0.5f) * 14.0f;
+                return nwBlend * zFade * terrace;
+            }
+
             if (MathF.Abs(x) <= flatHalfX && z <= flatSouthZ)
                 return 0f;
 
@@ -250,24 +352,36 @@ public sealed class CityLayout
         float xn = x / HalfSize;
         float corridorMask = Math.Clamp((MathF.Abs(xn) - 0.52f) / 0.48f, 0f, 1f);
         float corridorSmooth = corridorMask * corridorMask * (3f - 2f * corridorMask);
-        float sideRidge = (MathF.Sin(x * 0.018f + _seedPhaseX) * 0.5f + 0.5f) * 5.2f * corridorSmooth;
+        float sideRidge = (MathF.Sin(x * 0.018f + _seedPhaseX) * 0.5f + 0.5f) * 6.0f * corridorSmooth;
 
-        // 2. 2 格（40m）均匀缓坡过渡带 [SlopeTopZ, SlopeFootZ]：自然山坡与 7.13° 公路缓坡同频柔和攀升 0m -> 5.0m，彻底消除高架水泥侧墙！
+        // 西北角额外平滑阶梯抬升至 +18m ~ +36m（背山面海主山壁！）
+        float nwBoost = 0f;
+        if (x < -flatHalfX * 0.65f && z < SlopeFootZ)
+        {
+            float wx = Math.Clamp((-x - flatHalfX * 0.65f) / MathF.Max(40f, HalfSize * 0.52f), 0f, 1f);
+            float wz = Math.Clamp((SlopeFootZ - z) / MathF.Max(40f, HalfSize * 0.58f), 0f, 1f);
+            float wSm = wx * wx * (3f - 2f * wx);
+            float zSm = wz * wz * (3f - 2f * wz);
+            float stepWave = (MathF.Sin(x * 0.022f - z * 0.019f + _seedPhaseX) * 0.5f + 0.5f) * 10.0f;
+            nwBoost = wSm * zSm * (18.0f + stepWave);
+        }
+
+        // 2. 2 格（40m）均匀缓坡过渡带 [SlopeTopZ, SlopeFootZ]：自然山坡与 7.13° 公路缓坡同频柔和攀升 0m -> 5.0m
         if (z >= SlopeTopZ)
         {
             float t = Math.Clamp((SlopeFootZ - z) / MathF.Max(1f, SlopeFootZ - SlopeTopZ), 0f, 1f);
             float smooth = t * t * (3f - 2f * t);
-            return SafeCampPlateauY * smooth + sideRidge * smooth;
+            return SafeCampPlateauY * smooth + (sideRidge + nwBoost * 0.45f) * smooth;
         }
 
-        // 3. 北山山顶宽阔水平平台 [campNorthFlatZ, SlopeTopZ]：完整承托北山横向营地道路与三大避难营地（y = 5.0m 柔和草坪）
+        // 3. 北山山顶宽阔水平平台 [campNorthFlatZ, SlopeTopZ]
         float campNorthFlatZ = GridToWorld(SafeCampGridZ) - 18.0f;
         if (z >= campNorthFlatZ)
         {
-            return SafeCampPlateauY + sideRidge;
+            return SafeCampPlateauY + sideRidge + nwBoost * 0.65f;
         }
 
-        // 4. 远景北部山脉与高峰雪顶 (z < campNorthFlatZ)：从 5.0m 水平平台 C1 连续平滑抬升（零垂直断崖！）
+        // 4. 远景北部与西北山脉高峰 (z < campNorthFlatZ)：平滑阶梯抬升至 +18m ~ +36m
         float mT = Math.Clamp((campNorthFlatZ - z) / MathF.Max(1f, HalfSize + campNorthFlatZ), 0f, 1f);
         float mBlend = mT * mT * (3f - 2f * mT);
 
@@ -275,10 +389,11 @@ public sealed class CityLayout
         float mountainFactor = Math.Clamp(valleyDist, 0f, 1.35f);
 
         float peakNoise =
-            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 26f +
-            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 11f;
+            (MathF.Sin(x * 0.018f + _seedPhaseX) * MathF.Cos(z * 0.020f + _seedPhaseZ) * 0.5f + 0.5f) * 20f +
+            (MathF.Sin(x * 0.041f - z * 0.035f) * 0.5f + 0.5f) * 9f;
 
-        return SafeCampPlateauY + sideRidge * (1f - mBlend * 0.4f) + mT * 6.5f + mBlend * mountainFactor * mountainFactor * (14f + peakNoise);
+        float total = SafeCampPlateauY + sideRidge * (1f - mBlend * 0.35f) + nwBoost + mT * 6.5f + mBlend * mountainFactor * mountainFactor * (13f + peakNoise);
+        return MathF.Min(total, 38.0f);
     }
 
     /// <summary>
@@ -305,17 +420,30 @@ public sealed class CityLayout
     {
         float raw = SampleRawTerrainHeight(x, z);
 
-        // 1. 停机坪平坦台地拍平（半径 16m 内完全水平，16m~24m 平滑过渡）
+        // 1. 东北高台岬角停机坪平坦岩石平台（半径 20m 内严格水平 HelipadBaseY = +9.5m，20m~32m 平滑陡岩坡过渡至周边地面，不抬高西侧 40m 处停机坪入口节点）
         float hdx = x - HelipadPoint.X;
         float hdz = z - HelipadPoint.Z;
         float hDist = MathF.Sqrt(hdx * hdx + hdz * hdz);
-        if (hDist <= 16.0f)
+        if (hDist <= 20.0f)
             return HelipadBaseY;
-        if (hDist < 24.0f)
+        if (hDist < 32.0f && raw < HelipadBaseY)
         {
-            float t = (hDist - 16.0f) / 8.0f;
+            float t = (hDist - 20.0f) / 12.0f;
             float smooth = t * t * (3f - 2f * t);
             raw = HelipadBaseY + (raw - HelipadBaseY) * smooth;
+        }
+
+        // 1.5 东北高台连接坡道土台（起于停机坪入口路缘外侧 x = HelipadPoint.X - 30m，升上 +9.5m 高台，保持入口节点 Y=0）
+        float rampStartX = HelipadPoint.X - 30.0f;
+        float rampEndX = HelipadPoint.X - 18.0f;
+        if (x > rampStartX && x < HelipadPoint.X && MathF.Abs(z - HelipadPlateauZ) < 15.0f)
+        {
+            float dzRamp = MathF.Abs(z - HelipadPlateauZ);
+            float tSlope = Math.Clamp((x - rampStartX) / MathF.Max(1f, rampEndX - rampStartX), 0f, 1f);
+            float rampH = HelipadBaseY * tSlope * tSlope * (3f - 2f * tSlope);
+            float sideFade = dzRamp <= 7.5f ? 1f : (1f - (dzRamp - 7.5f) / 7.5f);
+            sideFade = sideFade * sideFade * (3f - 2f * sideFade);
+            raw = MathF.Max(raw, rampH * sideFade);
         }
 
         // 2. 北部坡带与山顶营地道路绿草自然缓护坡：
@@ -512,19 +640,21 @@ public sealed class CityLayout
         SafeZoneCamps.Add((GridToWorld(eastNorthX), GridToWorld(safeCampGz)));
 
         // ============================================================
-        // 6. 东南停机坪专用正交支路（从东外环南端笔直垂直通向停机坪入口，留出 16m 台面净空绝不穿模！）
+        // 6. 东北高台岬角停机坪专用正交支路（从东外环东北侧笔直垂直通向停机坪入口，留出 40m 坡台净空绝不穿模！）
         // ============================================================
-        int heliEntryEndGx = Math.Max(outerE + 1, helipadGx - 2); // 距停机坪中心 2 格 = 40m（路缘距 16m 台面 14m）
-        PaintLineZ(outerE, outerS, helipadGz, RoadType.Collector);
+        int heliEntryEndGx = Math.Max(outerE + 1, helipadGx - 2); // 距停机坪中心 2 格 = 40m
         PaintLineX(helipadGz, outerE, heliEntryEndGx, RoadType.Collector);
-        // 同时将东郊十字主干道在东外环与南延段相连，保持郊区路网流畅
-        PaintLineZ(suburbE, CenterGridZ, outerS, RoadType.Rural);
-        PaintLineX(outerS, outerE, suburbE, RoadType.Rural);
+        // 同时保持东郊十字主干道平稳连接（避开东南海岸水湾）
+        PaintLineZ(suburbE, CenterGridZ, Math.Min(outerS - 1, CenterGridZ + 2), RoadType.Rural);
+        PaintLineX(Math.Min(outerS - 1, CenterGridZ + 2), outerE, suburbE, RoadType.Rural);
 
         // ============================================================
         // 7. 固定核心地标坐标（严格落在正交矩形街区内，正门面向主干道斑马线！）
         // ============================================================
         LibraryPoint = (CentralParkCenter.X, CentralParkCenter.Z);
+        // 6. 建筑生成需额外检查避开东南海湾深水与沙滩
+        // 同时让 BuildRectangularBlockBuildings 严格保持在中部平坦台地
+        // (原有逻辑已通过 IsNearAnyRoad 与城区外环约束自动满足)
         int landmarkGx = Math.Min(outerE - 2, parkE + 2); // 位于内环与外环之间的宽敞首排街区（小镇 ±4 → ±80m）
         int landmarkGz = CenterGridZ - 1;                 // 紧邻东西主轴北侧首排街区（面向南侧东西主干道）
         HospitalPoint    = (GridToWorld(-landmarkGx), GridToWorld(landmarkGz));
@@ -813,7 +943,9 @@ public sealed class CityLayout
                     variant = rng.Next(0, 8);
                 }
 
-                // 严格校验：与全部邻近道路边缘退让 >= 4.0m（路格半径 10m + 建筑半宽 <= 5.6m => 净距 >= 4.4m），且无任何建筑重叠
+                // 严格校验：避开东南海湾与沙滩，与全部邻近道路边缘退让 >= 4.0m，无建筑重叠
+                if (SampleSignedCoastDistance(bx, bz) > -18f)
+                    continue;
                 if (IsNearAnyRoad(bx, bz, extraPadding: MathF.Max(halfW, halfD) + 4.0f))
                     continue;
                 if (IsInsideAnyBuilding(bx, bz, padding: MathF.Max(halfW, halfD) + 2.5f))
@@ -889,34 +1021,53 @@ public sealed class CityLayout
             Trees.Add(new TreePlacement(tx, SampleTerrainHeight(tx, tz), tz, 9.5f + (float)rng.NextDouble() * 4.0f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.50));
         }
 
-        // 3. 旷野散落林木与北部山脉松林
-        int wildTreeTarget = config.Preset == WorldPreset.LargeMetropolis ? 420 : (config.Preset == WorldPreset.SmallTown ? 170 : 280);
-        int targetTotal = Trees.Count + wildTreeTarget;
-        for (int i = 0; i < wildTreeTarget * 3 && Trees.Count < targetTotal; i++)
+        // 3. 西北/正北高密度噪声团簇森林（严禁均匀网格种树，形成参考图左上角立体簇状林海）
+        int wildTreeTarget = config.Preset == WorldPreset.LargeMetropolis ? 480 : (config.Preset == WorldPreset.SmallTown ? 240 : 340);
+        int clusterCenters = 11;
+        var clusters = new (float X, float Z, float R)[clusterCenters];
+        for (int c = 0; c < clusterCenters; c++)
         {
-            float tx = (float)(rng.NextDouble() * 2 - 1) * HalfSize * 0.94f;
-            float tz = -HalfSize * 0.95f + (float)rng.NextDouble() * (HalfSize * 0.95f + WildernessStartZ + 12f);
+            float cx = c < 6
+                ? (-HalfSize * 0.90f + (float)rng.NextDouble() * HalfSize * 0.72f) // 重点加密西北山壁
+                : ((float)(rng.NextDouble() * 2 - 1) * HalfSize * 0.88f);
+            float cz = -HalfSize * 0.92f + (float)rng.NextDouble() * (HalfSize * 0.92f + WildernessStartZ + 55f);
+            clusters[c] = (cx, cz, 26f + (float)rng.NextDouble() * 34f);
+        }
+
+        int targetTotal = Trees.Count + wildTreeTarget;
+        for (int i = 0; i < wildTreeTarget * 6 && Trees.Count < targetTotal; i++)
+        {
+            var cl = clusters[rng.Next(clusterCenters)];
+            float ang = (float)(rng.NextDouble() * Math.PI * 2);
+            float rad = MathF.Sqrt((float)rng.NextDouble()) * cl.R;
+            float tx = cl.X + MathF.Cos(ang) * rad;
+            float tz = cl.Z + MathF.Sin(ang) * rad;
+            if (MathF.Abs(tx) > HalfSize * 0.94f || MathF.Abs(tz) > HalfSize * 0.94f) continue;
 
             if (IsNearAnyRoad(tx, tz, extraPadding: 5.5f)) continue;
             if (IsInsideAnyBuilding(tx, tz, padding: 4.5f)) continue;
-            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 26f * 26f) continue;
+            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 34f * 34f) continue;
+            if (SampleSignedCoastDistance(tx, tz) > -18f) continue;
 
             float ty = SampleTerrainHeight(tx, tz);
-            Trees.Add(new TreePlacement(tx, ty, tz, 10.5f + (float)rng.NextDouble() * 6.5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.70));
+            if (ty < 0.0f) continue;
+            Trees.Add(new TreePlacement(tx, ty, tz, 9.5f + (float)rng.NextDouble() * 7.5f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.72));
         }
 
-        // 4. 郊区乡村田野林带
-        for (int i = 0; i < 150; i++)
+        // 4. 郊区乡村田野林带（避开东南沙滩与海湾）
+        for (int i = 0; i < 160; i++)
         {
             float tx = (float)(rng.NextDouble() * 2 - 1) * HalfSize * 0.92f;
             float tz = WildernessStartZ + (float)rng.NextDouble() * (HalfSize * 0.90f - WildernessStartZ);
             if (ClassifyZone(tx, tz) != ZoneType.SuburbanRural) continue;
+            if (SampleSignedCoastDistance(tx, tz) > -26f) continue;
             if (IsNearAnyRoad(tx, tz, extraPadding: 4.5f)) continue;
             if (IsInsideAnyBuilding(tx, tz, padding: 4.5f)) continue;
-            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 26f * 26f) continue;
+            if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 34f * 34f) continue;
 
             float ty = SampleTerrainHeight(tx, tz);
-            Trees.Add(new TreePlacement(tx, ty, tz, 9.5f + (float)rng.NextDouble() * 5.0f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.55));
+            if (ty < -0.1f) continue;
+            Trees.Add(new TreePlacement(tx, ty, tz, 9.0f + (float)rng.NextDouble() * 5.2f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.55));
         }
     }
 
@@ -960,6 +1111,23 @@ public sealed class CityLayout
 
     public (float x, float z) PushOutOfBuildings(float x, float z, float radius = 0.8f)
     {
+        // 资料馆主大厅与正面四立柱物理碰撞退让（11.6m×9.6m 主厅 + 前柱至 z+5.65m），彻底杜绝 NPC 穿进白墙圆顶建筑
+        {
+            float lhw = 6.6f + radius;
+            float lhd = 6.5f + radius;
+            float ldx = x - LibraryPoint.X;
+            float ldz = z - LibraryPoint.Z;
+            if (MathF.Abs(ldx) < lhw && MathF.Abs(ldz) < lhd)
+            {
+                float penX = lhw - MathF.Abs(ldx);
+                float penZ = lhd - MathF.Abs(ldz);
+                if (penX < penZ)
+                    x = LibraryPoint.X + (ldx >= 0f ? lhw : -lhw);
+                else
+                    z = LibraryPoint.Z + (ldz >= 0f ? lhd : -lhd);
+            }
+        }
+
         var bucket = GetBuildingBucket(x, z);
         for (int k = 0; k < bucket.Count; k++)
         {

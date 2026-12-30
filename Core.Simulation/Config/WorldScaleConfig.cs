@@ -1,3 +1,5 @@
+using Core.Simulation.Agents;
+
 namespace Core.Simulation.Config;
 
 public enum WorldPreset
@@ -5,6 +7,18 @@ public enum WorldPreset
     SmallTown,
     MediumCity,
     LargeMetropolis
+}
+
+/// <summary>
+/// 灾难烈度下限/模式预设：从物理生成源头控制覆幅、伤害维度峰值与超级单灾/双灾比例，
+/// 让 CrisisComplexityCalculator.Evaluate() 真实自然地落入目标档位（零假标签抬档）。
+/// </summary>
+public enum DisasterIntensityPreset : byte
+{
+    HighRiskApocalypse = 0, // 高危末日（仅 Ⅲ~Ⅳ 级 · 默认）
+    AbyssTier4 = 1,         // 灭世深渊（固定 Ⅳ 级）
+    StandardEvolution = 2,  // 标准演化（Ⅱ~Ⅳ 级，无 Ⅰ 级）
+    FullRandom = 3          // 全谱随机（Ⅰ~Ⅳ 级）
 }
 
 /// <summary>
@@ -32,14 +46,32 @@ public sealed class WorldScaleConfig
     /// 每一位 NPC 的人格、行动选择、KOL 崛起、站队追随、外交权谋与武器发明 100% 由 AI 大脑亲自生成！
     /// </summary>
     public bool PureAiMode { get; set; } = false;
+    /// <summary>
+    /// 本局灾难烈度下限/模式预设（默认：高危末日，仅 Ⅲ~Ⅳ 级，含 50% 超级单灾 + 50% 双灾复合）
+    /// </summary>
+    public DisasterIntensityPreset IntensityPreset { get; set; } = DisasterIntensityPreset.HighRiskApocalypse;
+    /// <summary>
+    /// 第二期「暗流」隐藏破坏者（内奸）模式开关（默认关闭，纯净协作）
+    /// </summary>
+    public SaboteurMode SaboteurMode { get; set; } = SaboteurMode.Off;
+    /// <summary>
+    /// P1 B 层空档表演开关（默认开启）：仅写 VisualOffset/VisualHeading/VisualPose，严禁修改逻辑坐标与世界状态；
+    /// 科研基准局可设为 false 一键关闭。
+    /// </summary>
+    public bool EnableIdlePerformance { get; set; } = true;
 
     /// <summary>
     /// 创建全员独立真 AI 人格小镇配置（默认 50 位独立灵魂，适配本地 Qwen4-35B-A3B 全员公平轮询）
     /// </summary>
-    public static WorldScaleConfig CreatePureAiTown(int populationCount = 50, int seed = 42, int maxKols = 5)
+    public static WorldScaleConfig CreatePureAiTown(
+        int populationCount = 50,
+        int seed = 42,
+        int maxKols = 5,
+        DisasterIntensityPreset intensityPreset = DisasterIntensityPreset.HighRiskApocalypse,
+        SaboteurMode saboteurMode = SaboteurMode.Off)
     {
-        int pop = Math.Clamp(populationCount, 12, 80);
-        int vehicles = Math.Clamp((int)MathF.Round(pop * 0.48f), 8, 36);
+        int pop = Math.Clamp(populationCount, 10, 80);
+        int vehicles = Math.Clamp((int)MathF.Round(pop * 0.62f), 12, 36);
         return new WorldScaleConfig
         {
             Preset = WorldPreset.SmallTown,
@@ -53,7 +85,9 @@ public sealed class WorldScaleConfig
             CountdownHours = 28f,
             PostDisasterHours = 16f,
             MaxKols = Math.Clamp(maxKols, 1, 15),
-            PureAiMode = true
+            PureAiMode = true,
+            IntensityPreset = intensityPreset,
+            SaboteurMode = saboteurMode
         };
     }
 

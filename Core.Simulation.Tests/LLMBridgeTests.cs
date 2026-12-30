@@ -6,6 +6,7 @@ using Core.LLMBridge;
 using Core.Simulation;
 using Core.Simulation.Agents;
 using Core.Simulation.Config;
+using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
 using Xunit;
 
@@ -457,5 +458,137 @@ public sealed class LLMBridgeTests
         Assert.True(engine.Agents[0].BetrayedCount >= 1);
         Assert.Equal(0, engine.Agents[2].FollowingKolId);
         Assert.Equal(1, engine.Agents[0].FollowerCount);
+    }
+
+    [Fact]
+    public void LlmRuntimeOptionResolver_MatchesBatEnvironment_AndComputesAdaptivePreloadTargets()
+    {
+        // 1. 纯本地 AtomicChat .bat（配了 LLM_LOCAL_*，清空了 GEMINI_API_KEY / LLM_CLOUD_API_KEY）：
+        //    只列本地模型 + 离线 Mock，绝不列出未配置的 Gemini 模型！
+        var localOnly = LlmRuntimeOptionResolver.BuildFromEnvironment(
+            localBaseUrl: "http://127.0.0.1:1337/v1",
+            localModel: "AtomicChat/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M",
+            cloudApiKey: "",
+            geminiApiKey: "",
+            cloudBaseUrl: null,
+            cloudModel: null);
+        Assert.Equal(2, localOnly.Count);
+        Assert.Equal(LLMRunMode.LocalOllama, localOnly[0].Mode);
+        Assert.Contains("Qwen4-35B-A3B", localOnly[0].DisplayLabel);
+        Assert.Equal(LLMRunMode.DemoMock, localOnly[1].Mode);
+        Assert.DoesNotContain(localOnly, o => o.DisplayLabel.Contains("Gemini", StringComparison.OrdinalIgnoreCase));
+
+        // 2. 纯云端第三方 .bat（如 DeepSeek）：只列实际配置的 deepseek-chat + Mock，不列 Gemini 或未配的本地项
+        var customCloud = LlmRuntimeOptionResolver.BuildFromEnvironment(
+            localBaseUrl: null,
+            localModel: null,
+            cloudApiKey: "sk-test-key",
+            geminiApiKey: null,
+            cloudBaseUrl: "https://api.deepseek.com/v1",
+            cloudModel: "deepseek-chat");
+        Assert.Equal(2, customCloud.Count);
+        Assert.Equal(LLMRunMode.CloudApi, customCloud[0].Mode);
+        Assert.Equal("deepseek-chat", customCloud[0].CloudModelOverride);
+        Assert.DoesNotContain(customCloud, o => o.DisplayLabel.Contains("Gemini", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(customCloud, o => o.Mode == LLMRunMode.LocalOllama);
+
+        // 3. 纯 Gemini .bat（仅配了 GEMINI_API_KEY）：只列 Gemini 可用项 + Mock，不列未配的本地项
+        var geminiOnly = LlmRuntimeOptionResolver.BuildFromEnvironment(
+            localBaseUrl: null,
+            localModel: null,
+            cloudApiKey: null,
+            geminiApiKey: "test-gemini-key",
+            cloudBaseUrl: null,
+            cloudModel: null);
+        Assert.Equal(LLMRunMode.CloudApi, geminiOnly[0].Mode);
+        Assert.Contains("Gemini", geminiOnly[0].DisplayLabel);
+        Assert.DoesNotContain(geminiOnly, o => o.Mode == LLMRunMode.LocalOllama);
+        Assert.Equal(LLMRunMode.DemoMock, geminiOnly[^1].Mode);
+
+        // 4. 方案 A 自适应开局 Loading 预热觉醒目标人数校验（本地与在线统一 8 人开局，防止预热冻结期过度推进）
+        Assert.Equal(8, LlmRuntimeOptionResolver.GetRecommendedPreloadAwakenTarget(LLMRunMode.LocalOllama, 50));
+        Assert.Equal(8, LlmRuntimeOptionResolver.GetRecommendedPreloadAwakenTarget(LLMRunMode.CloudApi, 50));
+        Assert.Equal(8, LlmRuntimeOptionResolver.GetRecommendedPreloadAwakenTarget(LLMRunMode.CloudApi, 24));
+        Assert.Equal(0, LlmRuntimeOptionResolver.GetRecommendedPreloadAwakenTarget(LLMRunMode.DemoMock, 50));
+        Assert.Equal(5, LlmRuntimeOptionResolver.GetRecommendedPreloadAwakenTarget(LLMRunMode.LocalOllama, 5));
+
+        // 5. 在线高速 API vs 本地慢速大模型自适应时钟流速校验：拉平每模拟小时认知思考密度，消除速率分裂！
+        float cloudFastHps = LlmRuntimeOptionResolver.ComputeAdaptiveSimHoursPerSec(LLMRunMode.CloudApi, observedLatencySec: 1.3, minRequestIntervalSec: 0.0, populationCount: 24, hasPendingAwakening: true);
+        float cloudPaced5sHps = LlmRuntimeOptionResolver.ComputeAdaptiveSimHoursPerSec(LLMRunMode.CloudApi, observedLatencySec: 1.3, minRequestIntervalSec: 5.0, populationCount: 24, hasPendingAwakening: false);
+        float localSlowHps = LlmRuntimeOptionResolver.ComputeAdaptiveSimHoursPerSec(LLMRunMode.LocalOllama, observedLatencySec: 10.0, minRequestIntervalSec: 0.0, populationCount: 24, hasPendingAwakening: false);
+
+        // 云端不限速时模拟时钟自然提速，避免白嫖 8 倍思考次数；每模拟小时思考次数均收敛在合理区间
+        Assert.True(cloudFastHps > cloudPaced5sHps * 2.5f, $"云端不限速时钟({cloudFastHps:F4}h/s)应显著快于5s节拍({cloudPaced5sHps:F4}h/s)以维持恒定思考密度");
+        Assert.True(cloudPaced5sHps > localSlowHps, $"5s节拍云端时钟({cloudPaced5sHps:F4}h/s)应快于10s本地模型({localSlowHps:F4}h/s)");
+        double cloudFastThoughtsPerHour = (1.0 / cloudFastHps) / 1.3;
+        double cloud5sThoughtsPerHour = (1.0 / cloudPaced5sHps) / 5.0;
+        Assert.InRange(cloudFastThoughtsPerHour, 6.0, 9.5);
+        Assert.InRange(cloud5sThoughtsPerHour, 7.0, 9.0);
+    }
+
+    [Fact]
+    public void CluePriorityAwakeningOrder_PrioritizesUsefulRealClueHoldersBeforeNoiseAndPlainCitizens()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 2026, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        // 24 人默认小镇职业结构均衡验证：不再前 10 人全是社区领袖，医生/警员/工程师各有代表
+        Assert.InRange(engine.Agents.Count(a => a.Role == AgentRole.CommunityLeader), 3, 6);
+        Assert.True(engine.Agents.Count(a => a.Role == AgentRole.Doctor) >= 2);
+        Assert.True(engine.Agents.Count(a => a.Role == AgentRole.Police) >= 2);
+        Assert.True(engine.Agents.Count(a => a.Role == AgentRole.Engineer) >= 2);
+
+        // 构造带「真实有效线索 + 待证伪噪点线索」的危机蓝图，通过 InstallCrisisPlan 端到端校验觉醒优先级顺序
+        var doctor = engine.Agents.First(a => a.Role == AgentRole.Doctor);
+        var plainCitizen = engine.Agents.First(a => a.Role == AgentRole.Civilian);
+        var noiseHolder = engine.Agents.Last(a => a.Role == AgentRole.Civilian && a.Id != plainCitizen.Id);
+
+        string realDoctorClue = "急诊科连续收治三名吸入同种蓝灰微尘的患者，指向西区地下泄压阀。";
+        string realCivilianClue = "老街区排水井盖昨晚喷出带金属腥味的冷雾。";
+        string noiseClue = "有传言说是附近烤肉店油烟排风口堵塞引起异味。";
+
+        var plan = new CrisisSolutionPlan
+        {
+            Title = "地脉有毒气溶胶泄露",
+            DifficultySpec = CrisisDifficultySpec.ForTier(CrisisComplexityTier.Tier1_LocalAnomaly),
+            Steps =
+            {
+                new CrisisStep
+                {
+                    StepIndex = 0,
+                    GoalTitle = "采集气溶胶样本并定位泄压井",
+                    SecretMethodSummary = "医护与工程师核对样本与管网气压",
+                    SuggestedProfessions = $"{doctor.Occupation}/工程师",
+                    RequiresToolOrResearch = true
+                }
+            },
+            InitialClues =
+            {
+                new InitialCrisisClue(doctor.Occupation, realDoctorClue, IsNoise: false),
+                new InitialCrisisClue(plainCitizen.Occupation, realCivilianClue, IsNoise: false),
+                new InitialCrisisClue(noiseHolder.Occupation, noiseClue, IsNoise: true)
+            }
+        };
+
+        engine.InstallCrisisPlan(plan);
+        var actualDocHolder = engine.Agents.First(a => a.KnownClues.Contains(realDoctorClue));
+        var actualRealHolder = engine.Agents.First(a => a.KnownClues.Contains(realCivilianClue));
+        var actualNoiseHolder = engine.Agents.First(a => a.KnownClues.Contains(noiseClue));
+        var bystander = engine.Agents.First(a => a.Role == AgentRole.Civilian && a.KnownClues.Count == 0 && !CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+
+        using var scheduler = new LLMScheduler { Mode = LLMRunMode.DemoMock };
+        scheduler.ResetForNewSimulation(engine);
+        var order = scheduler.GetAwakeningOrderSnapshot();
+
+        int posDoctor = order.ToList().IndexOf(actualDocHolder.Id);
+        int posPlainReal = order.ToList().IndexOf(actualRealHolder.Id);
+        int posNoise = order.ToList().IndexOf(actualNoiseHolder.Id);
+        int posBystander = order.ToList().IndexOf(bystander.Id);
+
+        // 严格顺序：真线索+对口专业(第1位) < 其他真线索持有者 < 仅持噪点线索者 < 无线索普通市民
+        Assert.Equal(0, posDoctor);
+        Assert.True(posDoctor < posPlainReal, $"对口真线索专家({posDoctor})应先于其他真线索持有者({posPlainReal})觉醒");
+        Assert.True(posPlainReal < posNoise, $"真实有效线索持有者({posPlainReal})应先于噪点干扰线索持有者({posNoise})觉醒");
+        Assert.True(posNoise < posBystander, $"持有噪点线索者({posNoise})应先于完全无线索的非专业路人({posBystander})");
     }
 }

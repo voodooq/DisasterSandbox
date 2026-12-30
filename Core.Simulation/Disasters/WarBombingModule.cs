@@ -14,6 +14,17 @@ public sealed class WarBombingModule : IDisasterModule
 {
     public string Name => "战争与城区轰炸";
     public bool IsActive { get; private set; }
+    public float HazardIntensityScale { get; set; } = 1.0f;
+    public float EstimatedCoveragePercent => _boostedCoveragePercent;
+    public float SeverityWeightSum => 1.8f * _intensityBoostMultiplier;
+    private float _boostedCoveragePercent = 62f;
+    private float _intensityBoostMultiplier = 1.0f;
+
+    public void ApplyIntensityBoost(float coveragePercent, float intensityMultiplier)
+    {
+        _boostedCoveragePercent = Math.Clamp(coveragePercent, 50f, 96f);
+        _intensityBoostMultiplier = Math.Clamp(intensityMultiplier, 1.0f, 1.75f);
+    }
 
     private bool _sentReadiness;
     private bool _sentAirRaidSiren;
@@ -84,9 +95,10 @@ public sealed class WarBombingModule : IDisasterModule
     {
         if (!IsActive) return;
 
+        float warScale = Math.Clamp(HazardIntensityScale, 0.45f, 1.0f) * _intensityBoostMultiplier;
         _salvoTimerSec -= dtSec;
         if (_salvoTimerSec > 0f) return;
-        _salvoTimerSec = 5.0f + (float)rng.NextDouble() * 3.0f;
+        _salvoTimerSec = (5.0f + (float)rng.NextDouble() * 3.0f) / MathF.Max(0.50f, warScale);
 
         float half = grid.MapSize * 0.5f;
         float blastR2 = (grid.CellSize * 1.85f) * (grid.CellSize * 1.85f);
@@ -131,7 +143,7 @@ public sealed class WarBombingModule : IDisasterModule
                 if (d2 <= blastR2)
                 {
                     // 自建防空洞/加固掩体与自制防爆护盾工具均可提供高额免伤防护
-                    float dmg = n.CurrentAction == ActionType.FortifyShelter ? 0.22f : 0.85f;
+                    float dmg = (n.CurrentAction == ActionType.FortifyShelter ? 0.22f : 0.85f) * warScale;
                     if (n.ActiveShelterBlastMitigation > 0.05f)
                         dmg *= MathF.Max(0.14f, 1f - n.ActiveShelterBlastMitigation);
                     float shield = n.ActiveBlastShield;

@@ -233,6 +233,18 @@ public sealed class LLMDirective
     /// 绝境 NPC 自主选择的物理留痕/文明火种封存指令（会暂停移动逃生并消耗体力与时间）
     /// </summary>
     public Analytics.LegacyActionOrder? LegacyOrder { get; init; }
+    /// <summary>
+    /// 第二期「暗流」隐藏破坏者自主发起的物理破坏指令（引擎硬校验仅真实内奸可执行，普通市民幻觉填出静默忽略）
+    /// </summary>
+    public SabotageActionOrder? SabotageOrder { get; init; }
+    /// <summary>
+    /// 市民基于现场目击与推理发起的公开质询目标 NPC ID
+    /// </summary>
+    public int? AccuseTargetNpcId { get; init; }
+    /// <summary>
+    /// 公开质询理由（<=24字）
+    /// </summary>
+    public string AccuseReason { get; init; } = string.Empty;
 }
 
 public sealed class NPCAgent
@@ -453,6 +465,14 @@ public sealed class NPCAgent
     public int WalkPrevNodeId { get; set; } = -1;
     public float WalkProgress { get; set; }
     public float WalkLateralOffset { get; set; }
+    /// <summary>
+    /// 上次从车辆下车的模拟时刻（用于短暂冷却，避免抵达目的地刚下车操作又立刻被路过车辆重新吸上车）
+    /// </summary>
+    public float LastVehicleDisembarkSimHour { get; set; } = -99f;
+    /// <summary>
+    /// 上次在超市领取有限库存口粮的模拟时刻（防同帧刷空货架）
+    /// </summary>
+    public float LastSupermarketRestockSimHour { get; set; } = -99f;
     public float HomeX { get; init; }
     public float HomeZ { get; init; }
     public float TargetX { get; set; }
@@ -466,6 +486,10 @@ public sealed class NPCAgent
     public ActionType CurrentAction { get; set; } = ActionType.LiveNormally;
     public float ActionLockTimer { get; set; }
     public bool IsAlive => Health > 0f && !IsZombie;
+    /// <summary>
+    /// 是否具备合法且物理可行的驾驶资格：必须是成年人（Age >= 18，未成年人严禁开车），且清醒未流血/未被困/未僵直
+    /// </summary>
+    public bool CanDriveVehicle => IsAlive && Age >= 18 && !IsTrapped && !IsShockFrozen && !IsBleeding;
     public DeathCause CauseOfDeath { get; set; } = DeathCause.None;
     /// <summary>
     /// 当 CauseOfDeath == DynamicAnomaly 时记录本局动态原创灾难的精准死因（如“极寒暴风雪冻毙”“近地陨石冲击”）
@@ -588,11 +612,81 @@ public sealed class NPCAgent
     public int ArchiveStudyCount { get; set; }
     public bool ArchiveStudyPendingAiDigest { get; set; }
 
+    // P3 直播冠名守护/暗流首领头衔（跨代老兵继承）
+    public string SponsorTitle { get; set; } = string.Empty;
+    public string SponsorNickname { get; set; } = string.Empty;
+
     // 物理留痕与跨世代考古状态
     public float LegacyActionLockTimer { get; set; }
     public bool HasCreatedRelicThisRun { get; set; }
     public List<string> DiscoveredRelicIds { get; } = new(4);
     public List<string> CarriedRelicIdsForArchive { get; } = new(4);
+
+    // 第二期「暗流」隐藏破坏者与社区公决驱逐状态（HiddenMotive 严禁泄露给任何他人 Prompt！）
+    public SaboteurMotive HiddenMotive { get; set; } = SaboteurMotive.None;
+    public bool IsSaboteur => HiddenMotive != SaboteurMotive.None;
+    public bool ParanoidAwakenedAfterBurst { get; set; }
+    public bool IsExposedOrExpelled { get; set; }
+    public int SuspicionScore { get; set; }
+    public int SabotageActionsExecuted { get; set; }
+    public int SabotageActionsWitnessed { get; set; }
+    public int PoisonCluesPlanted { get; set; }
+    public HashSet<int> AccusedByNpcIds { get; } = new();
+    public Dictionary<int, int> AccuseVoteWeightsByNpc { get; } = new();
+    public float LastSabotageSimHour { get; set; } = -99f;
+    public float LastAccuseSimHour { get; set; } = -99f;
+
+    // P1 NPC 动态增强：视觉与逻辑严格分离（仅渲染层读取，绝不参与物理距离/协同/目击/破坏判定！）
+    public float VisualOffsetX { get; set; }
+    public float VisualOffsetZ { get; set; }
+    public float VisualHeadingX { get; set; }
+    public float VisualHeadingZ { get; set; } = 1f;
+    public bool HasVisualHeadingOverride { get; set; }
+    public NpcVisualPose VisualPose { get; set; } = NpcVisualPose.Normal;
+    public NpcTaskKind ActiveTaskKind { get; set; } = NpcTaskKind.None;
+    /// <summary>
+    /// 当前任务现场演出的真实秒数倒计时（确保在灾前配额锁小时期间，干活/检测/施救动画也能持续鲜活展示）
+    /// </summary>
+    public float TaskWorkAnimTimerSec { get; set; }
+    /// <summary>
+    /// 线索突破欢呼 / 全城大捷盛大欢庆的真实秒数倒计时（仅驱动纯视觉跳跃/挥手/彩环，严禁污染逻辑坐标）
+    /// </summary>
+    public float CelebrationAnimTimerSec { get; set; }
+    public bool IsGrandCelebration { get; set; }
+
+    /// <summary>
+    /// 触发一次鲜明的现场任务执行演出（仅影响视觉姿态、手持工具配色与任务细环，严禁污染逻辑位置）
+    /// </summary>
+    public void TriggerTaskPerformance(NpcTaskKind kind, float durationSec = 20.0f)
+    {
+        if (kind == NpcTaskKind.None) return;
+        ActiveTaskKind = kind;
+        if (durationSec > TaskWorkAnimTimerSec)
+            TaskWorkAnimTimerSec = durationSec;
+        if (CelebrationAnimTimerSec <= 0f)
+            VisualPose = NpcVisualPose.Working;
+    }
+
+    /// <summary>
+    /// 触发线索攻克欢呼或全线破局盛大欢庆演出（纯 B 层表现）
+    /// </summary>
+    public void TriggerCelebration(bool isGrandVictory, float durationSec = 9.0f)
+    {
+        if (!IsAlive || HasEscapedRegion) return;
+        if (isGrandVictory || !IsGrandCelebration)
+            IsGrandCelebration = isGrandVictory;
+        if (durationSec > CelebrationAnimTimerSec)
+            CelebrationAnimTimerSec = durationSec;
+        VisualPose = IsGrandCelebration ? NpcVisualPose.Celebrating : NpcVisualPose.Cheering;
+    }
+
+    // P1 调度唤醒与看门狗轻量状态（抵达加分 1 模拟小时限 1 次；L3 脱困重决策 0 扣时）
+    public bool JustArrivedTarget { get; set; }
+    public string JustArrivedLabel { get; set; } = string.Empty;
+    public float LastArrivalBonusSimHour { get; set; } = -99f;
+    public float IdleWaitSeconds { get; set; }
+    public bool PendingStuckRecoveryThink { get; set; }
+    public string PendingStuckRecoveryNote { get; set; } = string.Empty;
 
     // 跨轮次幸存者代际传承（0 = 本轮全新市民，>=1 = 上一轮生还并保留记忆回归的多世老兵）
     public int SurvivedGenerations { get; set; }

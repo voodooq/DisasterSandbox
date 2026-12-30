@@ -27,6 +27,8 @@ public sealed class VeteranSurvivorRecord
     public float Resilience { get; set; }
 
     public int SurvivedRounds { get; set; }
+    public string SponsorTitle { get; set; } = string.Empty;
+    public string SponsorNickname { get; set; } = string.Empty;
     public int TotalToolsCrafted { get; set; }
     public string BestToolHint { get; set; } = string.Empty;
     public string LastSurvivalStyle { get; set; } = string.Empty;
@@ -493,6 +495,8 @@ public sealed class SurvivorLineageStore
             Skepticism = agent.Traits.Skepticism,
             Resilience = agent.Traits.Resilience,
             SurvivedRounds = agent.SurvivedGenerations + 1,
+            SponsorTitle = agent.SponsorTitle,
+            SponsorNickname = agent.SponsorNickname,
             TotalToolsCrafted = agent.ToolsCraftedCount,
             BestToolHint = toolHint,
             LastSurvivalStyle = style,

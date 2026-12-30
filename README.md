@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-118%2F118_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-235%2F235_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -11,18 +11,18 @@
 >
 > **📦 独立单机版下载（免装 Godot / .NET）：[前往 GitHub Releases 最新下载页](https://github.com/voodooq/DisasterSandbox/releases/latest)**
 
-一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。50 位独立 AI 灵魂在无限随机灾难中**零玩家干预、全凭自主推理求生**：郊区空旷可进入地堡、专业分工与 KOL 领队 3 步灾前协作解谜、最后 5 小时普通市民自发抢修 8 座应急直升机、起火点与真实风向风速蔓延、互助施救或抢夺、末日物理留痕与跨世代废墟考古。
+一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。24–50 位独立 AI 灵魂在 **V2-A 背山面海立体微缩沙盘** 与 **22 类动态灾难 + 5 大 Quaternius 巨兽原型** 中**零玩家干预、自由自主推理求生**：支持 **「暗流」破坏者（内奸）博弈**、**全灾种 6s 登场 / 4s 满破拦截电影级演出**、**P2/P3 16:9 纯净观演与红蓝 PK 互动**、**NVIDIA NIM 双 Key 容灾**、**无边框真全屏与 24×7 无人值守自动连播**、郊区可进入地堡、停机坪 8 座应急直升机与跨世代废墟考古。
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
-不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney CC0 3D 皮肤资产，开箱即享与实机截图一致的高质感画面；由 GitHub Actions 自动通过全部 118 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney & Quaternius CC0 3D 皮肤资产，开箱即享微缩战场与 5 大真实怪兽模型；由 GitHub Actions 自动通过全部 235 项单测后构建，附 `SHA256SUMS.txt` 校验）：
 
-| 平台 | 架构支持 | 当前版本直链（v1.2.4） | 开箱说明 |
+| 平台 | 架构支持 | 当前版本直链（v1.3.0） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.2.4-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.4/DisasterSandbox-v1.2.4-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（含本地大模型 / 云端 API / 离线演示模板） |
-| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.2.4-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.2.4/DisasterSandbox-v1.2.4-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.3.0-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.3.0/DisasterSandbox-v1.3.0-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（默认无边框真全屏，`F11` 切换窗口，`F2` 切换科研 UI） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.3.0-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.3.0/DisasterSandbox-v1.3.0-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
 
-> **开源仓库精简与皮肤声明**：本仓库包含完整源码、Shader、单文件官网、实机截图以及**精简内置的 Kenney CC0 1.0 Public Domain 3D 皮肤资产（仅 7.1 MB，涵盖人物 / 载具 / 商业建筑 / 郊区民房 / 树木 / 模块化正交道路与市政设施）**，不包含任何 API Key、本机运行环境或运行期演化存档。无论是克隆源码还是下载单机 Release 包，开箱即可直接看到完整高质感 Low-Poly 3D 城市画面！
+> **开源仓库精简与皮肤声明**：本仓库包含完整源码、Shader、单文件官网、实机截图、**精简内置的 Kenney CC0 3D 皮肤资产（~7.1 MB）**以及 **7 个核心 Quaternius Ultimate Monsters CC0 怪兽资产（~5.8 MB）**，不包含任何 API Key、测试日志 `test_logs/` 或运行期演化存档。无论是克隆源码还是下载单机 Release 包，开箱即可直接体验完整微缩战场与怪兽入侵！
 >
 > **项目展示官网**：零构建依赖的单文件介绍网站位于 [`docs/index.html`](docs/index.html)，已部署于 **[disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)**（Cloudflare Pages；含交互式 AI 演化遥测台、实机大图灯箱、亮/暗双主题与一键复制指南）。自行部署：在 Cloudflare Pages 关联本仓库并将 **Build output directory** 设为 `docs`（构建命令留空），或直接上传 `docs/index.html`。
 
@@ -87,6 +87,18 @@
 - **观察者战报与世界内资料馆彻底解耦**：`DisasterArchiveLibrary.json` 降级为纯玩家复盘战报，NPC 无法读取上帝视角统计；市中心「📚 城市资料馆」仅收录由生还者带出或由后世考古发掘并送回入库的真实传世遗物（`CivilizationRelicBank.json`），若全员覆灭且无可读物理载体扛过灾难，则发生真实文明断代；
 - **4 类物理留痕载体 × 四维抗毁 × 确定性残缺风化**：灾后处于绝境的 NPC 可自主选择暂停逃生、消耗体力封存遗言（**掩体密封盒**抗火毒 EMP 怕塌陷、**循环无线电信标**远距可截获怕 EMP、**托付手记**随受托人逃生 100% 入馆、**原址刻字**零门槛但最易损）；每跨 1 世自然风化衰减，中度损毁呈现 `[焦黑无法辨认]` / `[电波滋啦中断]` / `[风化缺字]` 等确定性残缺，3D 地图废墟信标支持点击查看并由新世代 NPC 实地发掘；
 - **幸存者保留记忆回归（心得防锁死新陈代谢 + 30% 新人更替）× 三大终局**：幸存老兵（最多占总人口 70%）带入 1 条核心前世心得回归（空出第 2 槽迎接新灾难），搭配 Bigram 近义句去重与 FIFO 自然淘汰告别全城复读旧模因；完整支持 **🌟 灾前化解危机** / **🏆 人类文明幸存** / **☠️ 灾难一方获胜** 三大终局复盘。
+
+### 7. v1.3.0 重磅新特性：微缩战场 × 全灾种登场演出 × 怪兽入侵 × 24h 无人值守直播
+- **V2-A 背山面海立体微缩沙盘**：沿对角线划分西北圆润岩山森林、中部紧凑小镇、东北高台停机坪与东南沙滩/透明树脂切面海湾（海啸动态涨潮、极寒速冻成冰），配合地质剖面底座、无缝桃金影棚底板与 26° 长焦 4 级阴影。
+- **全灾种统一 6s 登场 & 4s 满破拦截演出管线（`DisasterOnsetDirector`）**：7 大视觉演出家族覆盖全部内置、原创与怪兽灾种（海啸先退潮再冲岸、极寒 3s 速冻海湾与屋顶、主街地震连爆永久弹坑、火山陨石白烟弧线、磁暴暖光骤灭巨雷、疫病毒雾转枯绿、怪兽 5 原型登场）；配套衰减震屏、FOV 冲击脉冲（`26°→23.5°→26°`）、3.2s 红金/蓝金电影告警标题带与撞击帧 P0 零扣时 34px 目击字幕。
+- **Quaternius CC0 全谱系怪兽入侵（`KaijuInvasionModule` & `KaijuRenderer`）**：5 大原型（深海核能巨蜥 `Big/Dino`、泰坦巨猿 `Big/Yeti`、灾厄翼皇 `Flying/Dragon_Evolved`、地脉钻地兽 `Flying/Squidle`、深渊母巢兽 `Flying/Armabee_Evolved` + 2.5m 子体 `Flying/Armabee`）；专属 **6 步声呐/频率/次声波驱离蓝图**、T-12h 外围阴影前兆、Ⅳ 级互补双兽隔 `20s` 错峰二连演出，改 `kaiju_roster.json` 即可热换新模型。
+- **「暗流」隐藏破坏者（内奸）模式**：支持关闭 / 随机 1~2 名 / 固定 2 名与默认关闭的观察者透视开关；三大动机隔离防泄密、5 种物理破坏、KOL 折算 2 票需同伴附议驱逐并物理清场、终局「暗流真相揭晓」。
+- **P2/P3 16:9 纯净观演、红蓝 PK 与 24×7 无人值守自动连播**：默认无边框真全屏（`F11` / `Alt+Enter` 切换窗口，`F2` 切换科研 UI）；全结局（胜利/失败/全灭）动态落幕演出结束后自动加载下一场灾难并预热开跑（演出空档 0 Token 浪费）；内置 `LiveTestPanel.html`（`127.0.0.1:18765`）与怪兽局 12s 高频干扰弹 / 生物信息素狂化对冲。
+- **三层 `.bat` 环境变量配置（默认 `mixed` 混合随机）**：
+  - `DISASTER_INTENSITY`：`high`（默认 Ⅲ~Ⅳ 级）/ `abyss`（固定 Ⅳ 级）/ `standard`（Ⅱ~Ⅳ 级）/ `full`（Ⅰ~Ⅳ 级）
+  - `DISASTER_CATEGORY`：`mixed`（默认，~35% 怪兽 + 65% 自然与其他）/ `natural` / `kaiju` / `other`
+  - `DISASTER_TYPE`：留空走大类，或指定 `kaiju_duo`、`kaiju_titan`、`tsunami`、`blizzard`、`nuke` 等单灾种
+  - 其他：`POPULATION_COUNT`（`10~50`）、`SABOTEUR_MODE`（`off`/`random`/`fixed2`）、`SABOTEUR_REVEAL`（`0`/`1`）、`AUTO_NEXT_ROUND`（`1`/`0`）、`WINDOW_FULLSCREEN`（`1`/`0`）、`LLM_CLOUD_API_KEYS`（多 Key 轮询防 429）。
 
 ---
 
@@ -228,5 +240,5 @@ godot-mono --path ./Engine.Presentation
 ## 致谢与协议
 
 - 3D 引擎基于开源的 [Godot Engine](https://godotengine.org/)（MIT License）。
-- 推荐的外部可选 3D 皮肤包来自 [Kenney](https://kenney.nl/assets)（CC0 1.0 Universal）。
+- 内置 3D 皮肤包来自 [Kenney](https://kenney.nl/assets)（CC0 1.0 Universal）与 [Quaternius Ultimate Monsters](https://quaternius.com/packs/ultimatemonsters.html)（CC0 1.0 Universal）。
 - 本项目开发源代码采用 [MIT License](https://opensource.org/licenses/MIT) 开源。

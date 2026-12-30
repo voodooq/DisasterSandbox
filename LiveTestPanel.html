@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>直播互动本地遥控测试台 · P3</title>
+<style>
+  :root {
+    --bg: #0c121e; --card: #141d2e; --border: #2a3b58;
+    --text: #eef4ff; --muted: #8ea4c4;
+    --blue: #2f8fff; --red: #f04b56; --gold: #f5b942; --green: #2cc98d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  }
+  h1 { margin: 0 0 8px; font-size: 18px; }
+  h2 { margin: 0 0 10px; font-size: 14px; color: var(--gold); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input {
+    background: #0e1624; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  button {
+    cursor: pointer; border: none; border-radius: 8px; padding: 8px 13px;
+    font-size: 13px; font-weight: 600; color: #fff; background: #294061; transition: .12s;
+  }
+  button:hover { filter: brightness(1.15); }
+  .b-blue { background: var(--blue); }
+  .b-red { background: var(--red); }
+  .b-gold { background: #c5881e; }
+  .b-green { background: #1e9669; }
+  .status { font-size: 12px; color: var(--muted); }
+  .bar-bg { width: 100%; height: 10px; background: var(--red); border-radius: 99px; overflow: hidden; margin: 8px 0; }
+  .bar-blue { height: 100%; background: var(--blue); width: 50%; transition: width .25s; }
+  pre {
+    margin: 0; background: #090e18; border: 1px solid #223047; border-radius: 8px;
+    padding: 10px; font-size: 12px; color: #a8c7f0; max-height: 150px; overflow: auto;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>🎛️ 3D AI 灾难沙盒 · P3 直播互动本地遥控测试台</h1>
+    <div class="row">
+      <label class="status">网关：</label>
+      <input id="gwUrl" value="http://127.0.0.1:18765" style="width:210px" />
+      <label class="status">Token(可选)：</label>
+      <input id="gwToken" placeholder="免密留空" style="width:130px" />
+      <label class="status">观众ID：</label>
+      <input id="viewerId" value="tester_01" style="width:110px" />
+      <label class="status">昵称：</label>
+      <input id="nickname" value="测试观察者" style="width:110px" />
+      <label class="status" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+        <input id="autoRandViewer" type="checkbox" checked /> 每次随机观众ID(方便凑票)
+      </label>
+      <button class="b-green" onclick="refreshState()">刷新态势</button>
+    </div>
+    <div id="liveMeta" class="status" style="margin-top:8px">正在连接网关...</div>
+    <div class="bar-bg"><div id="tugFill" class="bar-blue"></div></div>
+    <div id="clashBanner" class="status" style="color:#ffd166;font-weight:600"></div>
+  </div>
+
+  <div class="card">
+    <h2>免费全民互动（白名单口令）</h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="b-blue" onclick="sendCmd('#蓝')">#蓝 护城助威</button>
+      <button class="b-red" onclick="sendCmd('#红')">#红 暗流助威</button>
+      <button onclick="sendCmd('7')">7 看停机坪</button>
+      <button onclick="sendCmd('8')">8 看领袖</button>
+      <button onclick="sendCmd('9')">9 看嫌疑人</button>
+      <button class="b-gold" onclick="burstRandomVotes()">模拟 10 人刷票</button>
+    </div>
+    <div class="row" id="suspectRow">
+      <button onclick="sendCmd('#查1')">#查1</button>
+      <button onclick="sendCmd('#查2')">#查2</button>
+      <button onclick="sendCmd('#查3')">#查3</button>
+      <button onclick="sendCmd('#查4')">#查4</button>
+      <button onclick="sendCmd('#查5')">#查5</button>
+      <button onclick="sendCmd('#查6')">#查6</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>付费红蓝 PK 与 12s 神迹拦截对冲</h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="b-blue" onclick="sendGift('blue','small')">蓝·小额空投</button>
+      <button class="b-blue" onclick="sendGift('blue','medium')">蓝·中额情报/护盾拦截</button>
+      <button class="b-blue" onclick="sendGift('blue','high')">蓝·10s天眼搜查</button>
+      <button class="b-blue" onclick="sendGift('blue','title')">蓝·冠名守护英雄</button>
+    </div>
+    <div class="row">
+      <button class="b-red" onclick="sendGift('red','small')">红·小额煽风渗油</button>
+      <button class="b-red" onclick="sendGift('red','medium')">红·中额暗流催动/迷雾</button>
+      <button class="b-red" onclick="sendGift('red','high')">红·12s雷暴锁定停机坪</button>
+      <button class="b-red" onclick="sendGift('red','title')">红·冠名暗流首领</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>巡检遥控区</h2>
+    <div class="row">
+      <button class="b-green" onclick="sendControl('resume_director')">恢复自动导播</button>
+      <button onclick="sendControl('pause_director')">暂停导播(手动)</button>
+      <button onclick="sendControl('overview')">切回沙盘全景</button>
+      <button class="b-red" onclick="sendControl('restart_run')">重开新局</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>网关回显日志</h2>
+    <pre id="logOut">等待操作...</pre>
+  </div>
+</div>
+<script>
+function cfg() {
+  const autoRand = document.getElementById('autoRandViewer')?.checked;
+  const baseId = document.getElementById('viewerId').value.trim() || 'local_tester';
+  const baseNick = document.getElementById('nickname').value.trim() || '测试观察者';
+  const seq = Math.floor(Math.random() * 9000 + 1000);
+  return {
+    url: document.getElementById('gwUrl').value.replace(/\/+$/, ''),
+    token: document.getElementById('gwToken').value.trim(),
+    viewerId: autoRand ? `tester_${seq}` : baseId,
+    nickname: autoRand ? `观众${seq}` : baseNick
+  };
+}
+function headers() {
+  const h = { 'Content-Type': 'application/json' };
+  const t = cfg().token;
+  if (t) h['X-Live-Token'] = t;
+  return h;
+}
+function log(msg) {
+  const el = document.getElementById('logOut');
+  const ts = new Date().toLocaleTimeString();
+  el.textContent = `[${ts}] ${msg}\n` + el.textContent.slice(0, 2200);
+}
+async function postJson(payload) {
+  try {
+    const res = await fetch(`${cfg().url}/cmd`, { method: 'POST', headers: headers(), body: JSON.stringify(payload) });
+    const data = await res.json();
+    log(`${JSON.stringify(payload)} => ${res.status} ${JSON.stringify(data)}`);
+    setTimeout(refreshState, 220);
+  } catch (e) {
+    log(`请求失败: ${e.message}`);
+  }
+}
+function sendCmd(cmd) {
+  const c = cfg();
+  postJson({ viewerId: c.viewerId, nickname: c.nickname, cmd });
+}
+function sendGift(side, giftTier) {
+  const c = cfg();
+  postJson({ viewerId: c.viewerId, nickname: c.nickname, side, giftTier });
+}
+function sendControl(controlAction) {
+  postJson({ viewerId: 'operator', nickname: '巡检员', controlAction });
+}
+async function burstRandomVotes() {
+  const cmds = ['#蓝', '#红', '#蓝', '#查1', '#查2', '#查3', '7', '8', '9'];
+  for (let i = 1; i <= 10; i++) {
+    const cmd = cmds[Math.floor(Math.random() * cmds.length)];
+    await postJson({ viewerId: `bot_${i}_${Date.now() % 999}`, nickname: `观众${i}号`, cmd });
+  }
+}
+async function refreshState() {
+  try {
+    const res = await fetch(`${cfg().url}/state`, { headers: headers() });
+    const s = await res.json();
+    const total = (s.tugBlue || 0) + (s.tugRed || 0);
+    const ratio = total > 0 ? Math.round((s.tugBlue / total) * 100) : 50;
+    document.getElementById('tugFill').style.width = `${ratio}%`;
+    document.getElementById('liveMeta').textContent =
+      `灾种: ${s.disaster || '-'} | 倒计时: ${s.countdownHours}h | 存活: ${s.alive}/${s.total} | 机坪油: ${s.helipadFuel}% | 拔河 蓝${s.tugBlue}:红${s.tugRed} (${s.tugRemainSec}s) | 冠名 蓝${s.sponsoredBlue || 0}:红${s.sponsoredRed || 0} | 锁票: ${s.mysteryLocked ? s.mysteryLockReason : '可投票'}`;
+    document.getElementById('clashBanner').textContent = s.activeClashBanner
+      ? `${s.activeClashBanner}（余 ${s.activeClashRemainSec}s）`
+      : (s.skyEyeActive ? `👁️ 天眼搜查生效中（余 ${s.skyEyeRemainSec}s）` : '');
+    if (Array.isArray(s.suspects) && s.suspects.length > 0) {
+      const dis = s.mysteryLocked ? 'disabled style="opacity:.45;cursor:not-allowed;" title="已锁票"' : '';
+      document.getElementById('suspectRow').innerHTML = s.suspects
+        .map(x => `<button ${dis} onclick="sendCmd('#查${x.slot}')">#查${x.slot} ${x.name} (${x.votes})${s.mysteryLocked ? ' 🔒' : ''}</button>`)
+        .join('');
+    }
+  } catch (e) {
+    document.getElementById('liveMeta').textContent = `未连接网关 (${cfg().url}): ${e.message}`;
+  }
+}
+setInterval(refreshState, 2000);
+refreshState();
+</script>
+</body>
+</html>

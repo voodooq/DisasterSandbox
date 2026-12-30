@@ -18,8 +18,8 @@ public enum EvacAircraftState : byte
 /// <summary>
 /// 城郊固定停机坪与 8 座应急直升机实体：
 /// - 彻底取代旧的四边自由跨线脱离，成为唯一可彻底离开受灾城市的固定特殊载具枢纽；
-/// - 具备稀缺核载（8 座）、最后 5.0h 开放窗口、强制先完成检修并加满 100% 燃油后才可登机、防早期 1 人误飞护栏与极端打击损毁迫降；
-/// - 严格职责隔离：KOL 领袖与解题关键人物必须留城攻坚，严禁乘坐直升机；只有普通非关键市民可在最后 5.0h 自发前往停机坪检修加油并抢占 8 个座位！
+/// - 具备稀缺核载（8 座）、默认 T-5.0h（低进度局 T-6.5h 动态预警）开放窗口、强制先完成检修并加满 100% 燃油后才可登机、防早期 1 人误飞护栏与极端打击损毁迫降；
+/// - 零代码硬禁令：不再强制禁止 KOL 或专家登机，仅在上下文客观提示其职责与起飞门槛，去留 100% 交由 AI 性格自主博弈！
 /// </summary>
 public sealed class EvacuationHelipad
 {
@@ -28,6 +28,8 @@ public sealed class EvacuationHelipad
     public const float DefaultWarmupHours = 1.2f;
     public const float EarlyLaunchCountdownThresholdHours = 4.0f;
     public const float BoardingWindowCountdownHours = 5.0f;
+    public const float EarlyWarningCountdownHours = 6.5f;
+    public const float EarlyWarningProgressThreshold = 0.60f;
 
     public float X { get; init; }
     public float Z { get; init; }
@@ -62,7 +64,7 @@ public sealed class EvacuationHelipad
     public Dictionary<int, float> LastRefuelSimHourByNpc { get; } = new();
 
     /// <summary>
-    /// 最后 5.0h 自发抢修与抢座窗口是否已开启播报
+    /// 停机坪自发抢修与抢座窗口是否已开启播报
     /// </summary>
     public bool FinalWindowAnnounced { get; set; }
 
@@ -71,34 +73,38 @@ public sealed class EvacuationHelipad
     public int SeatsRemaining => IsOperational ? Math.Max(0, Capacity - BoardedNpcIds.Count) : 0;
 
     /// <summary>
-    /// 判断某位 NPC 是否为必须留城统筹与攻坚的关键人物（KOL 或危机解谜核心人物）：
-    /// - 正式 KOL 严禁弃城乘机；
-    /// - 危机仍活跃时，已推进过危机破解（CrisisContributionsCount > 0）或掌握 >= 3 条保密线索且具备专业身份的解题关键人物严禁登机！
-    /// 只有普通无关紧要的市民可自发赶往停机坪抢修抢座。
+    /// 动态判断停机坪开放窗口是否已打开：
+    /// 默认 T-5.0h 开放；若 T-6.5h 时危机综合进度仍低于 60%（全破希望渺茫），提前打开备降整备窗口！
+    /// </summary>
+    public static bool IsWindowOpen(float remainingCountdownHours, float crisisOverallProgressRatio)
+    {
+        if (remainingCountdownHours <= BoardingWindowCountdownHours) return true;
+        return remainingCountdownHours <= EarlyWarningCountdownHours && crisisOverallProgressRatio < EarlyWarningProgressThreshold;
+    }
+
+    /// <summary>
+    /// 已彻底移除灾前/灾爆登机硬禁令：任何人均可按自身性格自主决定留城担当或前往抢修抢座；
+    /// 保留本方法仅用于输出客观的「职责提醒文本」（IsRestrictedFromBoarding 恒返回 false）。
     /// </summary>
     public static bool IsRestrictedFromBoarding(NPCAgent a, bool crisisStillActive, out string reason)
     {
-        if (a.IsKol)
-        {
-            reason = "作为正式KOL领袖，你肩负统筹全城与守护追随者的重任，不能撇下大家独自乘机逃离";
-            return true;
-        }
-        if (crisisStillActive)
-        {
-            if (a.CrisisContributionsCount > 0)
-            {
-                reason = "你是已推进危机破解的核心功臣，必须留在城中完成破局，不能登上直升机";
-                return true;
-            }
-            if (a.KnownClues.Count >= 3 && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation))
-            {
-                reason = "你掌握多条核心危机线索且具备关键专业背景，是破局关键人物，不能登上直升机";
-                return true;
-            }
-        }
-
         reason = string.Empty;
         return false;
+    }
+
+    /// <summary>
+    /// 生成仅供 AI 自我权衡的客观职责提示（非硬禁令，去留 100% 由 AI 决定）
+    /// </summary>
+    public static string GetObjectiveDutyReminder(NPCAgent a, bool crisisStillActive)
+    {
+        if (!crisisStillActive) return string.Empty;
+        if (a.IsKol)
+            return "你是正式KOL领袖，留城可继续统筹破局与保护追随者，但若判断无望也可自决去留";
+        if (a.CrisisContributionsCount > 0)
+            return "你是已推进危机破解的核心功臣，留城有望继续攻克难题，但去留完全由你自决";
+        if (a.KnownClues.Count >= 3 && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation))
+            return "你掌握多条线索且具备专业背景，留城有助于破局，但去留完全由你自决";
+        return string.Empty;
     }
 
     /// <summary>
@@ -137,22 +143,21 @@ public sealed class EvacuationHelipad
 
     /// <summary>
     /// 为 AI 构建客观中性的停机坪情报：
-    /// 明确同步最后 5.0h 窗口状态、当前油量与检修状态（须先检修并加满 100% 油方可登机），以及本人是否属于禁登机的核心人物。
+    /// 明确同步动态开放窗口、储油泵加油与检修状态（须先检毕并加满 100% 油方可登机），以及非强制的客观职责提醒。
     /// </summary>
-    public object BuildBriefForAi(float remainingCountdownHours, NPCAgent? viewer = null, bool crisisStillActive = true)
+    public object BuildBriefForAi(float remainingCountdownHours, NPCAgent? viewer = null, bool crisisStillActive = true, float crisisProgressRatio = 0f)
     {
-        bool finalWindowOpen = remainingCountdownHours <= BoardingWindowCountdownHours;
-        string restrictReason = string.Empty;
-        bool restricted = viewer != null && IsRestrictedFromBoarding(viewer, crisisStillActive, out restrictReason);
-        bool canBoardNow = IsOperational && IsFuelAndCheckReady && SeatsRemaining > 0 && !restricted;
+        bool finalWindowOpen = IsWindowOpen(remainingCountdownHours, crisisProgressRatio) || remainingCountdownHours <= 0f;
+        string dutyReminder = viewer != null ? GetObjectiveDutyReminder(viewer, crisisStillActive) : string.Empty;
+        bool canBoardNow = IsOperational && IsFuelAndCheckReady && SeatsRemaining > 0;
 
         string status = State switch
         {
             EvacAircraftState.Departed  => $"直升机已载{DepartedNpcIds.Count}人飞走，停机坪已空",
             EvacAircraftState.Destroyed => "直升机已损毁报废",
             EvacAircraftState.WarmingUp => $"引擎预热中(剩{MathF.Max(0f, WarmupRequiredHours - WarmupElapsedHours):F1}h，余{SeatsRemaining}座)",
-            EvacAircraftState.ReadyBoarding => $"油满检毕！可登机抢座(仅{Capacity}座，余{SeatsRemaining}座，满员或临爆<=4h起飞)",
-            _ => $"当前油{FuelPercent:F0}%、{(IsInspected ? "已检修" : "尚未检修")}，必须先在停机坪完成检修并加满100%油后才能登机(仅{Capacity}座)"
+            EvacAircraftState.ReadyBoarding => $"油满检毕！8座先到先得(余{SeatsRemaining}座，满员或临爆<=4h起飞)",
+            _ => $"当前油{FuelPercent:F0}%、{(IsInspected ? "已检修" : "尚未检修")}，可用停机坪储油泵加油(不扣个人口粮)，满100%并检毕后即可登机(仅{Capacity}座)"
         };
 
         return new
@@ -166,8 +171,8 @@ public sealed class EvacuationHelipad
             readyToBoard = IsFuelAndCheckReady,
             finalWindowOpen,
             hp = $"{Integrity * 100f:F0}%",
-            canIEnterAircraft = restricted ? false : (bool?)true,
-            restrictedReason = restricted ? restrictReason : null,
+            canIEnterAircraft = true,
+            dutyNote = string.IsNullOrWhiteSpace(dutyReminder) ? null : dutyReminder,
             canBoardNow,
             note = status
         };

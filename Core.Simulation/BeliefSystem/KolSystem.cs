@@ -796,7 +796,8 @@ public sealed class KolSystem
             a.SuppliesDays = MathF.Max(0f, a.SuppliesDays - baseConsume * mul * a.FoodConsumptionMultiplier);
 
             // 囤货或掠夺动作可获取物资，余粮自动上缴所属 KOL 势力公共粮仓！
-            if (a.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+            // 注意：纯 AI 模式下彻底取消“随地凭空印粮”，改由 SimulationEngine.StepSupermarketSupplies 从有限库存超市实地限量领取、或通过 StepLootConflicts/互助转移现有存粮！
+            if (!pureAiMode && a.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
             {
                 float gatherRate = a.CurrentAction == ActionType.LootSupplies ? 0.55f : 0.42f;
                 float gained = gatherRate * dtHours;

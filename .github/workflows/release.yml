@@ -22,7 +22,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. 核心单元测试门禁（81 项 xUnit 全部通过后才进入双平台打包）
+  # 1. 核心单元测试门禁（235 项 xUnit 全部通过后才进入双平台打包）
   # =========================================================================
   test:
     name: Core Simulation & LLMBridge Tests
@@ -207,6 +207,10 @@ jobs:
 
           Copy-Item "release-assets/windows/*" "dist/windows/" -Force
           Copy-Item "LICENSE" "dist/windows/LICENSE.txt" -Force
+          if (Test-Path "LiveTestPanel.html") { Copy-Item "LiveTestPanel.html" "dist/windows/LiveTestPanel.html" -Force }
+          New-Item -ItemType Directory -Force -Path "dist/windows/Assets/Models/Kaiju" | Out-Null
+          Copy-Item "Engine.Presentation/Assets/Models/Kaiju/kaiju_roster.json" "dist/windows/Assets/Models/Kaiju/" -Force
+          Copy-Item "Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png" "dist/windows/Assets/Models/Kaiju/" -Force
 
           $tag = "${{ needs.test.outputs.release_tag }}"
           $zipPath = "release/DisasterSandbox-$tag-Windows-x64.zip"
@@ -381,6 +385,10 @@ jobs:
           tr -d '\r' < release-assets/macos/Launch_Cloud_API.command > dist/macos/Launch_Cloud_API.command
           cp release-assets/macos/README_macOS.txt dist/macos/
           cp LICENSE dist/macos/LICENSE.txt
+          [ -f LiveTestPanel.html ] && cp LiveTestPanel.html dist/macos/LiveTestPanel.html || true
+          mkdir -p dist/macos/Assets/Models/Kaiju
+          cp Engine.Presentation/Assets/Models/Kaiju/kaiju_roster.json dist/macos/Assets/Models/Kaiju/
+          cp Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png dist/macos/Assets/Models/Kaiju/
           chmod +x dist/macos/Launch_Local_LLM.command dist/macos/Launch_Cloud_API.command
 
           TAG="${{ needs.test.outputs.release_tag }}"
@@ -434,11 +442,13 @@ jobs:
 
           本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，且已**完整内置精简版 Kenney CC0 3D 皮肤资产**（15 款男女/僵尸角色、4 类载具、21 款商业摩天楼与郊区民房、树木、4-bit 模块化正交道路与红绿灯/路灯/高速龙门牌），解压即享高质感 3D 城市画面！
 
-          ### ✨ 本版核心亮点（113 / 113 项单测全量通过）
-          - **正交方格现代都市 × 4-bit 模块化自动拼路**：彻底取消 45° 斜路重叠，统一 20m 正交格网，配备中央矩形公园资料馆、克制斑马线、北山连续挖方路基爬坡大道与 90° 退让街区建筑。
-          - **城郊固定停机坪 + 8 座 3D 应急直升机（每局 1 架次）**：移除四边免费自动脱离，新增垂直专路直达的停机坪、增量加油检修、防前期 1 人误起飞护栏、毁机迫降及与跨代托付遗物（`entrusted_note`）无缝打通。
-          - **物理防速通危机解谜节拍**：禁止初始线索剧透答案，收紧 4 档单次进度上限（`35%/30%/25%/22%`）与硬性核验冷却（`2.2h~4.0h`，零蚂蚁搬家），新增 50% 半成品拦截、60% 实体工具/KOL 组织门槛与 75% 双人协作收口。
-          - **单人真 SSE 流式独立 AI 人格 & 5 档节拍控制**：支持本地大模型（字节级静态前缀缓存）与云端 API，左侧面板实时调节思考间隔（`0s ~ 12s`），22 类动态灾难与跨世代废墟考古全部零人为护盘演化。
+          ### ✨ 本版核心亮点（v1.3.0 · 235 / 235 项单测全量通过）
+          - **V2-A 背山面海立体微缩沙盘 × 26° 长焦观演**：西北圆润岩山森林 + 中部紧凑城镇 + 东北高台停机坪 + 东南沙滩与半透明树脂切面海湾（海啸动态涨潮 / 极寒冰封），叠加地质剖面底座、日落暖桃金无接缝影棚底板与 4 级阴影。
+          - **全灾种统一 6s 登场 & 4s 满破拦截演出管线（`DisasterOnsetDirector`）**：覆盖 7 大视觉演出家族（海啸先退潮再冲岸 / 极寒速冻海湾与屋顶 / 主街地震连爆永久弹坑 / 火山陨石白烟弧线 / 磁暴暖光骤灭巨雷 / 疫病毒雾转枯绿 / 怪兽 5 原型登场），配套衰减震屏、FOV 冲击脉冲（`26°→23.5°→26°`）、3.2s 红金/蓝金电影告警标题带与撞击帧 P0 零扣时 34px 目击字幕。
+          - **Quaternius CC0 全谱系怪兽入侵（5 大原型 + 互补双兽）**：内置 `Big/Dino`、`Big/Yeti`、`Flying/Dragon_Evolved`、`Flying/Squidle`、`Flying/Armabee_Evolved`（+ 2.5m 子体）与 `Atlas_Monsters.png`；专属 6 步声呐/频率/次声波驱离蓝图、T-12h 外围阴影前兆、Ⅳ 级双兽隔 20s 错峰二连演出，支持改 `kaiju_roster.json` 热插拔新怪兽。
+          - **P2/P3 16:9 纯净观演、红蓝 PK 与 24×7 无人值守自动连播**：默认无边框真全屏（`F11` 切换，`F2` 双向切换完整科研 UI），全结局动态落幕演出结束后自动加载下一场灾难（演出期 0 Token 浪费）；内置 `LiveTestPanel.html`（`127.0.0.1:18765`）与怪兽局专属 12s 对冲（高频干扰弹 vs 生物信息素狂化）。
+          - **第二期「暗流」破坏者（内奸）× NVIDIA NIM 双 Key 容灾 × 方案 B 自由思考**：支持 `off/random/fixed2` 内奸模式与观察者透视开关；多 Key 轮询 429 自动隔离换 Key；松绑模板强制口吻与跨步去重。
+          - **三层 `.bat` 环境变量配置**：默认 `DISASTER_INTENSITY=high`、`DISASTER_CATEGORY=mixed`（混合随机）、`DISASTER_TYPE=`（留空走大类，填写可直接锁定 `kaiju_duo` / `tsunami` / `blizzard` / `nuke` 等单灾种）。
 
           ---
 
