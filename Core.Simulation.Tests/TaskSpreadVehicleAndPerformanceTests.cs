@@ -386,9 +386,9 @@ public sealed class TaskSpreadVehicleAndPerformanceTests
     public async Task SamplingGuardrails_IsolatesMainThoughtAndCrisisEval_AndFallsBackOnPenalty400()
     {
         // 1. 参数常量护栏校验
-        Assert.Equal(0.80, DualTrackLLMClient.MainThoughtTemperature);
-        Assert.Equal(0.30, DualTrackLLMClient.MainThoughtPresencePenalty);
-        Assert.Equal(0.10, DualTrackLLMClient.MainThoughtFrequencyPenalty);
+        Assert.Equal(0.62, DualTrackLLMClient.MainThoughtTemperature);
+        Assert.Equal(0.08, DualTrackLLMClient.MainThoughtPresencePenalty);
+        Assert.Equal(0.02, DualTrackLLMClient.MainThoughtFrequencyPenalty);
         Assert.True(DualTrackLLMClient.CrisisEvalTemperature <= 0.20);
 
         Assert.Contains("monologue(<=36字", DualTrackLLMClient.StaticSingleStreamingSystemPrompt);
@@ -409,9 +409,9 @@ public sealed class TaskSpreadVehicleAndPerformanceTests
 
         Assert.NotNull(dir);
         Assert.True(handler.CapturedBodies.Count >= 2);
-        Assert.Contains("\"temperature\":0.8", handler.CapturedBodies[0]);
-        Assert.Contains("\"presence_penalty\":0.3", handler.CapturedBodies[0]);
-        Assert.Contains("\"frequency_penalty\":0.1", handler.CapturedBodies[0]);
+        Assert.Contains("\"temperature\":0.62", handler.CapturedBodies[0]);
+        Assert.Contains("\"presence_penalty\":0.08", handler.CapturedBodies[0]);
+        Assert.Contains("\"frequency_penalty\":0.02", handler.CapturedBodies[0]);
         Assert.Contains("voiceStyle", handler.CapturedBodies[0]);
         Assert.Contains("avoidRepeat", handler.CapturedBodies[0]);
         Assert.DoesNotContain("presence_penalty", handler.CapturedBodies[^1]);

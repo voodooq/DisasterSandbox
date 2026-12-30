@@ -516,6 +516,15 @@ public sealed class KaijuInvasionTests
     }
 
     [Fact]
+    public void IsPlausibleCrisisAttempt_AcceptsKaijuContainmentActions()
+    {
+        Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("布设声呐阵列定位巨兽地脉"));
+        Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("研制次声波驱离发射器"));
+        Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("在海岸前沿完成供能并网"));
+        Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("协同防线疏散外围民众"));
+    }
+
+    [Fact]
     public void StaticSystemPrompt_Sha256RemainsStrictlyLocked()
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt);

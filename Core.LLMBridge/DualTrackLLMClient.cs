@@ -188,9 +188,10 @@ public sealed class DualTrackLLMClient : IDisposable
         return $"别重复你刚想过的「{string.Join(" / ", lastThoughts)}」，换新角度说话";
     }
 
-    public const double MainThoughtTemperature = 0.80;
-    public const double MainThoughtPresencePenalty = 0.30;
-    public const double MainThoughtFrequencyPenalty = 0.10;
+    // 主思考采样参数：稳守严格 JSON 合规率（避免过高 penalty 惩罚 JSON 键名/标点导致畸形率暴增）同时保留自然口语多样性
+    public const double MainThoughtTemperature = 0.62;
+    public const double MainThoughtPresencePenalty = 0.08;
+    public const double MainThoughtFrequencyPenalty = 0.02;
     public const double CrisisEvalTemperature = 0.15;
 
     private static readonly JsonSerializerOptions CompactJsonOptions = new()
@@ -933,13 +934,13 @@ public sealed class DualTrackLLMClient : IDisposable
                     else
                         hintsSb.Append("社会分工提示:当前危机阶段正等待专业能力者备齐实体装备或达标KOL带队协作，请勿单人盲目碰壁！请把精力放在同等重要的协作与生存事务：推举或加入KOL凝聚团队(becomeKol/endorseNpcId/followKolId)、找专业同伴@互通线索、囤粮自保或修建郊区地堡;");
                 }
-                else if (npc.KnownClues.Count >= 2 && (isSpecialist || hasTool || npc.IsKol))
+                else if (npc.KnownClues.Count >= 1 && (isSpecialist || hasTool || npc.IsKol))
                 {
-                    hintsSb.Append($"你手头有{npc.KnownClues.Count}条线索且具备专业/装备或领袖身份，可酌情配合或牵头破局，也可按私心自保;");
+                    hintsSb.Append($"你手头有{npc.KnownClues.Count}条线索且具备专业/装备或领袖身份；若决定实质推进当前线索阶段，务必填写crisisAction:{{approach:\"具体实操<=36字\",partnerNpcId:同伴id}}(仅在speech说去查不会触发判定)，也可按私心先自保;");
                 }
                 else
                 {
-                    hintsSb.Append("灾前态度完全随你性格：可以关心破局，也可观望吐槽、怀疑谣言、先囤粮修地堡或找人拌嘴，不必强求合作;");
+                    hintsSb.Append("灾前态度完全随你性格(观望/囤粮/修地堡/拌嘴皆可)；若想尝试破局排查务必填写crisisAction:{approach:\"具体操作\",partnerNpcId:同伴id}(只靠speech口头说不计入推进);");
                 }
             }
             if (hasArchiveCtx)
