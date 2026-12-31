@@ -841,24 +841,24 @@ public sealed class CityLayout
         int supGx  = WorldToGrid(SupermarketPoint.X);
         int supGz  = WorldToGrid(SupermarketPoint.Z);
 
-        // 1. 优先安放医院与超市两座地标商业楼（正门严格朝南 0° 面向东西主干道斑马线，退让 >= 4.2m！）
+        // 1. 优先安放医院与超市两座地标商业楼（正门严格朝南 0° 面向东西主干道斑马线，碰撞箱严格对齐 GLB 真实外墙！）
         void PlaceLandmarkBuilding(int gx, int gz, bool isHospital, bool isSupermarket)
         {
             float bx = GridToWorld(gx);
             float bz = GridToWorld(gz);
             if (_roadTileLookup.ContainsKey((gx, gz))) return;
             float baseY = SampleRawTerrainHeight(bx, bz);
-            const float scale = 11.2f;
-            const float halfExt = 5.4f; // 距路格边界 10.0m -> 净退让 4.6m >= 4.0m！
+            int variant = isHospital ? 0 : 1;
+            var (scale, halfW, halfD) = ComputeRealBuildingBounds(BuildingKind.Commercial, variant, 11.2f, 0f, maxHalfExtent: 5.8f);
             Buildings.Add(new BuildingFootprint(
                 Id: buildingId++,
                 Kind: BuildingKind.Commercial,
-                VariantIndex: isHospital ? 0 : 1,
+                VariantIndex: variant,
                 CenterX: bx,
                 CenterZ: bz,
                 BaseY: baseY,
-                HalfWidth: halfExt,
-                HalfDepth: halfExt,
+                HalfWidth: halfW,
+                HalfDepth: halfD,
                 Scale: scale,
                 RotationY: 0f, // 正面朝南(+Z)正对东西主轴
                 IsSupermarket: isSupermarket,
@@ -921,26 +921,23 @@ public sealed class CityLayout
                     kind = skyscraper ? BuildingKind.Skyscraper : BuildingKind.Commercial;
                     if (skyscraper)
                     {
-                        scale = 8.4f + (float)rng.NextDouble() * 1.4f; // 占地 ~11.2m × 11.2m，高 25~32m
-                        halfW = 5.6f;
-                        halfD = 5.6f;
+                        float rawScale = 8.4f + (float)rng.NextDouble() * 1.4f;
                         variant = rng.Next(0, 5);
+                        (scale, halfW, halfD) = ComputeRealBuildingBounds(kind, variant, rawScale, rotY, maxHalfExtent: 5.9f);
                     }
                     else
                     {
-                        scale = 10.2f + (float)rng.NextDouble() * 1.6f; // 占地 ~10.8m × 10.8m，高 13~17m
-                        halfW = 5.4f;
-                        halfD = 5.4f;
+                        float rawScale = 10.2f + (float)rng.NextDouble() * 1.6f;
                         variant = rng.Next(0, 8);
+                        (scale, halfW, halfD) = ComputeRealBuildingBounds(kind, variant, rawScale, rotY, maxHalfExtent: 5.8f);
                     }
                 }
                 else
                 {
                     kind = BuildingKind.SuburbanHouse;
-                    scale = 7.6f + (float)rng.NextDouble() * 1.4f; // 占地 ~10.2m × 9.6m，舒适郊区独栋民居
-                    halfW = 5.1f;
-                    halfD = 4.9f;
+                    float rawScale = 7.6f + (float)rng.NextDouble() * 1.4f;
                     variant = rng.Next(0, 8);
+                    (scale, halfW, halfD) = ComputeRealBuildingBounds(kind, variant, rawScale, rotY, maxHalfExtent: 5.6f);
                 }
 
                 // 严格校验：避开东南海湾与沙滩，与全部邻近道路边缘退让 >= 4.0m，无建筑重叠
@@ -979,6 +976,7 @@ public sealed class CityLayout
                 && !IsInsideAnyBuilding(sx, sz, padding: 9f))
             {
                 float baseY = SampleRawTerrainHeight(sx, sz);
+                var (shScale, shHalfW, shHalfD) = ComputeRealBuildingBounds(BuildingKind.MountainShelter, i % 4, 8.2f, 0f, maxHalfExtent: 5.6f);
                 Buildings.Add(new BuildingFootprint(
                     Id: buildingId++,
                     Kind: BuildingKind.MountainShelter,
@@ -986,9 +984,9 @@ public sealed class CityLayout
                     CenterX: sx,
                     CenterZ: sz,
                     BaseY: baseY,
-                    HalfWidth: 5.2f,
-                    HalfDepth: 5.0f,
-                    Scale: 8.2f,
+                    HalfWidth: shHalfW,
+                    HalfDepth: shHalfD,
+                    Scale: shScale,
                     RotationY: 0f,
                     IsSupermarket: false,
                     IsHospital: false));
@@ -1097,8 +1095,70 @@ public sealed class CityLayout
         return _buildingBuckets[gz * BuildingGridRes + gx];
     }
 
+    /// <summary>
+    /// 基于实测 Kenney .glb 局部半宽/半深比例计算真实世界碰撞箱并按 RotationY 互换宽深；
+    /// 过宽型号（如 building-e、building-type-b/d）等比收尺至 maxHalfExtent 内，杜绝视觉墙越界压人行道或造成“假穿墙/假撞墙”。
+    /// </summary>
+    public static (float Scale, float HalfWidth, float HalfDepth) ComputeRealBuildingBounds(
+        BuildingKind kind,
+        int variant,
+        float desiredScale,
+        float rotationY,
+        float maxHalfExtent = 5.8f)
+    {
+        (float rawHx, float rawHz) = kind switch
+        {
+            BuildingKind.Skyscraper => (variant % 5) switch
+            {
+                0 => (0.68f, 0.68f),
+                1 => (0.68f, 0.68f),
+                2 => (0.64f, 0.69f),
+                3 => (0.64f, 0.69f),
+                _ => (0.65f, 0.62f)
+            },
+            BuildingKind.Commercial => (variant % 8) switch
+            {
+                0 => (0.44f, 0.47f), // building-a
+                1 => (0.49f, 0.47f), // building-b (超市)
+                2 => (0.44f, 0.55f), // building-c
+                3 => (0.42f, 0.45f), // building-d
+                4 => (0.82f, 0.50f), // building-e（实测宽 1.64，不收尺会越界 3.8m）
+                5 => (0.42f, 0.52f), // building-f
+                6 => (0.49f, 0.46f), // building-g
+                _ => (0.44f, 0.50f)  // building-h
+            },
+            _ => (variant % 8) switch // SuburbanHouse / MountainShelter
+            {
+                0 => (0.65f, 0.51f),
+                1 => (0.91f, 0.57f),
+                2 => (0.64f, 0.51f),
+                3 => (0.88f, 0.51f),
+                4 => (0.65f, 0.51f),
+                5 => (0.71f, 0.70f),
+                6 => (0.73f, 0.59f),
+                _ => (0.65f, 0.46f)
+            }
+        };
+
+        float rawMax = MathF.Max(rawHx, rawHz);
+        float scale = rawMax * desiredScale > maxHalfExtent ? maxHalfExtent / rawMax : desiredScale;
+        float hw = rawHx * scale;
+        float hd = rawHz * scale;
+
+        if (MathF.Abs(MathF.Sin(rotationY)) > 0.5f)
+            (hw, hd) = (hd, hw);
+
+        // 留出 0.15m 屋檐余量防止人物肩部贴擦 3D 外墙
+        return (scale, hw + 0.15f, hd + 0.15f);
+    }
+
     public bool IsInsideAnyBuilding(float x, float z, float padding = 0f)
     {
+        // 与 PushOutOfBuildings 保持一致，纳入中央资料馆主大厅与立柱 AABB
+        if (MathF.Abs(x - LibraryPoint.X) <= 6.6f + padding &&
+            MathF.Abs(z - LibraryPoint.Z) <= 6.5f + padding)
+            return true;
+
         for (int i = 0; i < Buildings.Count; i++)
         {
             var b = Buildings[i];
@@ -1107,6 +1167,95 @@ public sealed class CityLayout
                 return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// 检测 2D 直线段是否穿过任意建筑碰撞体（用于防止 NPC 朝墙另一侧直线硬顶鬼畜）
+    /// </summary>
+    public bool IsSegmentBlockedByBuilding(float x1, float z1, float x2, float z2, float padding = 0.5f)
+    {
+        float dx = x2 - x1;
+        float dz = z2 - z1;
+        float dist = MathF.Sqrt(dx * dx + dz * dz);
+        if (dist < 1.0f) return false;
+        int steps = Math.Clamp((int)MathF.Ceiling(dist / 2.0f), 2, 48);
+        for (int i = 1; i < steps; i++)
+        {
+            float t = i / (float)steps;
+            float px = x1 + dx * t;
+            float pz = z1 + dz * t;
+            if (IsInsideAnyBuilding(px, pz, padding))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 为位于建筑底座内的地标 POI（如超市、医院、资料馆）计算外部人行道入口坐标与外法向。
+    /// 优先朝向正南主干道（+Z），至少在建筑 AABB 外侧留出 minClearance 缓冲，避免把建筑正中心作为步行终点。
+    /// </summary>
+    public (float X, float Z, float OutDirX, float OutDirZ) ComputeBuildingSidewalkEntry(
+        float centerX,
+        float centerZ,
+        float minClearance = 3.2f)
+    {
+        float bCx, bCz, bHw, bHd;
+        bool found = false;
+
+        if (MathF.Abs(centerX - LibraryPoint.X) <= 6.6f + 1.5f &&
+            MathF.Abs(centerZ - LibraryPoint.Z) <= 6.5f + 1.5f)
+        {
+            bCx = LibraryPoint.X;
+            bCz = LibraryPoint.Z;
+            bHw = 6.6f;
+            bHd = 6.5f;
+            found = true;
+        }
+        else
+        {
+            bCx = centerX; bCz = centerZ; bHw = 0f; bHd = 0f;
+            var bucket = GetBuildingBucket(centerX, centerZ);
+            for (int k = 0; k < bucket.Count; k++)
+            {
+                var b = Buildings[bucket[k]];
+                if (MathF.Abs(centerX - b.CenterX) <= b.HalfWidth + 1.5f &&
+                    MathF.Abs(centerZ - b.CenterZ) <= b.HalfDepth + 1.5f)
+                {
+                    bCx = b.CenterX;
+                    bCz = b.CenterZ;
+                    bHw = b.HalfWidth;
+                    bHd = b.HalfDepth;
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if (!found)
+            return (centerX, centerZ, 0f, 1f);
+
+        float clr = MathF.Max(2.5f, minClearance);
+        // 超市、医院与资料馆正门均朝向南侧主干道（+Z），其次东/西/北择优选取最开阔的门前空地
+        (float cx, float cz, float ox, float oz)[] candidates =
+        {
+            (bCx, bCz + bHd + clr, 0f, 1f),
+            (bCx + bHw + clr, bCz, 1f, 0f),
+            (bCx - bHw - clr, bCz, -1f, 0f),
+            (bCx, bCz - bHd - clr, 0f, -1f)
+        };
+
+        float bound = HalfSize * 0.94f;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            var c = candidates[i];
+            if (MathF.Abs(c.cx) > bound || MathF.Abs(c.cz) > bound) continue;
+            if (!IsInsideAnyBuilding(c.cx, c.cz, padding: 2.0f) && !IsInDeepWater(c.cx, c.cz))
+                return c;
+        }
+
+        // 兜底：若四面紧凑，沿正南方向推至建筑缓冲外
+        var (fx, fz) = PushOutOfBuildings(candidates[0].cx, candidates[0].cz, radius: 2.6f);
+        return (fx, fz, 0f, 1f);
     }
 
     public (float x, float z) PushOutOfBuildings(float x, float z, float radius = 0.8f)

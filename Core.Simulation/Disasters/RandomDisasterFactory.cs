@@ -9,8 +9,9 @@ public enum DisasterCategoryPreset : byte
 {
     Mixed = 0,   // 混合随机灾害（默认：~35% 怪兽 + 65% 自然与其他交替）
     Natural = 1, // 自然灾害（气象/地质/水灾/极旱/野火，严禁混入怪兽/外星/战争/丧尸）
-    Kaiju = 2,   // 怪兽灾害（100% 怪兽入侵：Ⅲ 级随机单兽 / Ⅳ 级互补双兽）
-    Other = 3    // 其他灾害（工业泄漏/纳米云/孢子/瘟疫/核弹/丧尸/外星/全面战争）
+    Kaiju = 2,        // 怪兽灾害（100% 怪兽入侵：Ⅲ 级随机单兽 / Ⅳ 级互补双兽）
+    Other = 3,        // 其他灾害（工业泄漏/纳米云/孢子/瘟疫/核弹/丧尸/外星/全面战争）
+    BroadcastSafe = 4 // 直播安全包（屏蔽核战/核爆/丧尸/战争/瘟疫/剧毒化工，保留合规自然与奇幻怪兽）
 }
 
 /// <summary>
@@ -98,6 +99,7 @@ public static class RandomDisasterFactory
             "natural" or "nature" or "nat" or "自然" or "自然灾害" => DisasterCategoryPreset.Natural,
             "kaiju" or "monster" or "monsters" or "beast" or "怪兽" or "怪兽灾害" or "巨兽" => DisasterCategoryPreset.Kaiju,
             "other" or "scifi" or "bio" or "war" or "manmade" or "其他" or "其他灾害" or "其它" => DisasterCategoryPreset.Other,
+            "broadcast_safe" or "safe" or "live_safe" or "直播安全" or "安全包" => DisasterCategoryPreset.BroadcastSafe,
             _ => DisasterCategoryPreset.Mixed
         };
     }
@@ -203,6 +205,8 @@ public static class RandomDisasterFactory
     public static bool IsPrototypeInCategory(string name, DisasterCategoryPreset category)
     {
         if (category == DisasterCategoryPreset.Mixed) return true;
+        if (category == DisasterCategoryPreset.BroadcastSafe)
+            return Live.BroadcastContentGuard.IsBroadcastSafeDisasterTitle(name);
         if (category == DisasterCategoryPreset.Kaiju)
             return name.Contains("怪兽", StringComparison.Ordinal) || name.Contains("巨兽", StringComparison.Ordinal);
 
@@ -236,6 +240,15 @@ public static class RandomDisasterFactory
         {
             bool dualKaiju = intensityPreset == DisasterIntensityPreset.AbyssTier4
                 || (intensityPreset == DisasterIntensityPreset.HighRiskApocalypse && rng.NextDouble() < 0.48);
+            var kaijuMod = new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: dualKaiju) };
+            ApplyIntensityPresetToModules(kaijuMod, intensityPreset, seed);
+            return kaijuMod;
+        }
+        if (category == DisasterCategoryPreset.BroadcastSafe && rng.NextDouble() < 0.30)
+        {
+            // 直播安全包允许 30% 奇幻怪兽出场，其余 70% 走严格过滤后的合规自然灾害
+            bool dualKaiju = intensityPreset == DisasterIntensityPreset.AbyssTier4
+                || (intensityPreset == DisasterIntensityPreset.HighRiskApocalypse && rng.NextDouble() < 0.45);
             var kaijuMod = new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: dualKaiju) };
             ApplyIntensityPresetToModules(kaijuMod, intensityPreset, seed);
             return kaijuMod;
@@ -595,8 +608,15 @@ public static class RandomDisasterFactory
         var eligible = new List<int>(Prototypes.Length);
         for (int i = 0; i < Prototypes.Length; i++)
         {
-            if (category == DisasterCategoryPreset.Mixed || Prototypes[i].Category == category)
-                eligible.Add(i);
+            bool ok = category switch
+            {
+                DisasterCategoryPreset.Mixed => true,
+                DisasterCategoryPreset.BroadcastSafe =>
+                    Prototypes[i].Category == DisasterCategoryPreset.Natural
+                    && Live.BroadcastContentGuard.IsBroadcastSafeDisasterTitle(Prototypes[i].Name),
+                _ => Prototypes[i].Category == category
+            };
+            if (ok) eligible.Add(i);
         }
         if (eligible.Count == 0)
         {

@@ -231,6 +231,7 @@ public sealed class SimulationEngine
     private readonly bool[] _wasAlive;
     private float _lootConflictTimerSec;
     private float _faceToFaceTimerSec;
+    private readonly Dictionary<(int, int), float> _pairClueExchangeSimHour = new();
     private float _lastClueFeedSimHour = -99f;
     private int _clueFeedBroadcastCount;
     private float _lastTeachFeedSimHour = -99f;
@@ -621,12 +622,40 @@ public sealed class SimulationEngine
         if (eval.StepCompleted && rawDelta < 60) rawDelta = 100;
 
         // 协作与特殊能力者门槛（已取消人为时间冷却限制，100% 考验 AI 能否识别专业分工、现场携带实体装备并真正团队合作！）：
-        // 1) 单次推进上限（Ⅰ~Ⅳ级 24%/22%/20%/18%），杜绝 2~3 人传球 20 分钟速通灭城危机；
-        // 2) 禁止同一人连续独自推进同一步（换另一位同伴接力可立即推进，零时间等待）。
-        int singleCap = Math.Clamp(CrisisPlan.DifficultySpec.SingleAttemptProgressCap, 15, 30);
+        // 提质减次：保留全部物理门槛（28m 面对面协同、实体装备、KOL 节点、跨步防复读、同人禁连推）：
+        // - 常规推进：受基础单次上限（Ⅰ~Ⅳ级 24%/22%/20%/18%）约束；
+        // - 满足实体装备或 28m 面对面专业协同的高质量推进：单次上调至 25%；
+        // - 关键专业对口 + 28m 双人实地协同且持有实体装备：最高可达 30%（匹配少数骨干真实配额，空喊仍为 0）。
+        int baseSingleCap = Math.Clamp(CrisisPlan.DifficultySpec.SingleAttemptProgressCap, 15, 30);
+        int onsitePeersNow = 0;
+        float peerR2 = 28f * 28f;
+        for (int pi = 0; pi < Agents.Count; pi++)
+        {
+            var peer = Agents[pi];
+            if (peer.Id == actor.Id || !peer.IsAlive || peer.HasEscapedRegion || peer.IsExposedOrExpelled) continue;
+            float pdx = peer.X - actor.X;
+            float pdz = peer.Z - actor.Z;
+            if (pdx * pdx + pdz * pdz <= peerR2) onsitePeersNow++;
+        }
+        int onsiteToolsNow = CrisisSolutionPlan.CountOnsiteTools(actor, Agents, radiusMeters: 28f);
+        bool actorIsSpecialist = CrisisSolutionPlan.IsSpecialistOccupation(actor.Occupation);
+        bool hasQualityOnsiteSynergy = onsiteToolsNow >= 1 || (actorIsSpecialist && onsitePeersNow >= 1);
+        bool hasEliteDualLanding = actorIsSpecialist && onsitePeersNow >= 1 && onsiteToolsNow >= 1;
+        int singleCap = hasEliteDualLanding
+            ? Math.Max(baseSingleCap, 30)
+            : (hasQualityOnsiteSynergy ? Math.Max(baseSingleCap, 25) : baseSingleCap);
+
         int delta = (eval.Advanced || eval.StepCompleted || rawDelta > 0)
             ? Math.Min(Math.Max(rawDelta, eval.StepCompleted ? singleCap : 0), singleCap)
             : 0;
+        // 若裁判本身判出实质性推进（rawDelta >= 12 且无缺项）且现场真满足高质量协同/精英双人落地，适度兑现提质加成
+        if (delta > 0 && rawDelta >= 12 && !HasPartialGapOrNoOnsiteFeedback(eval.Feedback))
+        {
+            if (hasEliteDualLanding)
+                delta = Math.Clamp(Math.Max(delta, 30), delta, 30);
+            else if (hasQualityOnsiteSynergy)
+                delta = Math.Clamp(Math.Max(delta, 25), delta, 25);
+        }
 
         // 收口期防过度拒签保护（progress >= 90%）：
         // 若本地裁判因“进度已达97%/已近完成/无新维度”过度抠门判 0 推进，但行动者已换人、方案切题有具体动作、
@@ -3008,6 +3037,11 @@ public sealed class SimulationEngine
                         desiredVz = (dz / dist) * arriveSpeed;
                     }
                 }
+                else if (hasWalkGoal && TryHoldAtBuildingPoiStop(npc, wGoalLabel, wGoalX, wGoalZ, speedMps, out desiredVx, out desiredVz))
+                {
+                    // 抵达超市/医院/资料馆门前停靠环工位后平滑驻足，绝不再围着建筑无意义绕路走死圈
+                    npc.WalkEdgeId = -1;
+                }
                 else
                 {
                     // 默认秩序模式：严格沿真实道路右侧人行道行进；刚从危险跨路脱险时优先吸附至附近无火道路
@@ -3071,33 +3105,67 @@ public sealed class SimulationEngine
                     }
                 }
 
-                // 轻柔右手礼让避碰（仅在行走时对 1.3m 内极近行人施加温和侧向滑移，绝不硬弹造成反复撞击抽动）
+                // 轻量 2D 社交距离分离力（触发半径 2.0m，覆盖步行与站立态，防止人群在超市门口或汇合点叠罗汉）
                 float desSpeedSq = desiredVx * desiredVx + desiredVz * desiredVz;
-                if (desSpeedSq > 0.04f)
+                _spatial.QueryRadius(npc, 2.0f, _neighborBuf);
+                int checkCount = Math.Min(6, _neighborBuf.Count);
+                float steerX = 0f, steerZ = 0f;
+                for (int s = 0; s < checkCount; s++)
                 {
-                    _spatial.QueryRadius(npc, 1.35f, _neighborBuf);
-                    int checkCount = Math.Min(3, _neighborBuf.Count);
-                    float steerX = 0f, steerZ = 0f;
-                    for (int s = 0; s < checkCount; s++)
+                    var other = _neighborBuf[s];
+                    if (other.Id == npc.Id || !other.IsAlive || other.VehicleId != null
+                        || other.ShelteredInId.HasValue || other.IsBoardedEvacAircraft || other.HasEscapedRegion)
+                        continue;
+
+                    float rx = npc.X - other.X;
+                    float rz = npc.Z - other.Z;
+                    float d2 = rx * rx + rz * rz;
+                    if (d2 >= 4.0f) continue;
+
+                    float d, nx, nz;
+                    if (d2 <= 0.002f)
                     {
-                        var other = _neighborBuf[s];
-                        if (other.VehicleId != null) continue;
-                        float rx = npc.X - other.X;
-                        float rz = npc.Z - other.Z;
-                        float d2 = rx * rx + rz * rz;
-                        if (d2 > 0.002f && d2 < 1.82f)
-                        {
-                            float d = MathF.Sqrt(d2);
-                            float w = (1.35f - d) / 1.35f; // 平滑线性衰减，不突变
-                            float nx = rx / d;
-                            float nz = rz / d;
-                            // 结合温和径向分离 + 右手侧向礼让切向 (-nz, nx)，彻底杜绝迎面顶牛死锁抽动
-                            steerX += (nx * 0.45f - nz * 0.35f) * w;
-                            steerZ += (nz * 0.45f + nx * 0.35f) * w;
-                        }
+                        // 完全重合时按 ID 确定性微偏推开，杜绝除零死叠
+                        float ang = ((npc.Id * 2.399963f) + (other.Id < npc.Id ? 0f : MathF.PI));
+                        nx = MathF.Cos(ang);
+                        nz = MathF.Sin(ang);
+                        d = 0.05f;
                     }
-                    desiredVx += steerX * 0.9f;
-                    desiredVz += steerZ * 0.9f;
+                    else
+                    {
+                        d = MathF.Sqrt(d2);
+                        nx = rx / d;
+                        nz = rz / d;
+                    }
+
+                    float w = (2.0f - d) / 2.0f; // 线性平滑衰减
+                    if (desSpeedSq > 0.04f)
+                    {
+                        // 行走时：径向分离 + 右手侧向礼让切向 (-nz, nx)，避免迎面顶牛
+                        steerX += (nx * 0.65f - nz * 0.35f) * w;
+                        steerZ += (nz * 0.65f + nx * 0.35f) * w;
+                    }
+                    else
+                    {
+                        // 站立聚集时：仅柔和纯径向散开成环形/队列
+                        steerX += nx * w;
+                        steerZ += nz * w;
+                    }
+                }
+                if (steerX != 0f || steerZ != 0f)
+                {
+                    float pushGain = desSpeedSq > 0.04f ? 1.05f : 1.15f;
+                    float px = steerX * pushGain;
+                    float pz = steerZ * pushGain;
+                    float pLen = MathF.Sqrt(px * px + pz * pz);
+                    const float maxPushSpeed = 1.65f;
+                    if (pLen > maxPushSpeed)
+                    {
+                        px = px / pLen * maxPushSpeed;
+                        pz = pz / pLen * maxPushSpeed;
+                    }
+                    desiredVx += px;
+                    desiredVz += pz;
                 }
 
                 // 速度低通阻尼滤波（物理惯性平滑，从根源消灭锯齿抖动）
@@ -3109,10 +3177,34 @@ public sealed class SimulationEngine
                 {
                     float nextX = Math.Clamp(npc.X + npc.VelX * dtSec, -half * 0.96f, half * 0.96f);
                     float nextZ = Math.Clamp(npc.Z + npc.VelZ * dtSec, -half * 0.96f, half * 0.96f);
-                    (npc.X, npc.Z) = Layout.PushOutOfBuildings(nextX, nextZ, radius: 0.7f);
 
-                    // 只有速度超过阈值（>0.35 m/s）时才平滑旋转朝向，停步或微调时绝不抽搐转圈
-                    if (curSpeed > 0.35f)
+                    // 墙面法向缓冲保护：若原本不在建筑 1.6m 缓冲内，而社交挤压/惯性会将其挤向墙根，
+                    // 则优先沿未侵入缓冲的单轴（人行道切向）滑开，严禁把排队人群硬按在建筑南/东墙根贴墙撞击！
+                    bool wasOutsideBuffer = !Layout.IsInsideAnyBuilding(npc.X, npc.Z, padding: 1.6f);
+                    if (wasOutsideBuffer && Layout.IsInsideAnyBuilding(nextX, nextZ, padding: 1.6f))
+                    {
+                        bool canSlideX = !Layout.IsInsideAnyBuilding(nextX, npc.Z, padding: 1.6f);
+                        bool canSlideZ = !Layout.IsInsideAnyBuilding(npc.X, nextZ, padding: 1.6f);
+                        if (canSlideX)
+                            nextZ = npc.Z;
+                        else if (canSlideZ)
+                            nextX = npc.X;
+                        else
+                        {
+                            nextX = npc.X;
+                            nextZ = npc.Z;
+                        }
+                    }
+
+                    var (pushedX, pushedZ) = Layout.PushOutOfBuildings(nextX, nextZ, radius: 1.15f);
+                    if (!Layout.IsInDeepWater(pushedX, pushedZ))
+                    {
+                        npc.X = pushedX;
+                        npc.Z = pushedZ;
+                    }
+
+                    // 只有真实行进意图速度超过阈值时才平滑旋转朝向，站立被礼让轻推散开时绝不乱转身抽搐
+                    if (desSpeedSq > 0.04f && curSpeed > 0.35f)
                     {
                         float targetHx = npc.VelX / curSpeed;
                         float targetHz = npc.VelZ / curSpeed;
@@ -3161,6 +3253,31 @@ public sealed class SimulationEngine
         SocialChaosLevel = Math.Clamp(avgPanic * 0.65f + (looters / MathF.Max(1f, alive)) * 1.4f, 0f, 1f);
     }
 
+    private bool TryHoldAtBuildingPoiStop(NPCAgent npc, string goalLabel, float goalX, float goalZ, float speedMps, out float vx, out float vz)
+    {
+        vx = 0f;
+        vz = 0f;
+        if (string.IsNullOrEmpty(goalLabel)) return false;
+        bool isBuildingLandmark = goalLabel.Contains("超市", StringComparison.Ordinal)
+            || goalLabel.Contains("医院", StringComparison.Ordinal)
+            || goalLabel.Contains("资料馆", StringComparison.Ordinal);
+        if (!isBuildingLandmark) return false;
+
+        float dx = goalX - npc.X;
+        float dz = goalZ - npc.Z;
+        float dist = MathF.Sqrt(dx * dx + dz * dz);
+        // 距门前停靠位 <= 16m 时平稳接管对齐至各自扇形工位并停驻，避免沿着马路来回折返或冲进墙根
+        if (dist > 16f) return false;
+        if (dist <= 1.2f) return true;
+        if (Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, goalX, goalZ, padding: 0.6f))
+            return false;
+
+        float arriveSpd = MathF.Min(speedMps, MathF.Max(0.8f, dist * 0.85f));
+        vx = (dx / dist) * arriveSpd;
+        vz = (dz / dist) * arriveSpd;
+        return true;
+    }
+
     private bool TryComputeWatchdogDirectStep(NPCAgent npc, float tx, float tz, float speedMps, out float vx, out float vz)
     {
         float dx = tx - npc.X;
@@ -3172,9 +3289,44 @@ public sealed class SimulationEngine
             vz = 0f;
             return false;
         }
+        float dirX = dx / dist;
+        float dirZ = dz / dist;
+
+        // L1 看门狗同样严禁朝建筑墙面直线硬顶：被遮挡时优先探测 ±55°/±90°/±125° 绕角方向，全堵则退回路网
+        if (dist > 2.5f && Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, tx, tz, padding: 0.6f))
+        {
+            float probeLen = MathF.Min(10f, dist);
+            float[] angles = { 0.96f, -0.96f, 1.57f, -1.57f, 2.18f, -2.18f };
+            bool found = false;
+            for (int i = 0; i < angles.Length; i++)
+            {
+                float c = MathF.Cos(angles[i]);
+                float s = MathF.Sin(angles[i]);
+                float cx = dirX * c - dirZ * s;
+                float cz = dirX * s + dirZ * c;
+                float px = npc.X + cx * probeLen;
+                float pz = npc.Z + cz * probeLen;
+                if (!Layout.IsInsideAnyBuilding(px, pz, padding: 0.9f)
+                    && !Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, px, pz, padding: 0.4f)
+                    && !Layout.IsInDeepWater(px, pz))
+                {
+                    dirX = cx;
+                    dirZ = cz;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                vx = 0f;
+                vz = 0f;
+                return false;
+            }
+        }
+
         float stepSpeed = MathF.Max(speedMps, 1.85f * npc.MoveSpeedMultiplier);
-        vx = (dx / dist) * stepSpeed;
-        vz = (dz / dist) * stepSpeed;
+        vx = dirX * stepSpeed;
+        vz = dirZ * stepSpeed;
         return true;
     }
 
@@ -3336,7 +3488,8 @@ public sealed class SimulationEngine
 
         if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
         {
-            int supEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z);
+            var (entryX, entryZ, _, _) = Layout.ComputeBuildingSidewalkEntry(Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, minClearance: 4.2f);
+            int supEdge = PickEdgeTowardPoint(currentNode, prevNode, entryX, entryZ);
             if (supEdge >= 0) return supEdge;
         }
 
@@ -3369,28 +3522,67 @@ public sealed class SimulationEngine
         Layout.TryResolveLandmarkPoint(landmark, out x, out z, Helipad.X, Helipad.Z, hasHelipad: true);
 
     /// <summary>
-    /// 按 npc.Id 的确定性黄金角螺旋为前往同一任务地标的多位市民分配分散工位（7m~16m，停机坪 5m~10m），
-    /// 彻底杜绝一群人叠站成一团；严格经 PushOutOfBuildings 与深水区校验。
+    /// 按 npc.Id 为前往同一建筑/地标的多位市民计算“门前人行道停靠环”分散落点：
+    /// 1) 建筑类 POI（超市、医院、资料馆或落在建筑底座内的点）先外移至 AABB 外 >= 3.2m 的门前人行道入口；
+    /// 2) 沿入口外法向做确定性双排扇形错开（半径 2.1m~4.4m，任意 12 个槽位两两间距 >= 1.6m，杜绝叠罗汉与贴墙根撞墙）；
+    /// 3) 停机坪等开阔地标保持环形分散，全部结果均通过建筑外缓冲与深水区校验。
     /// </summary>
     public (float X, float Z) ComputeDispersedLandmarkPoint(int npcId, float baseX, float baseZ, string landmark)
     {
         bool isPad = string.Equals(landmark, "helipad", StringComparison.OrdinalIgnoreCase);
-        bool isLibrary = string.Equals(landmark, "library", StringComparison.OrdinalIgnoreCase);
-        float minR = isPad ? 4.5f : (isLibrary ? 11.4f : 7.0f);
-        float maxR = isPad ? 10.5f : (isLibrary ? 15.8f : 16.5f);
-        float goldenAngle = 2.39996323f; // ~137.508°
-        int slot = Math.Abs(npcId) % 12;
-        float frac = (slot + 0.5f) / 12.0f;
-        float r = minR + (maxR - minR) * MathF.Sqrt(frac);
-        float ang = slot * goldenAngle;
+        bool isLibraryOrCenter = string.Equals(landmark, "library", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "center", StringComparison.OrdinalIgnoreCase);
+        bool isBuildingPoi = !isPad && !isLibraryOrCenter && (
+            string.Equals(landmark, "supermarket", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "hospital", StringComparison.OrdinalIgnoreCase)
+            || Layout.IsInsideAnyBuilding(baseX, baseZ, padding: 1.5f));
 
         float half = Config.MapSizeMeters * 0.48f;
-        float cx = Math.Clamp(baseX + MathF.Cos(ang) * r, -half, half);
-        float cz = Math.Clamp(baseZ + MathF.Sin(ang) * r, -half, half);
-        (cx, cz) = Layout.PushOutOfBuildings(cx, cz, radius: 1.0f);
-        if (Layout.IsInDeepWater(cx, cz))
+        int slot = Math.Abs(npcId) % 12;
+
+        if (isBuildingPoi)
+        {
+            var (entryX, entryZ, outX, outZ) = Layout.ComputeBuildingSidewalkEntry(baseX, baseZ, minClearance: 4.2f);
+            float baseAng = MathF.Atan2(outZ, outX);
+
+            // 双排前向扇形分布（半径 2.1m / 4.4m）：落在距南墙 4.8m~8.6m 的宽敞人行道停靠环，绝不贴墙根
+            float r;
+            float offsetAng;
+            if (slot < 4)
+            {
+                r = 2.1f;
+                offsetAng = -1.20f + slot * 0.80f;
+            }
+            else
+            {
+                r = 4.4f;
+                offsetAng = -1.33f + (slot - 4) * 0.38f;
+            }
+
+            float ang = baseAng + offsetAng;
+            float cx = Math.Clamp(entryX + MathF.Cos(ang) * r, -half, half);
+            float cz = Math.Clamp(entryZ + MathF.Sin(ang) * r, -half, half);
+            if (Layout.IsInsideAnyBuilding(cx, cz, padding: 2.2f))
+                (cx, cz) = Layout.PushOutOfBuildings(cx, cz, radius: 2.4f);
+            if (Layout.IsInDeepWater(cx, cz))
+                return (entryX, entryZ);
+            return (cx, cz);
+        }
+
+        // 停机坪保持 4.5~10.5m；资料馆与中心广场保持光环外圈 11.4~15.8m（两两间距 >= 3.5m 且远离建筑墙体）
+        float minR = isPad ? 4.5f : (isLibraryOrCenter ? 11.4f : 7.0f);
+        float maxR = isPad ? 10.5f : (isLibraryOrCenter ? 15.8f : 16.5f);
+        float goldenAngle = 2.39996323f; // ~137.508°
+        float frac = (slot + 0.5f) / 12.0f;
+        float rad = minR + (maxR - minR) * MathF.Sqrt(frac);
+        float ga = slot * goldenAngle;
+
+        float ox = Math.Clamp(baseX + MathF.Cos(ga) * rad, -half, half);
+        float oz = Math.Clamp(baseZ + MathF.Sin(ga) * rad, -half, half);
+        (ox, oz) = Layout.PushOutOfBuildings(ox, oz, radius: 2.2f);
+        if (Layout.IsInDeepWater(ox, oz))
             return (baseX, baseZ);
-        return (cx, cz);
+        return (ox, oz);
     }
 
     private static NpcTaskKind InferCrisisTaskKind(CrisisStep step, NPCAgent actor)
@@ -3715,14 +3907,16 @@ public sealed class SimulationEngine
 
         float sx = Layout.SupermarketPoint.X;
         float sz = Layout.SupermarketPoint.Z;
-        const float restockR2 = 24f * 24f;
+        // 放宽触发距离至 28m，确保位于门前人行道停靠环外侧扇形缓冲区的全部市民均可顺利领粮
+        const float restockR2 = 28f * 28f;
 
         for (int i = 0; i < Agents.Count && SupermarketStockDays > 0.01f; i++)
         {
             var a = Agents[i];
             if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft || a.ShelteredInId.HasValue || a.VehicleId != null)
                 continue;
-            if (a.SuppliesDays >= 5.5f) continue;
+            // 已有 >= 4.8 天口粮视为补足，防止人群反复原地每隔 0.6h 微吸 0.05 天碎粮死守超市门口
+            if (a.SuppliesDays >= 4.8f) continue;
 
             float dx = a.X - sx;
             float dz = a.Z - sz;
@@ -3737,7 +3931,7 @@ public sealed class SimulationEngine
             if (ElapsedSimHours - a.LastSupermarketRestockSimHour < 0.60f) continue;
 
             float take = MathF.Min(1.2f, MathF.Min(SupermarketStockDays, 5.5f - a.SuppliesDays));
-            if (take <= 0.05f) continue;
+            if (take < 0.25f) continue;
 
             SupermarketStockDays = MathF.Max(0f, SupermarketStockDays - take);
             a.TriggerTaskPerformance(NpcTaskKind.Supply, 18.0f);
@@ -4461,6 +4655,38 @@ public sealed class SimulationEngine
         float dirX = dx / dist;
         float dirZ = dz / dist;
 
+        // 建筑遮挡绕行：若直线目标被建筑挡住（例如要找墙另一侧的同伴），非野地强制抄近道时优先退回路网走拐角；
+        // 处于直步/抄近道状态时改探测左右 ±52° / ±86° 无遮挡切向绕过墙角，严禁朝墙面直线硬顶！
+        if (dist > 3.0f && Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, tx, tz, padding: 0.6f))
+        {
+            if (plan.Style != RouteStyle.ShortcutOffroad && !offRoadZone && !isExitGoal)
+                return false;
+
+            float probeLen = MathF.Min(12f, dist);
+            float[] detourAngles = { 0.91f, -0.91f, 1.50f, -1.50f };
+            bool foundDetour = false;
+            for (int i = 0; i < detourAngles.Length; i++)
+            {
+                float c = MathF.Cos(detourAngles[i]);
+                float s = MathF.Sin(detourAngles[i]);
+                float candX = dirX * c - dirZ * s;
+                float candZ = dirX * s + dirZ * c;
+                float px = npc.X + candX * probeLen;
+                float pz = npc.Z + candZ * probeLen;
+                if (!Layout.IsInsideAnyBuilding(px, pz, padding: 1.0f)
+                    && !Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, px, pz, padding: 0.5f)
+                    && !Layout.IsInDeepWater(px, pz))
+                {
+                    dirX = candX;
+                    dirZ = candZ;
+                    foundDetour = true;
+                    break;
+                }
+            }
+            if (!foundDetour)
+                return false;
+        }
+
         // 安全绕行（DetourSafe）下在直步前进前探测前向左右 ±38° 扇区危险度，若正前方危险偏高则自动偏转绕险
         if (plan.Style == RouteStyle.DetourSafe && dist > 10f)
         {
@@ -4528,9 +4754,16 @@ public sealed class SimulationEngine
                 // 物理隔离：密封地堡内外不可隔墙塞粮或街头换线索（仅允许同处地堡内或同处室外互动）
                 if (a.ShelteredInId != b.ShelteredInId) continue;
 
-                // 1) 面对面交换危机碎片线索
+                // 1) 面对面交换危机碎片线索（每对市民冷却 >= 1.0h 且容量 16 条，防止满 6 条丢旧捡回导致同小时无限乒乓互刷）
                 if (hasClue && !exchangedClueThisNpc)
                 {
+                    var pairKey = a.Id < b.Id ? (a.Id, b.Id) : (b.Id, a.Id);
+                    if (_pairClueExchangeSimHour.TryGetValue(pairKey, out float lastExHour)
+                        && ElapsedSimHours - lastExHour < 1.0f)
+                    {
+                        continue;
+                    }
+
                     string? newClue = null;
                     for (int c = 0; c < a.KnownClues.Count; c++)
                     {
@@ -4543,7 +4776,8 @@ public sealed class SimulationEngine
                     if (newClue != null)
                     {
                         b.KnownClues.Add(newClue);
-                        if (b.KnownClues.Count > 6) b.KnownClues.RemoveAt(0);
+                        if (b.KnownClues.Count > 16) b.KnownClues.RemoveAt(0);
+                        _pairClueExchangeSimHour[pairKey] = ElapsedSimHours;
                         a.LastMetNpcId = b.Id; a.LastMetSimHour = ElapsedSimHours;
                         b.LastMetNpcId = a.Id; b.LastMetSimHour = ElapsedSimHours;
                         CrisisPlan!.TryAddPublicClue(newClue);
@@ -4951,8 +5185,7 @@ public sealed class SimulationEngine
         }
         else if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
         {
-            npc.TargetX = Layout.SupermarketPoint.X;
-            npc.TargetZ = Layout.SupermarketPoint.Z;
+            (npc.TargetX, npc.TargetZ) = ComputeDispersedLandmarkPoint(npc.Id, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, "supermarket");
         }
     }
 

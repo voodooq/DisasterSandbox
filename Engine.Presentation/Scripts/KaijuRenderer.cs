@@ -13,7 +13,7 @@ namespace Engine.Presentation.World;
 /// 全谱系怪兽 3D 热插拔渲染器：
 /// 1. 三级模型加载：外置运行目录 Assets/Models/Kaiju/ (.glb/.gltf, GLTFDocument 免重打 .pck)
 ///    -> res://Assets/Models/Kaiju/ 打包资源 -> 5 套造型各异的低模程序化占位巨兽体（零报错开箱即玩）；
-/// 2. Quaternius Ultimate Monsters 进 Godot 4 自动校准：内挂节点补 Y=180° 朝向、包围盒等比缩放至 35~50m、
+/// 2. Quaternius Ultimate Monsters 进 Godot 4 自动校准：Atan2(HeadingX, HeadingZ) 将 +Z 对齐前进方向、包围盒等比缩放至 35~50m、
 ///    剥离水平 Root Motion、脚底精确贴地（东南海湾阶段按水深上浮）、AnimationPlayer 关键词模糊循环映射；
 /// 3. 融入 V2-A 哑光黏土画风（Roughness 0.85 + weathered_world_cover.gdshader），蓄力/咆哮触发 ACES Bloom，
 ///    头顶挂载复用 diegetic_badge.gdshader（RenderPriority=10, fog_disabled）的防雾预警浮牌。
@@ -323,7 +323,8 @@ public partial class KaijuRenderer : Node3D
 
 		if (model != null)
 		{
-			var pivot = new Node3D { Rotation = new Vector3(0f, Mathf.Pi, 0f) };
+			// Atan2(HeadingX, HeadingZ) 已将本地 +Z 对齐前进方向，Quaternius 子体正面朝 +Z，保持 0° 零偏转
+			var pivot = new Node3D { Rotation = Vector3.Zero };
 			root.AddChild(pivot);
 			pivot.AddChild(model);
 			var dummyRig = new KaijuRig
@@ -367,8 +368,8 @@ public partial class KaijuRenderer : Node3D
 		AddChild(root);
 
 		var pivot = new Node3D { Name = "ModelPivot" };
-		// Quaternius Ultimate Monsters 模型正面朝 +Z，与 Godot -Z 相反，内部挂点统一补 Y=180° 修正倒着走！
-		pivot.Rotation = new Vector3(0f, Mathf.Pi, 0f);
+		// Atan2(HeadingX, HeadingZ) 已将本地 +Z 对齐前进方向；Quaternius 模型与占位怪兽正面均朝 +Z，故保持 0° 零偏转
+		pivot.Rotation = Vector3.Zero;
 		root.AddChild(pivot);
 
 		var rig = new KaijuRig

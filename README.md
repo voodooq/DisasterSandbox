@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-235%2F235_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-252%2F252_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -15,7 +15,7 @@
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
-不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney & Quaternius CC0 3D 皮肤资产，开箱即享微缩战场与 5 大真实怪兽模型；由 GitHub Actions 自动通过全部 235 项单测后构建，附 `SHA256SUMS.txt` 校验）：
+不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney & Quaternius CC0 3D 皮肤资产，开箱即享微缩战场与 5 大真实怪兽模型；附 `SHA256SUMS.txt` 校验）：
 
 | 平台 | 架构支持 | 当前版本直链（v1.3.0） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
@@ -45,8 +45,8 @@
 
 ![完整战术观测 HUD 双栏与全城实时动态广场](docs/screenshots/03_live_hud_and_crisis_judge.jpg)
 
-### 4. 紧扣本局灾难与居民特性的 3 步「灾前隐藏危机线索与自主协作破解」
-> 系统结合本局原创灾难的物理机理与城中 50 位居民的真实职业/人口学特性，按 **Ⅰ~Ⅳ 级**烈度动态生成 **3 步核心化解蓝图与 `8~14` 条含噪点零散线索**（严禁剧透解法）；配合专业工具分工、KOL 统一领队门槛、`1.2h ~ 1.5h` 物理核验冷却与多人协作收口机制，既充满硬核挑战又在全城齐心配合时有机会灾前奇迹破局。
+### 4. 紧扣本局灾难与居民特性的 3~6 步「灾前隐藏危机线索与自主协作破解」
+> 系统结合本局原创灾难的物理机理与城中 24~50 位居民的真实职业/人口学特性，按 **Ⅰ~Ⅳ 级**烈度动态生成 **3~6 步核心化解蓝图与 `8~18` 条含噪点零散线索**（严禁剧透解法）；配合严格顺序锁（`80%`）、同人禁连推、现场 `28m` 协同、实体专业工具、KOL 统一领队门槛与最终物理部署倒计时（`1.5h~3.5h`），难而不死、靠齐心配合偶有奇迹破局。
 
 ![灾前隐藏危机线索与 AI 自主破解进度面板](docs/screenshots/04_crisis_clues_panel.jpg)
 
@@ -74,7 +74,7 @@
 - **全谱系 AI 自由原创随机灾难（零固定剧本）**：覆盖 **火山爆发、大地震、超级海啸、特大洪水、暴风雪与极寒、极端酷热干旱、全城大饥荒缺粮、瘟疫与变异病毒、丧尸围城、外星舰队入侵、国家全面战争轰炸、核弹袭击与核辐射尘、超级龙卷风、太阳风暴 EMP、近地陨石雨与化工/孢子异变** 等 22 类物理联动灾变，叠加 7 种动态覆盖形态、30%–100% 随机覆盖范围与 35% 概率双灾复合；
 - **电影级 3D 灾害演出**：内置体积翻滚云海 Shader、全场景天空日光空气雾演进、1,100 枚 3D 天气降水流、320m 高空斜坠陨石弹道、240m 锯齿分支闪电、175m 弯曲旋转龙卷风漏斗柱与距离衰减震屏；
 - **真实起火点 + 风向风速推进火线（告别全屏瞬时刷火）**：任何含火热属性的灾难爆发时，仅由真实天气或人为诱因（干热雷击、高压线短路、管网爆燃、车辆刮蹭起火等）点燃 1~2 处局部起火点，由实时气象风场（风向 + 风速 `4~20 m/s`）顺风推进活火线并在燃料耗尽后自然衰退成余烬；3D 火焰、浓烟飘向与飞溅火星 100% 绑定实时风场，同时向 AI 同步风向以供避开下风口；
-- **结合灾难机理与本局居民特性的 3 步「灾前协作解谜」**：按烈度映射 **Ⅰ~Ⅳ 级**（统一 3 步闭环、`8~14` 条严格命中本城在场居民职业的含噪点线索），引入 **`1.2h ~ 1.5h` 物理核验冷却**、**60% 实体专业工具门槛**、**50% 正式 KOL 统一领队门槛**与 **75% 双人协作收口**，最终步需经历真实物理部署倒计时（`1.6h–2.8h`；未完工仍按比例真实削弱初始灾场最高 `35%`）；
+- **结合灾难机理与本局居民特性的 3~6 步「灾前协作解谜」**：按烈度映射 **Ⅰ~Ⅳ 级**（`3~6` 步闭环、`8~18` 条严格命中本城在场居民职业的含噪点线索），引入 **顺序锁 `80%` / 同人禁连推**、**40% 线索前置与 `28m` 现场协同**、**60% 实体专业工具门槛**、**50% 正式 KOL 统一领队门槛**与 **阶梯协作收口（`75%/85%/100%`）**，最终步需经历真实物理部署倒计时（`1.5h–3.5h`；未完工仍按比例真实削弱初始灾场最高 `35%`）；
 - **真实续航车流 vs 行人博弈**：校准私家车 ~15km / 救援大巴 ~25km 真实物理续航与双车道自动变道绕开抛锚车，灾前和平期车流保持畅通活跃，载客撤离或临爆/灾期切入真实耗油与抛锚/殉爆博弈；北山通道采用 2 格 40m 纯直道 7.13° 均匀缓坡 + 加密绿草自然护坡（路口 100% 落于平地或山顶平台）。
 
 ### 5. 按需局部多模态看图、交互共决 KOL 与开放式自由造物
@@ -91,7 +91,7 @@
 ### 7. v1.3.0 重磅新特性：微缩战场 × 全灾种登场演出 × 怪兽入侵 × 24h 无人值守直播
 - **V2-A 背山面海立体微缩沙盘**：沿对角线划分西北圆润岩山森林、中部紧凑小镇、东北高台停机坪与东南沙滩/透明树脂切面海湾（海啸动态涨潮、极寒速冻成冰），配合地质剖面底座、无缝桃金影棚底板与 26° 长焦 4 级阴影。
 - **全灾种统一 6s 登场 & 4s 满破拦截演出管线（`DisasterOnsetDirector`）**：7 大视觉演出家族覆盖全部内置、原创与怪兽灾种（海啸先退潮再冲岸、极寒 3s 速冻海湾与屋顶、主街地震连爆永久弹坑、火山陨石白烟弧线、磁暴暖光骤灭巨雷、疫病毒雾转枯绿、怪兽 5 原型登场）；配套衰减震屏、FOV 冲击脉冲（`26°→23.5°→26°`）、3.2s 红金/蓝金电影告警标题带与撞击帧 P0 零扣时 34px 目击字幕。
-- **Quaternius CC0 全谱系怪兽入侵（`KaijuInvasionModule` & `KaijuRenderer`）**：5 大原型（深海核能巨蜥 `Big/Dino`、泰坦巨猿 `Big/Yeti`、灾厄翼皇 `Flying/Dragon_Evolved`、地脉钻地兽 `Flying/Squidle`、深渊母巢兽 `Flying/Armabee_Evolved` + 2.5m 子体 `Flying/Armabee`）；专属 **6 步声呐/频率/次声波驱离蓝图**、T-12h 外围阴影前兆、Ⅳ 级互补双兽隔 `20s` 错峰二连演出，改 `kaiju_roster.json` 即可热换新模型。
+- **Quaternius CC0 全谱系怪兽入侵（`KaijuInvasionModule` & `KaijuRenderer`）**：5 大原型（深海核能巨蜥 `Big/Dino`、泰坦巨猿 `Big/Yeti`、灾厄翼皇 `Flying/Dragon_Evolved`、深渊触手兽 `Flying/Squidle`、深渊母巢兽 `Flying/Armabee_Evolved` + 2.5m 子体 `Flying/Armabee`）；专属 **6 步声呐/频率/次声波驱离蓝图**、T-12h 外围阴影前兆、Ⅳ 级互补双兽隔 `20s` 错峰二连演出，改 `kaiju_roster.json` 即可热换新模型。
 - **「暗流」隐藏破坏者（内奸）模式**：支持关闭 / 随机 1~2 名 / 固定 2 名与默认关闭的观察者透视开关；三大动机隔离防泄密、5 种物理破坏、KOL 折算 2 票需同伴附议驱逐并物理清场、终局「暗流真相揭晓」。
 - **P2/P3 16:9 纯净观演、红蓝 PK 与 24×7 无人值守自动连播**：默认无边框真全屏（`F11` / `Alt+Enter` 切换窗口，`F2` 切换科研 UI）；全结局（胜利/失败/全灭）动态落幕演出结束后自动加载下一场灾难并预热开跑（演出空档 0 Token 浪费）；内置 `LiveTestPanel.html`（`127.0.0.1:18765`）与怪兽局 12s 高频干扰弹 / 生物信息素狂化对冲。
 - **三层 `.bat` 环境变量配置（默认 `mixed` 混合随机）**：
@@ -120,7 +120,7 @@ DisasterSandbox/
 │   └── World/                         # 有机弯曲城市路网、多地形高度场与自建防空洞/庇护所
 ├── Core.LLMBridge/                    # 纯 C# (.NET 8) 单人 SSE 流式双轨 LLM 客户端与 TriggerGate
 ├── Sandbox.HeadlessRunner/            # 控制台无头演示、Benchmark 与蒙特卡洛压测器
-├── Core.Simulation.Tests/             # xUnit 自动化单元测试（118/118 全量通过）
+├── Core.Simulation.Tests/             # xUnit 自动化单元测试（全量通过）
 ├── ConfigData/                        # 灾难与世界预设 JSON 数据
 ├── docs/                              # 单文件官网 index.html（Cloudflare Pages）与实机截图
 ├── release-assets/                    # Windows / macOS 独立单机版零隐私启动脚本与说明模板

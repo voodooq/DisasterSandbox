@@ -19,7 +19,7 @@ namespace Core.Simulation.Tests;
 /// </summary>
 public sealed class TaskSpreadVehicleAndPerformanceTests
 {
-    private const string LockedStaticPromptSha256 = "FD59E1AB42E1A8D0BBF7DD30E17988FD941FE74AE1417EE2A4E3FC33BE92761D";
+    private const string LockedStaticPromptSha256 = "FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699";
 
     private static SimulationEngine CreatePureAiEngine(int pop = 24, int seed = 2027)
     {
@@ -386,9 +386,9 @@ public sealed class TaskSpreadVehicleAndPerformanceTests
     public async Task SamplingGuardrails_IsolatesMainThoughtAndCrisisEval_AndFallsBackOnPenalty400()
     {
         // 1. 参数常量护栏校验
-        Assert.Equal(0.62, DualTrackLLMClient.MainThoughtTemperature);
-        Assert.Equal(0.08, DualTrackLLMClient.MainThoughtPresencePenalty);
-        Assert.Equal(0.02, DualTrackLLMClient.MainThoughtFrequencyPenalty);
+        Assert.Equal(0.76, DualTrackLLMClient.MainThoughtTemperature);
+        Assert.Equal(0.20, DualTrackLLMClient.MainThoughtPresencePenalty);
+        Assert.Equal(0.0, DualTrackLLMClient.MainThoughtFrequencyPenalty);
         Assert.True(DualTrackLLMClient.CrisisEvalTemperature <= 0.20);
 
         Assert.Contains("monologue(<=36字", DualTrackLLMClient.StaticSingleStreamingSystemPrompt);
@@ -409,9 +409,9 @@ public sealed class TaskSpreadVehicleAndPerformanceTests
 
         Assert.NotNull(dir);
         Assert.True(handler.CapturedBodies.Count >= 2);
-        Assert.Contains("\"temperature\":0.62", handler.CapturedBodies[0]);
-        Assert.Contains("\"presence_penalty\":0.08", handler.CapturedBodies[0]);
-        Assert.Contains("\"frequency_penalty\":0.02", handler.CapturedBodies[0]);
+        Assert.Contains("\"temperature\":0.76", handler.CapturedBodies[0]);
+        Assert.Contains("\"presence_penalty\":0.2", handler.CapturedBodies[0]);
+        Assert.Contains("\"frequency_penalty\":0", handler.CapturedBodies[0]);
         Assert.Contains("voiceStyle", handler.CapturedBodies[0]);
         Assert.Contains("avoidRepeat", handler.CapturedBodies[0]);
         Assert.DoesNotContain("presence_penalty", handler.CapturedBodies[^1]);

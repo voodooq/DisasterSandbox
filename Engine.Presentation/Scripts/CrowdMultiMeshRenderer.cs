@@ -384,11 +384,11 @@ public partial class CrowdMultiMeshRenderer : Node3D
 						yaw += MathF.Sin(idleT * 2.8f) * 1.15f;
 						break;
 					case NpcVisualPose.Working:
-						// 强化任务现场演出幅度：明显前倾操作 + 双节拍俯仰起伏 + 左右扫探，在 52m~140m 长焦镜头下一眼可辨
-						pitchX = 0.28f + MathF.Sin(idleT * 4.4f) * 0.22f;
-						bobY = MathF.Abs(MathF.Sin(idleT * 4.4f)) * 0.08f;
-						swayZ = MathF.Sin(idleT * 2.2f) * 0.09f;
-						yaw += MathF.Sin(idleT * 1.9f) * 0.24f;
+						// 舒缓克制的作业微动作（低频小幅度前倾，避免驻足时像抽搐抖动）
+						pitchX = 0.14f + MathF.Sin(idleT * 2.4f) * 0.10f;
+						bobY = MathF.Abs(MathF.Sin(idleT * 2.4f)) * 0.035f;
+						swayZ = MathF.Sin(idleT * 1.4f) * 0.035f;
+						yaw += MathF.Sin(idleT * 1.2f) * 0.08f;
 						break;
 					case NpcVisualPose.Chatting:
 						pitchX = MathF.Max(0f, MathF.Sin(idleT * 2.6f)) * 0.08f;
@@ -490,15 +490,16 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			}
 
 			// 仅正在执行现场任务演出或欢呼/大捷欢庆的市民渲染柔和脉冲细环（非红圈！）
-			if ((npc.VisualPose == NpcVisualPose.Working || cheeringNow) && taskRingIdx < MaxPopulation)
+			// 地面视觉降噪：日常 Working 态不再满街套荧光粗圆环，仅在突破欢呼 / 全城大捷庆典时点亮脉冲彩环
+			if (cheeringNow && taskRingIdx < MaxPopulation)
 			{
 				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
-				float freq = grandNow ? 6.0f : (cheeringNow ? 4.8f : 3.8f);
-				float pulse = (grandNow ? 1.45f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.32f : 0.16f);
-				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.55f, 1.0f, pulse * 1.55f));
+				float freq = grandNow ? 4.8f : 3.8f;
+				float pulse = (grandNow ? 1.35f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.24f : 0.14f);
+				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.45f, 1.0f, pulse * 1.45f));
 				taskRingMm.SetInstanceTransform(taskRingIdx, new Transform3D(ringBasis, new Vector3(drawX, footY + 0.11f, drawZ)));
-				Color tc = cheeringNow ? ResolveCelebrationColor(npc.Id, grandNow) : ResolveTaskRingColor(npc.ActiveTaskKind);
-				tc.A = (grandNow ? 0.86f : 0.72f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * 0.14f;
+				Color tc = ResolveCelebrationColor(npc.Id, grandNow);
+				tc.A = (grandNow ? 0.78f : 0.65f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * 0.12f;
 				taskRingMm.SetInstanceColor(taskRingIdx, tc);
 				taskRingIdx++;
 			}
@@ -653,14 +654,14 @@ public partial class CrowdMultiMeshRenderer : Node3D
 			}
 
 			bool cheeringNow = npc.VisualPose is NpcVisualPose.Cheering or NpcVisualPose.Celebrating;
-			if ((npc.VisualPose == NpcVisualPose.Working || cheeringNow) && taskRingIdx < MaxPopulation)
+			if (cheeringNow && taskRingIdx < MaxPopulation)
 			{
 				bool grandNow = npc.VisualPose == NpcVisualPose.Celebrating;
-				float freq = grandNow ? 6.0f : (cheeringNow ? 4.8f : 3.8f);
-				float pulse = (grandNow ? 1.45f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.32f : 0.16f);
-				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.55f, 1.0f, pulse * 1.55f));
+				float freq = grandNow ? 4.8f : 3.8f;
+				float pulse = (grandNow ? 1.35f : 1.0f) + MathF.Sin(_animClock * freq + npc.Id * 0.9f) * (grandNow ? 0.24f : 0.14f);
+				var ringBasis = Basis.Identity.Scaled(new Vector3(pulse * 1.45f, 1.0f, pulse * 1.45f));
 				taskRingMm.SetInstanceTransform(taskRingIdx, new Transform3D(ringBasis, new Vector3(drawX, footY + 0.11f, drawZ)));
-				taskRingMm.SetInstanceColor(taskRingIdx, cheeringNow ? ResolveCelebrationColor(npc.Id, grandNow) : ResolveTaskRingColor(npc.ActiveTaskKind));
+				taskRingMm.SetInstanceColor(taskRingIdx, ResolveCelebrationColor(npc.Id, grandNow));
 				taskRingIdx++;
 			}
 

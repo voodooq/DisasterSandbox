@@ -92,13 +92,13 @@ public sealed record KaijuArchetypeSpec(
             BriefDescription: "空中无视地形巡航俯冲助推火势；盘旋东北停机坪上空时实施制空封锁，强行起飞极易坠毁"),
         new(
             KaijuArchetypeId.SubterraneanWorm,
-            "地脉钻地兽", "钻地兽",
+            "深渊触手兽", "触手兽",
             "Flying/Squidle", null,
             TargetHeightMeters: 46f, WingspanMeters: 0f,
             BaseSpeedMps: 4.5f, CollisionRadiusMeters: 10f,
             ChargeHoursRequired: 0.65f, AbilityCooldownSec: 11.0f,
             TintHex: "#5E4D3E", AccentEmissionHex: "#EAB308",
-            DeathCauseLabel: "地脉钻地兽破土吞噬",
+            DeathCauseLabel: "深渊触手兽破土吞噬",
             BriefDescription: "地下潜行并在地表留震动隆起预警，定点破土重创防空洞掩体与核心据点"),
         new(
             KaijuArchetypeId.BroodMatriarch,

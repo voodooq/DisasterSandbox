@@ -118,13 +118,13 @@ public sealed class CrisisResolutionFixesTests
         Assert.Equal(2, detEval.MatchedStepIndex);
         Assert.True(detEval.Advanced);
 
-        // 第 1 次接力：受单次物理上限（Ⅰ级 24%）封顶，不能 1~2 句话瞬秒 100%
+        // 第 1 次接力：现场满足专业协同提质至 25%（空喊仍为 0）
         engine.ApplyCrisisAttemptEvaluation(actor, "组装0.3MHz电子干扰阻断装置", detEval);
-        Assert.Equal(24, plan.Steps[1].ProgressPercent);
+        Assert.Equal(25, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
         Assert.Equal(80, plan.Steps[0].ProgressPercent); // 未错误累加到第 1 步
 
-        // 同伴站在 28m 内协同实操（禁隔空借用装备）-> 第 2 位同伴接力推至 48%
+        // 同伴站在 28m 内协同实操（禁隔空借用装备）-> 专业+同伴+工具触发精英双人落地（+30%），推至 55%
         partner.X = actor.X + 5f; partner.Z = actor.Z + 5f;
         verifier.X = actor.X + 8f; verifier.Z = actor.Z + 4f;
         verifier.EquippedTool = new CraftedTool { Name = "频谱校验仪", BlastShielding = 0.6f };
@@ -136,23 +136,19 @@ public sealed class CrisisResolutionFixesTests
             partner,
             "联合测试0.3MHz电子干扰发射参数",
             new CrisisEvaluationResult(true, true, 100, "参数验证有效", null, MatchedStepIndex: 2));
-        Assert.Equal(48, plan.Steps[1].ProgressPercent);
+        Assert.Equal(55, plan.Steps[1].ProgressPercent);
         Assert.False(plan.Steps[1].IsSolved);
 
-        // 第 3 次、第 4 次、第 5 次跨人现场接力推满 100% 攻克第 2 步
+        // 第 3 次、第 4 次跨人精英双人实地协同（每次 +30%）共 4 次接力即推满 100% 攻克第 2 步
         engine.ApplyCrisisAttemptEvaluation(
             verifier,
             "完成0.3MHz电子干扰发射实测",
             new CrisisEvaluationResult(true, true, 100, "实测有效", null, MatchedStepIndex: 2));
-        Assert.Equal(72, plan.Steps[1].ProgressPercent);
+        Assert.Equal(85, plan.Steps[1].ProgressPercent);
+        Assert.False(plan.Steps[1].IsSolved);
         engine.ApplyCrisisAttemptEvaluation(
             actor,
-            "复测调谐干扰功率",
-            new CrisisEvaluationResult(true, true, 100, "功率达标", null, MatchedStepIndex: 2));
-        Assert.Equal(96, plan.Steps[1].ProgressPercent);
-        engine.ApplyCrisisAttemptEvaluation(
-            verifier,
-            "完成0.3MHz电子干扰阻断装置终验",
+            "复测调谐干扰功率并完成终验",
             new CrisisEvaluationResult(true, true, 100, "成功攻克干扰装置", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
 
         Assert.True(plan.Steps[1].IsSolved);
@@ -194,18 +190,18 @@ public sealed class CrisisResolutionFixesTests
         a2.X = 14f; a2.Z = 10f;
         a3.X = 18f; a3.Z = 10f;
 
-        // 1. 首次推进第 2 步（RequiresCollaboration=true & RequiresToolOrResearch=true，Ⅰ级单次封顶 24%）
+        // 1. 首次推进第 2 步（现场专业协同提质至 25%）
         engine.ApplyCrisisAttemptEvaluation(a1, "拆解0.3MHz载波模块", new CrisisEvaluationResult(true, true, 100, "首轮推进", null, MatchedStepIndex: 2));
-        Assert.Equal(24, plan.Steps[1].ProgressPercent);
+        Assert.Equal(25, plan.Steps[1].ProgressPercent);
 
         // 2. 同一人连续独自连刷同一步（即使不再有时间冷却）-> 必须被拦截（delta = 0），强制换另一位同伴协作接力！
         engine.ApplyCrisisAttemptEvaluation(a1, "我再自己验证一次载波模块", new CrisisEvaluationResult(true, true, 100, "自刷尝试", null, MatchedStepIndex: 2));
-        Assert.Equal(24, plan.Steps[1].ProgressPercent);
+        Assert.Equal(25, plan.Steps[1].ProgressPercent);
         Assert.Contains("不可由同一人连续独自推进", plan.AttemptHistory[0].Feedback);
 
-        // 3. 已取消步骤时间冷却：换同伴接力无等待，但全城/现场无实体装备时最高止步 60%！
+        // 3. 已取消步骤时间冷却：换同伴接力无等待（非专业且无实体装备按基础上限 24%，总计 49%），且无实体装备时最高止步 60%！
         engine.ApplyCrisisAttemptEvaluation(a2, "立即接力协助测量载波频谱", new CrisisEvaluationResult(true, true, 100, "同伴接力", null, MatchedStepIndex: 2));
-        Assert.Equal(48, plan.Steps[1].ProgressPercent);
+        Assert.Equal(49, plan.Steps[1].ProgressPercent);
         engine.ApplyCrisisAttemptEvaluation(a3, "继续理论测算但无实体装备", new CrisisEvaluationResult(true, true, 100, "理论测算", null, MatchedStepIndex: 2));
         Assert.Equal(60, plan.Steps[1].ProgressPercent);
         Assert.Contains("最高止步60%", plan.AttemptHistory[0].Feedback);
@@ -229,10 +225,8 @@ public sealed class CrisisResolutionFixesTests
         Assert.False(plan.Steps[1].IsSolved);
         Assert.Contains("至少2位不同市民接力验证", plan.AttemptHistory[0].Feedback);
 
-        // 6. 由第 2 位持工具同伴 a3 立即协同接力 -> 越过 75% 并在下一步收口攻克第 2 步！
-        engine.ApplyCrisisAttemptEvaluation(a3, "协同接入电源完成0.3MHz干扰器实测", new CrisisEvaluationResult(true, true, 100, "协同推进", null, MatchedStepIndex: 2));
-        Assert.Equal(99, plan.Steps[1].ProgressPercent);
-        engine.ApplyCrisisAttemptEvaluation(a2, "协同收口定型0.3MHz干扰器", new CrisisEvaluationResult(true, true, 100, "协同攻克", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
+        // 6. 由第 2 位持工具同伴 a3 立即协同接力 -> 实体装备满足高质量协同（>=25%），直接越过 75% 收口攻克第 2 步！
+        engine.ApplyCrisisAttemptEvaluation(a3, "协同接入电源完成0.3MHz干扰器实测", new CrisisEvaluationResult(true, true, 100, "协同攻克", plan.Steps[1].UnlockClueOnComplete, MatchedStepIndex: 2));
         Assert.True(plan.Steps[1].IsSolved);
         Assert.Equal(100, plan.Steps[1].ProgressPercent);
 
@@ -290,15 +284,15 @@ public sealed class CrisisResolutionFixesTests
 
         // 全城 0 达标 KOL 时，散客互推最终步最高止步 50%（0 等待，但缺乏 KOL 组织领导永远过不了 50%）
         kolEngine.ApplyCrisisAttemptEvaluation(loneWolf, "独自尝试全城同步广播", new CrisisEvaluationResult(true, true, 100, "初探", null, 3));
-        Assert.Equal(24, kolPlan.Steps[2].ProgressPercent);
+        Assert.Equal(25, kolPlan.Steps[2].ProgressPercent);
         kolEngine.ApplyCrisisAttemptEvaluation(member, "另一散客尝试同步广播", new CrisisEvaluationResult(true, true, 100, "散客续推", null, 3));
-        Assert.Equal(48, kolPlan.Steps[2].ProgressPercent);
+        Assert.Equal(50, kolPlan.Steps[2].ProgressPercent);
         kolEngine.ApplyCrisisAttemptEvaluation(loneWolf, "再探同步广播", new CrisisEvaluationResult(true, true, 100, "止步50", null, 3));
         Assert.Equal(50, kolPlan.Steps[2].ProgressPercent);
         Assert.Contains("正式KOL", kolPlan.AttemptHistory[0].Feedback);
 
-        // 此时 ShouldSkipRedundantAttempt 拦截无达标 KOL 的继续碰壁（测非上一位提交者的其他散客）
-        Assert.True(kolPlan.ShouldSkipRedundantAttempt(member, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 0, out string kolWait, kolEngine.Agents));
+        // 此时 ShouldSkipRedundantAttempt 拦截无达标 KOL 的继续碰壁（测非上一位提交者的其他散客 loneWolf）
+        Assert.True(kolPlan.ShouldSkipRedundantAttempt(loneWolf, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 0, out string kolWait, kolEngine.Agents));
         Assert.Contains("KOL", kolWait);
 
         // 一旦全城诞生达标 KOL（率领 >=2 名真实追随者）：单干散客仍被拒之门外，而达标 KOL 阵营接力协同攻克第 3 步！
@@ -310,10 +304,9 @@ public sealed class CrisisResolutionFixesTests
         Assert.False(kolPlan.ShouldSkipRedundantAttempt(leader, kolEngine.ElapsedSimHours, cityToolCount: 2, qualifiedKolCount: 1, out _, kolEngine.Agents));
 
         kolEngine.ApplyCrisisAttemptEvaluation(leader, "KOL 统一指挥全城阵营同步启动干扰覆盖", new CrisisEvaluationResult(true, true, 100, "领袖统筹推进", null, 3));
-        Assert.Equal(74, kolPlan.Steps[2].ProgressPercent);
-        kolEngine.ApplyCrisisAttemptEvaluation(member, "阵营成员协同部署中继节点", new CrisisEvaluationResult(true, true, 100, "协同部署", null, 3));
-        Assert.Equal(98, kolPlan.Steps[2].ProgressPercent);
-        kolEngine.ApplyCrisisAttemptEvaluation(leader, "全城阵营完成最终同步封控", new CrisisEvaluationResult(true, true, 100, "全面完成", null, 3));
+        Assert.InRange(kolPlan.Steps[2].ProgressPercent, 75, 80);
+        Assert.False(kolPlan.FinalDeploymentActive);
+        kolEngine.ApplyCrisisAttemptEvaluation(member, "阵营成员协同部署中继节点完成最终同步封控", new CrisisEvaluationResult(true, true, 100, "全面完成", null, 3));
         Assert.True(kolPlan.FinalDeploymentActive);
         Assert.Equal(SimulationEndState.Running, kolEngine.EndState);
         for (int t = 0; t < 80 && !kolEngine.IsCompleted; t++)

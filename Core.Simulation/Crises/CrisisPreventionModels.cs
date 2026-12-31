@@ -730,7 +730,7 @@ public sealed class CrisisSolutionPlan
         // 若完全没有解谜词，且属于典型的纯日常求生/避难/抢粮/发口罩/撤离话语，则直接拦截不送裁判
         string[] pureSurvivalTokens =
         {
-            "进掩体", "躲掩体", "建掩体", "建防空洞", "加固", "存粮", "分粮", "抢粮", "抢盐", "囤粮",
+            "进掩体", "躲掩体", "建掩体", "建防空洞", "防空洞", "避难", "加固", "存粮", "分粮", "抢粮", "抢盐", "囤粮",
             "找食物", "买粮", "去超市", "去北山", "撤离", "逃离", "跑路", "带人撤", "撤向", "急救站",
             "发口罩", "做口罩", "湿布口罩", "滤毒面具", "包扎", "止血", "互助", "求救", "收留", "入驻"
         };
@@ -742,7 +742,8 @@ public sealed class CrisisSolutionPlan
         if (chosenAction is ActionType.LootSupplies or ActionType.FleeDanger)
             return false;
 
-        return false;
+        // 兜底放行：字数 >= 6 且不含纯求生词、非纯逃跑抢粮，交由低温裁判客观判断，绝不因老灾种关键词误杀新怪兽/原创灾
+        return t.Length >= 6;
     }
 
     public bool TryAddPublicClue(string clue)

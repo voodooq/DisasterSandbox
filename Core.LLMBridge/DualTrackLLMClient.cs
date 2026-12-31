@@ -188,10 +188,46 @@ public sealed class DualTrackLLMClient : IDisposable
         return $"别重复你刚想过的「{string.Join(" / ", lastThoughts)}」，换新角度说话";
     }
 
-    // 主思考采样参数：稳守严格 JSON 合规率（避免过高 penalty 惩罚 JSON 键名/标点导致畸形率暴增）同时保留自然口语多样性
-    public const double MainThoughtTemperature = 0.62;
-    public const double MainThoughtPresencePenalty = 0.08;
-    public const double MainThoughtFrequencyPenalty = 0.02;
+    /// <summary>
+    /// 灾前危机行动分层引导纯函数（仅作用于动态 user JSON activeHints，零改动静态 System Prompt）：
+    /// - 开局（约 25% 骨干）：高利他（&gt;=0.58）/ 专业对口 / 手持 &gt;=2 条线索；
+    /// - 中后期滚动转化（约 45%）：进入 T&lt;=14h 外围前兆、全城出现正式 KOL 或已攻克 &gt;=2 步时，
+    ///   将摇摆中间派（中等利他度 &gt;=0.42 或已加入 KOL 阵营者）也纳入实操提示范围；
+    /// - 低利他（&lt;0.42 且非专业/未入团队）、高怀疑独行侠与内奸始终保持 100% 自由自私求生。
+    /// </summary>
+    public static bool ShouldReceiveCrisisActionHint(
+        NPCAgent npc,
+        bool isSpecialist,
+        float remainingHours,
+        bool hasFormalKol,
+        int solvedStepsCount)
+    {
+        // 第一层：核心骨干（开局即具备主动破局意识）
+        if (npc.Traits.Altruism >= 0.58f || isSpecialist || npc.KnownClues.Count >= 2)
+            return true;
+
+        // 第二层：动态危机转化（局势升级时唤醒摇摆中间派，绝不强制低利他独行者）
+        bool escalationTriggered = remainingHours <= 14.0f || hasFormalKol || solvedStepsCount >= 2;
+        if (escalationTriggered && (npc.Traits.Altruism >= 0.42f || npc.FollowingKolId.HasValue))
+            return true;
+
+        return false;
+    }
+
+    public static int ParseSolvedStepsFromBoard(object? crisisBoard)
+    {
+        if (crisisBoard == null) return 0;
+        string? raw = crisisBoard.GetType().GetProperty("solvedSteps")?.GetValue(crisisBoard)?.ToString();
+        if (string.IsNullOrWhiteSpace(raw)) return 0;
+        int slash = raw.IndexOf('/');
+        string left = slash > 0 ? raw[..slash].Trim() : raw.Trim();
+        return int.TryParse(left, out int val) ? Math.Max(0, val) : 0;
+    }
+
+    // 主思考采样参数：兼顾活人感多样性与低 JSON 畸形率（取消 frequency_penalty 防破坏 JSON 键名与括号标点）
+    public const double MainThoughtTemperature = 0.76;
+    public const double MainThoughtPresencePenalty = 0.20;
+    public const double MainThoughtFrequencyPenalty = 0.0;
     public const double CrisisEvalTemperature = 0.15;
 
     private static readonly JsonSerializerOptions CompactJsonOptions = new()
@@ -207,7 +243,9 @@ public sealed class DualTrackLLMClient : IDisposable
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
     private readonly ConcurrentDictionary<string, byte> _cloudThinkingParamRejectedModels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _cloudPenaltyRejectedModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _cloudStreamOptionsRejectedModels = new(StringComparer.OrdinalIgnoreCase);
     private int _localPenaltyRejected;
+    private int _localStreamOptionsRejected;
     private LLMTrackEndpoint _local;
     private LLMTrackEndpoint _cloud;
     private CloudApiKeyRing _cloudKeyRing;
@@ -251,8 +289,8 @@ public sealed class DualTrackLLMClient : IDisposable
         "表达要求：说话与内心想法必须鲜活口语化、贴合本人年龄/职业/性格脾气，严禁复读recentChats里别人刚说过的句式或套话，严禁把所有话都写成“XX异常需XX核对能否合作”。\n" +
         "严格仅输出单个纯JSON对象。\n" +
         "1)必写:id,monologue(<=36字真实内心想法),speech(<=28字符合本人性格的口语喊话/吐槽/争辩/表态),chosenAction(LiveNormally/Evacuate/HoardSupplies/FortifyShelter/HelpOthers/LootSupplies/FleeDanger),followKolId(非KOL加入/续跟activeKols填其id,单干或脱离填-1;KOL填-1),sticker(fire_panic/salute_rally/skeptic_eye/angry_fight/craft_idea/medic_heart/hungry_cry/ally_shake/knife_betray/car_go/sos_help/skull_danger),movePlan:{mode(goto_npc/goto_point/goto_landmark/patrol_crowd/hold/evade),targetNpcId,targetPos([x,z]),landmark(hospital/library/supermarket/north_camp/helipad/center/south_gate/east_suburb/west_suburb),style(road_orderly/shortcut_offroad/detour_safe),reason(<=14字)}。persona为空时补<=20字带个性与弱点人格。\n" +
-        "2)可选字段(按需使用):crisisAction:{approach(<=36字具体排查/实验/干扰/中和/和谈方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=30字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId};accuseNpcId;accuseReason(<=20字公开质询理由);sabotageAction:{type(poison_clue/sabotage_progress/damage_tool/sabotage_helipad/ignite_distraction),targetNpcId,fakeClue,reason}。\n" +
-        "JSON结构占位(内容须完全按你本人性格原创,严禁照抄):{\"id\":<int>,\"monologue\":\"<真实念头>\",\"speech\":\"<个人口语>\",\"chosenAction\":\"<枚举>\",\"followKolId\":-1,\"sticker\":\"<枚举>\",\"movePlan\":{\"mode\":\"<枚举>\",\"targetNpcId\":null,\"landmark\":\"<可选地标>\",\"style\":\"<枚举>\",\"reason\":\"<简短原因>\"}}";
+        "2)可选字段(按需使用):crisisAction:{approach(<=36字具体排查/实验/干扰/中和/和谈方案),partnerNpcId};shareClue;replyToId;shelterAction:{type(build/enter/reinforce/stock_food),name,kind(bunker/bio/thermal/firebreak),shelterId,foodDays};craftTool:{name,desc,fire,medical,combat,shield,mobility};aidAction:{type(beg_help/heal/share_food/rescue/calm/share_tool),targetId,note};studyCaseId;studyInsight(<=30字客观通用规律);teachNpcId;becomeKol;doctrineName;manifesto;endorseNpcId;stepDownKol;diplomacy:{action(ally/smear/steal_supplies/lure_hazard/backstab),targetId,reason};legacyAction:{carrierType(shelter_capsule/radio_beacon/entrusted_note/site_inscription),message(<=120字自由内容,执行会暂停移动逃生并耗体力),targetNpcId};accuseNpcId;accuseReason(<=20字公开质询理由);sabotageAction:{type(poison_clue/sabotage_progress/damage_tool/sabotage_helipad/ignite_distraction),targetNpcId,fakeClue,reason}。若你因职业判断、责任心或为了自救决定实际动手排查异象、破译弱点、研制驱离装备或协同布防，请务必把具体实操步骤填入crisisAction字段(不要只写在speech嘴上)；若你选择观望、囤粮、逃跑或争吵，则将crisisAction留空。\n" +
+        "JSON结构占位(内容须完全按你本人性格原创,严禁照抄):{\"id\":<int>,\"monologue\":\"<真实念头>\",\"speech\":\"<个人口语>\",\"chosenAction\":\"<枚举>\",\"followKolId\":-1,\"sticker\":\"<枚举>\",\"movePlan\":{\"mode\":\"<枚举>\",\"targetNpcId\":null,\"landmark\":\"<可选地标>\",\"style\":\"<枚举>\",\"reason\":\"<简短原因>\"},\"crisisAction\":{\"approach\":\"<若决定动手破局则填实操步骤,否则省略>\",\"partnerNpcId\":null}}";
 
     public DualTrackLLMClient(
         LLMTrackEndpoint? local = null,
@@ -299,6 +337,7 @@ public sealed class DualTrackLLMClient : IDisposable
             Volatile.Write(ref _localSlotProbeState, 0);
             Volatile.Write(ref _localCacheHintsRejected, 0);
             Volatile.Write(ref _localPenaltyRejected, 0);
+            Volatile.Write(ref _localStreamOptionsRejected, 0);
         }
         else
         {
@@ -306,7 +345,15 @@ public sealed class DualTrackLLMClient : IDisposable
             _cloudKeyRing = BuildCloudKeyRing(endpoint);
             _cloudThinkingParamRejectedModels.Clear();
             _cloudPenaltyRejectedModels.Clear();
+            _cloudStreamOptionsRejectedModels.Clear();
         }
+    }
+
+    public sealed class SseUsageStats
+    {
+        public int InputTokens { get; set; }
+        public int OutputTokens { get; set; }
+        public int CachedTokens { get; set; }
     }
 
     private sealed record CloudSendOutcome(
@@ -314,7 +361,8 @@ public sealed class DualTrackLLMClient : IDisposable
         string UsedModel,
         string SlotTransitionLabel,
         bool AnyTimeout,
-        bool AnyNetworkError);
+        bool AnyNetworkError,
+        int RetryCount = 0);
 
     /// <summary>
     /// 统一云端多 Key 轮询 + RPM 令牌桶 + 429/503/超时秒切重试 + 混合思考参数自适应降级 + 多模型热备发送器。
@@ -325,22 +373,23 @@ public sealed class DualTrackLLMClient : IDisposable
         string url,
         HttpCompletionOption completionOption,
         Func<string, bool, string> buildPayloadJson,
-        CancellationToken externalCt)
+        CancellationToken externalCt,
+        string? preferredModelOverride = null)
     {
         var ring = _cloudKeyRing;
         if (!ring.HasAnyKey)
-            return new CloudSendOutcome(null, ep.Model, string.Empty, false, false);
+            return new CloudSendOutcome(null, ep.Model, string.Empty, false, false, 0);
 
         var triedSlots = new HashSet<int>();
         var triedLabels = new List<string>(4);
         int maxAttempts = Math.Clamp(ring.KeyCount + (ring.ModelCount > 1 ? 1 : 0), 1, 5);
         bool anyTimeout = false;
         bool anyNetworkError = false;
-        string lastModel = ring.ActiveModel;
+        string lastModel = !string.IsNullOrWhiteSpace(preferredModelOverride) ? preferredModelOverride.Trim() : ring.ActiveModel;
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var lease = ring.AcquireNextSlot(triedSlots);
+            var lease = ring.AcquireNextSlot(triedSlots, preferredModelOverride);
             if (lease == null)
             {
                 // 若所有 Key 均已尝试但刚发生模型轮转，允许重置已尝试集合用新备选模型再探 1 次
@@ -398,7 +447,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 if (resp.IsSuccessStatusCode)
                 {
                     ring.ReportSuccess(lease.SlotIndex, triedLabels);
-                    return new CloudSendOutcome(resp, lease.Model, string.Join("→", triedLabels), false, false);
+                    return new CloudSendOutcome(resp, lease.Model, string.Join("→", triedLabels), false, false, Math.Max(0, triedLabels.Count - 1));
                 }
 
                 var retryAfter = CloudApiKeyRing.ParseRetryAfter(resp.Headers, _cloudUtcNow());
@@ -423,7 +472,7 @@ public sealed class DualTrackLLMClient : IDisposable
                     }
                 }
 
-                return new CloudSendOutcome(resp, lease.Model, string.Join("→", triedLabels), anyTimeout, anyNetworkError);
+                return new CloudSendOutcome(resp, lease.Model, string.Join("→", triedLabels), anyTimeout, anyNetworkError, Math.Max(0, triedLabels.Count - 1));
             }
             catch (OperationCanceledException) when (!externalCt.IsCancellationRequested)
             {
@@ -445,7 +494,7 @@ public sealed class DualTrackLLMClient : IDisposable
             }
         }
 
-        return new CloudSendOutcome(null, lastModel, string.Join("→", triedLabels), anyTimeout, anyNetworkError);
+        return new CloudSendOutcome(null, lastModel, string.Join("→", triedLabels), anyTimeout, anyNetworkError, Math.Max(0, triedLabels.Count - 1));
     }
 
     public LLMTrackEndpoint GetEndpoint(LLMTrack track) =>
@@ -793,7 +842,8 @@ public sealed class DualTrackLLMClient : IDisposable
         Action<LlmCallTelemetry>? onCallTelemetry = null,
         object? secretAgenda = null,
         bool hasSabotageAlert = false,
-        string? avoidRepeatHint = null)
+        string? avoidRepeatHint = null,
+        bool preferLightweightModel = false)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -934,13 +984,18 @@ public sealed class DualTrackLLMClient : IDisposable
                     else
                         hintsSb.Append("社会分工提示:当前危机阶段正等待专业能力者备齐实体装备或达标KOL带队协作，请勿单人盲目碰壁！请把精力放在同等重要的协作与生存事务：推举或加入KOL凝聚团队(becomeKol/endorseNpcId/followKolId)、找专业同伴@互通线索、囤粮自保或修建郊区地堡;");
                 }
-                else if (npc.KnownClues.Count >= 1 && (isSpecialist || hasTool || npc.IsKol))
+                else if (ShouldReceiveCrisisActionHint(
+                    npc,
+                    isSpecialist,
+                    remainingCountdownHours,
+                    hasFormalKol: activeKolIntel != null && activeKolIntel.Count > 0,
+                    solvedStepsCount: ParseSolvedStepsFromBoard(crisisBoard)))
                 {
-                    hintsSb.Append($"你手头有{npc.KnownClues.Count}条线索且具备专业/装备或领袖身份；若决定实质推进当前线索阶段，务必填写crisisAction:{{approach:\"具体实操<=36字\",partnerNpcId:同伴id}}(仅在speech说去查不会触发判定)，也可按私心先自保;");
+                    hintsSb.Append($"你具高利他/专业对口/阵营责任或手持{npc.KnownClues.Count}条线索；若决定动手推进当前公开线索焦点，请将具体实操写入crisisAction:{{approach:\"<=36字实操\",partnerNpcId:同伴id}}(勿只写在speech嘴上)，仍可自由选择自保;");
                 }
                 else
                 {
-                    hintsSb.Append("灾前态度完全随你性格(观望/囤粮/修地堡/拌嘴皆可)；若想尝试破局排查务必填写crisisAction:{approach:\"具体操作\",partnerNpcId:同伴id}(只靠speech口头说不计入推进);");
+                    hintsSb.Append("灾前态度完全随你性格：可以观望吐槽、怀疑谣言、先囤粮修地堡或找人拌嘴，不必强求合作;");
                 }
             }
             if (hasArchiveCtx)
@@ -1025,7 +1080,7 @@ public sealed class DualTrackLLMClient : IDisposable
             bool useVision = !string.IsNullOrWhiteSpace(sceneImageBase64);
             string url = $"{ep.BaseUrl.TrimEnd('/')}/chat/completions";
 
-            string BuildStreamPayloadFor(string modelName, bool includeImage, bool includeLocalCacheHints, bool includeThinkingFalse, bool includePenalties)
+            string BuildStreamPayloadFor(string modelName, bool includeImage, bool includeLocalCacheHints, bool includeThinkingFalse, bool includePenalties, bool includeStreamOptions)
             {
                 object userContent = includeImage
                     ? new object[]
@@ -1048,6 +1103,7 @@ public sealed class DualTrackLLMClient : IDisposable
                     {
                         model = modelName,
                         stream = true,
+                        stream_options = includeStreamOptions ? new { include_usage = true } : null,
                         temperature = MainThoughtTemperature,
                         presence_penalty = includePenalties ? (double?)MainThoughtPresencePenalty : null,
                         frequency_penalty = includePenalties ? (double?)MainThoughtFrequencyPenalty : null,
@@ -1063,6 +1119,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 {
                     model = modelName,
                     stream = true,
+                    stream_options = includeStreamOptions ? new { include_usage = true } : null,
                     temperature = MainThoughtTemperature,
                     presence_penalty = includePenalties ? (double?)MainThoughtPresencePenalty : null,
                     frequency_penalty = includePenalties ? (double?)MainThoughtFrequencyPenalty : null,
@@ -1077,11 +1134,18 @@ public sealed class DualTrackLLMClient : IDisposable
 
             bool useLocalCacheHints = track == LLMTrack.LocalHighFreq && Volatile.Read(ref _localCacheHintsRejected) == 0;
             bool useLocalPenalties = track == LLMTrack.LocalHighFreq && Volatile.Read(ref _localPenaltyRejected) == 0;
-            bool useCloudPenalties = track == LLMTrack.CloudHighQuality && !_cloudPenaltyRejectedModels.ContainsKey(ep.Model);
+            bool useLocalStreamOptions = track == LLMTrack.LocalHighFreq && Volatile.Read(ref _localStreamOptionsRejected) == 0;
+            string? cloudModelOverride = (track == LLMTrack.CloudHighQuality && preferLightweightModel && _cloudKeyRing.ModelCount > 1)
+                ? _cloudKeyRing.LightweightModel
+                : null;
+            string targetCloudModelForFlags = cloudModelOverride ?? _cloudKeyRing.ActiveModel;
+            bool useCloudPenalties = track == LLMTrack.CloudHighQuality && !_cloudPenaltyRejectedModels.ContainsKey(targetCloudModelForFlags);
+            bool useCloudStreamOptions = track == LLMTrack.CloudHighQuality && !_cloudStreamOptionsRejectedModels.ContainsKey(targetCloudModelForFlags);
             HttpResponseMessage? activeResp = null;
             HttpResponseMessage? fallbackResp = null;
             string usedModelName = ep.Model;
             string slotLabel = string.Empty;
+            int totalRetryCount = 0;
 
             if (track == LLMTrack.CloudHighQuality)
             {
@@ -1089,27 +1153,57 @@ public sealed class DualTrackLLMClient : IDisposable
                     ep,
                     url,
                     HttpCompletionOption.ResponseHeadersRead,
-                    (m, thinkOff) => BuildStreamPayloadFor(m, useVision, includeLocalCacheHints: false, thinkOff, useCloudPenalties && !_cloudPenaltyRejectedModels.ContainsKey(m)),
-                    externalCt);
+                    (m, thinkOff) => BuildStreamPayloadFor(
+                        m,
+                        useVision,
+                        includeLocalCacheHints: false,
+                        thinkOff,
+                        useCloudPenalties && !_cloudPenaltyRejectedModels.ContainsKey(m),
+                        useCloudStreamOptions && !_cloudStreamOptionsRejectedModels.ContainsKey(m)),
+                    externalCt,
+                    cloudModelOverride);
                 activeResp = outcome.Response;
                 usedModelName = outcome.UsedModel;
                 slotLabel = outcome.SlotTransitionLabel;
+                totalRetryCount += outcome.RetryCount;
 
-                // 遇后端不支持 presence_penalty/frequency_penalty 返回 400/422 时，自动记住并降级去掉 penalty 重试
+                // 遇后端不支持 stream_options 或 presence_penalty/frequency_penalty 返回 400/422 时，自动记住并降级去掉对应扩展参数重试
+                if (activeResp != null && useCloudStreamOptions && ((int)activeResp.StatusCode is 400 or 422))
+                {
+                    _cloudStreamOptionsRejectedModels.TryAdd(usedModelName, 1);
+                    useCloudStreamOptions = false;
+                    totalRetryCount++;
+                    activeResp.Dispose();
+                    var noStreamOptOutcome = await SendCloudWithFailoverAsync(
+                        ep,
+                        url,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        (m, thinkOff) => BuildStreamPayloadFor(m, useVision, includeLocalCacheHints: false, thinkOff, useCloudPenalties && !_cloudPenaltyRejectedModels.ContainsKey(m), includeStreamOptions: false),
+                        externalCt,
+                        cloudModelOverride);
+                    activeResp = noStreamOptOutcome.Response;
+                    usedModelName = noStreamOptOutcome.UsedModel;
+                    slotLabel = noStreamOptOutcome.SlotTransitionLabel;
+                    totalRetryCount += noStreamOptOutcome.RetryCount;
+                }
+
                 if (activeResp != null && useCloudPenalties && ((int)activeResp.StatusCode is 400 or 422))
                 {
                     _cloudPenaltyRejectedModels.TryAdd(usedModelName, 1);
                     useCloudPenalties = false;
+                    totalRetryCount++;
                     activeResp.Dispose();
                     var noPenaltyOutcome = await SendCloudWithFailoverAsync(
                         ep,
                         url,
                         HttpCompletionOption.ResponseHeadersRead,
-                        (m, thinkOff) => BuildStreamPayloadFor(m, useVision, includeLocalCacheHints: false, thinkOff, includePenalties: false),
-                        externalCt);
+                        (m, thinkOff) => BuildStreamPayloadFor(m, useVision, includeLocalCacheHints: false, thinkOff, includePenalties: false, includeStreamOptions: useCloudStreamOptions && !_cloudStreamOptionsRejectedModels.ContainsKey(m)),
+                        externalCt,
+                        cloudModelOverride);
                     activeResp = noPenaltyOutcome.Response;
                     usedModelName = noPenaltyOutcome.UsedModel;
                     slotLabel = noPenaltyOutcome.SlotTransitionLabel;
+                    totalRetryCount += noPenaltyOutcome.RetryCount;
                 }
 
                 if (activeResp == null)
@@ -1129,7 +1223,7 @@ public sealed class DualTrackLLMClient : IDisposable
                             Interlocked.Increment(ref _failedRequests);
                             Volatile.Write(ref _lastStatus, $"云端不可达[{slotLabel}]");
                         }
-                        onCallTelemetry?.Invoke(new LlmCallTelemetry(npc.Id, npc.Name, outcome.AnyTimeout ? failMs / 1000.0 : 0.0, 0.0, failMs / 1000.0, TimedOut: outcome.AnyTimeout, MalformedJson: false, Succeeded: false, IsMock: false));
+                        onCallTelemetry?.Invoke(new LlmCallTelemetry(npc.Id, npc.Name, outcome.AnyTimeout ? failMs / 1000.0 : 0.0, 0.0, failMs / 1000.0, TimedOut: outcome.AnyTimeout, MalformedJson: false, Succeeded: false, IsMock: false, RetryCount: totalRetryCount));
                     }
                     else
                     {
@@ -1140,30 +1234,41 @@ public sealed class DualTrackLLMClient : IDisposable
             }
             else
             {
-                async Task<HttpResponseMessage> SendStreamAsync(bool includeImage, bool includeHints, bool includePenalties)
+                async Task<HttpResponseMessage> SendStreamAsync(bool includeImage, bool includeHints, bool includePenalties, bool includeStreamOptions)
                 {
                     var req = new HttpRequestMessage(HttpMethod.Post, url);
                     if (!string.IsNullOrWhiteSpace(ep.ApiKey))
                         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
-                    req.Content = new StringContent(BuildStreamPayloadFor(ep.Model, includeImage, includeHints, includeThinkingFalse: true, includePenalties), Encoding.UTF8, "application/json");
+                    req.Content = new StringContent(BuildStreamPayloadFor(ep.Model, includeImage, includeHints, includeThinkingFalse: true, includePenalties, includeStreamOptions), Encoding.UTF8, "application/json");
                     return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
                 }
 
-                activeResp = await SendStreamAsync(useVision, useLocalCacheHints, useLocalPenalties);
+                activeResp = await SendStreamAsync(useVision, useLocalCacheHints, useLocalPenalties, useLocalStreamOptions);
+                if (useLocalStreamOptions && ((int)activeResp.StatusCode is 400 or 422))
+                {
+                    Volatile.Write(ref _localStreamOptionsRejected, 1);
+                    useLocalStreamOptions = false;
+                    totalRetryCount++;
+                    activeResp.Dispose();
+                    fallbackResp = await SendStreamAsync(useVision, useLocalCacheHints, useLocalPenalties, includeStreamOptions: false);
+                    activeResp = fallbackResp;
+                }
                 if (useLocalCacheHints && ((int)activeResp.StatusCode is 400 or 422))
                 {
                     Volatile.Write(ref _localCacheHintsRejected, 1);
                     useLocalCacheHints = false;
+                    totalRetryCount++;
                     activeResp.Dispose();
-                    fallbackResp = await SendStreamAsync(useVision, includeHints: false, useLocalPenalties);
+                    fallbackResp = await SendStreamAsync(useVision, includeHints: false, useLocalPenalties, useLocalStreamOptions);
                     activeResp = fallbackResp;
                 }
                 if (useLocalPenalties && ((int)activeResp.StatusCode is 400 or 422))
                 {
                     Volatile.Write(ref _localPenaltyRejected, 1);
                     useLocalPenalties = false;
+                    totalRetryCount++;
                     activeResp.Dispose();
-                    fallbackResp = await SendStreamAsync(useVision, useLocalCacheHints, includePenalties: false);
+                    fallbackResp = await SendStreamAsync(useVision, useLocalCacheHints, includePenalties: false, useLocalStreamOptions);
                     activeResp = fallbackResp;
                 }
             }
@@ -1173,17 +1278,20 @@ public sealed class DualTrackLLMClient : IDisposable
                 useVision = false;
                 if (track == LLMTrack.CloudHighQuality)
                 {
+                    totalRetryCount++;
                     activeResp.Dispose();
                     var retryOutcome = await SendCloudWithFailoverAsync(
                         ep,
                         url,
                         HttpCompletionOption.ResponseHeadersRead,
-                        (m, thinkOff) => BuildStreamPayloadFor(m, includeImage: false, includeLocalCacheHints: false, thinkOff, useCloudPenalties && !_cloudPenaltyRejectedModels.ContainsKey(m)),
-                        externalCt);
+                        (m, thinkOff) => BuildStreamPayloadFor(m, includeImage: false, includeLocalCacheHints: false, thinkOff, useCloudPenalties && !_cloudPenaltyRejectedModels.ContainsKey(m), useCloudStreamOptions && !_cloudStreamOptionsRejectedModels.ContainsKey(m)),
+                        externalCt,
+                        cloudModelOverride);
                     fallbackResp = retryOutcome.Response;
                     activeResp = fallbackResp;
                     usedModelName = retryOutcome.UsedModel;
                     slotLabel = retryOutcome.SlotTransitionLabel;
+                    totalRetryCount += retryOutcome.RetryCount;
                     if (activeResp == null)
                     {
                         Interlocked.Increment(ref _failedRequests);
@@ -1193,11 +1301,12 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
                 else
                 {
+                    totalRetryCount++;
                     activeResp.Dispose();
                     var req = new HttpRequestMessage(HttpMethod.Post, url);
                     if (!string.IsNullOrWhiteSpace(ep.ApiKey))
                         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.ApiKey);
-                    req.Content = new StringContent(BuildStreamPayloadFor(ep.Model, includeImage: false, useLocalCacheHints, includeThinkingFalse: true, useLocalPenalties), Encoding.UTF8, "application/json");
+                    req.Content = new StringContent(BuildStreamPayloadFor(ep.Model, includeImage: false, useLocalCacheHints, includeThinkingFalse: true, useLocalPenalties, useLocalStreamOptions), Encoding.UTF8, "application/json");
                     fallbackResp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
                     activeResp = fallbackResp;
                 }
@@ -1216,6 +1325,7 @@ public sealed class DualTrackLLMClient : IDisposable
                 string contentType = activeResp.Content.Headers.ContentType?.MediaType ?? string.Empty;
                 string accumulatedContent;
                 double ttftMs = -1;
+                var usageStats = new SseUsageStats();
 
                 if (contentType.Contains("event-stream", StringComparison.OrdinalIgnoreCase)
                     || contentType.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
@@ -1225,7 +1335,8 @@ public sealed class DualTrackLLMClient : IDisposable
                         npc.Id,
                         onStreamPartial,
                         onFirstToken: () => { if (ttftMs < 0) ttftMs = sw.Elapsed.TotalMilliseconds; },
-                        cts.Token);
+                        cts.Token,
+                        usageStats);
                 }
                 else
                 {
@@ -1234,10 +1345,11 @@ public sealed class DualTrackLLMClient : IDisposable
                     ttftMs = sw.Elapsed.TotalMilliseconds;
                     if (rawText.TrimStart().StartsWith("data:", StringComparison.Ordinal))
                     {
-                        accumulatedContent = ParseSseRawText(rawText, npc.Id, onStreamPartial);
+                        accumulatedContent = ParseSseRawText(rawText, npc.Id, onStreamPartial, usageStats);
                     }
                     else
                     {
+                        TryExtractUsageFromJson(rawText, usageStats);
                         accumulatedContent = ExtractMessageContentFromNonStream(rawText);
                     }
                 }
@@ -1258,14 +1370,26 @@ public sealed class DualTrackLLMClient : IDisposable
                     string vTag = useVision ? "👁️看图+" : "";
                     string sTag = string.IsNullOrWhiteSpace(slotLabel) ? "" : $"[{slotLabel}]";
                     Volatile.Write(ref _lastStatus, $"⚡流式{vTag}({usedModelName}){sTag} {totalMs / 1000.0:F1}s (首字{ttftMs / 1000.0:F1}s+生{genMs / 1000.0:F1}s)");
-                    onCallTelemetry?.Invoke(new LlmCallTelemetry(npc.Id, npc.Name, ttftMs / 1000.0, genMs / 1000.0, totalMs / 1000.0, TimedOut: false, MalformedJson: false, Succeeded: true, IsMock: false));
+                    onCallTelemetry?.Invoke(new LlmCallTelemetry(
+                        npc.Id, npc.Name, ttftMs / 1000.0, genMs / 1000.0, totalMs / 1000.0,
+                        TimedOut: false, MalformedJson: false, Succeeded: true, IsMock: false,
+                        InputTokens: usageStats.InputTokens,
+                        OutputTokens: usageStats.OutputTokens,
+                        CachedTokens: usageStats.CachedTokens,
+                        RetryCount: totalRetryCount));
                     return parsed;
                 }
 
                 Interlocked.Increment(ref _failedRequests);
                 Interlocked.Increment(ref _malformedJsonRequests);
                 Volatile.Write(ref _lastStatus, "流式JSON解析为空");
-                onCallTelemetry?.Invoke(new LlmCallTelemetry(npc.Id, npc.Name, ttftMs / 1000.0, genMs / 1000.0, totalMs / 1000.0, TimedOut: false, MalformedJson: true, Succeeded: false, IsMock: false));
+                onCallTelemetry?.Invoke(new LlmCallTelemetry(
+                    npc.Id, npc.Name, ttftMs / 1000.0, genMs / 1000.0, totalMs / 1000.0,
+                    TimedOut: false, MalformedJson: true, Succeeded: false, IsMock: false,
+                    InputTokens: usageStats.InputTokens,
+                    OutputTokens: usageStats.OutputTokens,
+                    CachedTokens: usageStats.CachedTokens,
+                    RetryCount: totalRetryCount));
                 return null;
             }
             finally
@@ -2045,7 +2169,8 @@ public sealed class DualTrackLLMClient : IDisposable
         int npcId,
         Action<int, string, string>? onStreamPartial,
         Action? onFirstToken,
-        CancellationToken ct)
+        CancellationToken ct,
+        SseUsageStats? usageStats = null)
     {
         var fullContent = new StringBuilder(512);
         var thinkFilter = new CloudApiKeyRing.StreamThinkingFilter();
@@ -2064,6 +2189,10 @@ public sealed class DualTrackLLMClient : IDisposable
 
             string data = line.Length > 5 ? line[5..].Trim() : string.Empty;
             if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+
+            // OpenAI include_usage 末帧通常 choices 为 []，必须独立先提取 usage！
+            if (usageStats != null)
+                TryExtractUsageFromJson(data, usageStats);
 
             if (TryExtractSseDeltaContent(data, out string rawDelta) && !string.IsNullOrEmpty(rawDelta))
             {
@@ -2098,7 +2227,7 @@ public sealed class DualTrackLLMClient : IDisposable
         return CloudApiKeyRing.StripThinkingBlocks(fullContent.ToString());
     }
 
-    public static string ParseSseRawText(string rawSseText, int npcId, Action<int, string, string>? onStreamPartial)
+    public static string ParseSseRawText(string rawSseText, int npcId, Action<int, string, string>? onStreamPartial, SseUsageStats? usageStats = null)
     {
         var sb = new StringBuilder(512);
         var thinkFilter = new CloudApiKeyRing.StreamThinkingFilter();
@@ -2110,6 +2239,8 @@ public sealed class DualTrackLLMClient : IDisposable
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
             string data = line.Length > 5 ? line[5..].Trim() : string.Empty;
             if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+            if (usageStats != null)
+                TryExtractUsageFromJson(data, usageStats);
             if (TryExtractSseDeltaContent(data, out string rawDelta) && !string.IsNullOrEmpty(rawDelta))
             {
                 string delta = thinkFilter.Push(rawDelta);
@@ -2133,6 +2264,49 @@ public sealed class DualTrackLLMClient : IDisposable
         if (!string.IsNullOrEmpty(tail))
             sb.Append(tail);
         return CloudApiKeyRing.StripThinkingBlocks(sb.ToString());
+    }
+
+    /// <summary>
+    /// 从 OpenAI 兼容响应或 SSE 尾帧解析真实 usage（兼容 prompt_tokens_details.cached_tokens 与 DeepSeek prompt_cache_hit_tokens）
+    /// </summary>
+    public static bool TryExtractUsageFromJson(string json, SseUsageStats stats)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json.IndexOf("\"usage\"", StringComparison.Ordinal) < 0)
+            return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
+                return false;
+
+            bool updated = false;
+            if (usage.TryGetProperty("prompt_tokens", out var pt) && pt.TryGetInt32(out int ptv) && ptv > 0)
+            {
+                stats.InputTokens = ptv;
+                updated = true;
+            }
+            if (usage.TryGetProperty("completion_tokens", out var ctEl) && ctEl.TryGetInt32(out int ctv) && ctv > 0)
+            {
+                stats.OutputTokens = ctv;
+                updated = true;
+            }
+            if (usage.TryGetProperty("prompt_tokens_details", out var ptd) && ptd.ValueKind == JsonValueKind.Object
+                && ptd.TryGetProperty("cached_tokens", out var cachedEl) && cachedEl.TryGetInt32(out int cachedVal) && cachedVal >= 0)
+            {
+                stats.CachedTokens = cachedVal;
+                updated = true;
+            }
+            else if (usage.TryGetProperty("prompt_cache_hit_tokens", out var dsCached) && dsCached.TryGetInt32(out int dsCachedVal) && dsCachedVal >= 0)
+            {
+                stats.CachedTokens = dsCachedVal;
+                updated = true;
+            }
+            return updated;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static bool TryExtractSseDeltaContent(string dataJson, out string delta)

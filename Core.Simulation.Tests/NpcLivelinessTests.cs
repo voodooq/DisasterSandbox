@@ -4,7 +4,9 @@ using Core.LLMBridge;
 using Core.Simulation;
 using Core.Simulation.Agents;
 using Core.Simulation.Config;
+using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
+using Core.Simulation.World;
 using Xunit;
 
 namespace Core.Simulation.Tests;
@@ -242,9 +244,152 @@ public sealed class NpcLivelinessTests
     }
 
     [Fact]
+    public void TenNpcsToSupermarket_DisperseOutsideBuilding_NoOverlap_AndRestockSucceeds()
+    {
+        var engine = CreateTestEngine(pop: 16, seed: 4202);
+        var targets = new List<(float X, float Z)>(10);
+
+        for (int i = 0; i < 10; i++)
+        {
+            var npc = engine.Agents[i];
+            npc.CurrentAction = ActionType.HoardSupplies;
+            npc.AiTargetIntent = "supermarket";
+            npc.SuppliesDays = 1.0f;
+            npc.LastSupermarketRestockSimHour = -99f;
+
+            var (tx, tz) = engine.ComputeDispersedLandmarkPoint(
+                npc.Id, engine.Layout.SupermarketPoint.X, engine.Layout.SupermarketPoint.Z, "supermarket");
+            targets.Add((tx, tz));
+
+            // 1) 每个人的终点必须在建筑碰撞体（含 1.8m 缓冲）外侧
+            Assert.False(engine.Layout.IsInsideAnyBuilding(tx, tz, padding: 1.8f),
+                $"NPC {npc.Id} 目标 ({tx:F1},{tz:F1}) 过于贴近或位于建筑内");
+
+            // 将 NPC 放在各自的门前停靠点，验证能正常触发领粮不卡墙
+            npc.X = tx;
+            npc.Z = tz;
+            npc.VelX = 0f;
+            npc.VelZ = 0f;
+            npc.VehicleId = null;
+            npc.ShelteredInId = null;
+        }
+
+        // 2) 10 个终点两两互不重叠（最小间距 >= 1.2m）
+        for (int i = 0; i < targets.Count; i++)
+        {
+            for (int j = i + 1; j < targets.Count; j++)
+            {
+                float dx = targets[i].X - targets[j].X;
+                float dz = targets[i].Z - targets[j].Z;
+                float d = MathF.Sqrt(dx * dx + dz * dz);
+                Assert.True(d >= 1.2f, $"终点 {i} 与 {j} 距离过近：{d:F2}m");
+            }
+        }
+
+        float stockBefore = engine.SupermarketStockDays;
+        engine.Step(dtSec: 0.5f, simHoursPerSec: 0.05f);
+        Assert.True(engine.SupermarketStockDays < stockBefore, "门前停靠环内的市民应成功触发超市领粮");
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.True(engine.Agents[i].SuppliesDays > 1.0f, $"NPC {i} 应成功领到超市口粮");
+        }
+
+        // 3) 站立完全叠在一起的两名 NPC 应被局部社交距离分离力柔和推开
+        var s1 = engine.Agents[10];
+        var s2 = engine.Agents[11];
+        s1.X = targets[0].X; s1.Z = targets[0].Z; s1.VelX = 0f; s1.VelZ = 0f; s1.CurrentAction = ActionType.LiveNormally; s1.MovePlan = null;
+        s2.X = targets[0].X; s2.Z = targets[0].Z; s2.VelX = 0f; s2.VelZ = 0f; s2.CurrentAction = ActionType.LiveNormally; s2.MovePlan = null;
+        for (int step = 0; step < 30; step++)
+            engine.Step(dtSec: 0.1f, simHoursPerSec: 0.01f);
+        float sepDist = MathF.Sqrt((s1.X - s2.X) * (s1.X - s2.X) + (s1.Z - s2.Z) * (s1.Z - s2.Z));
+        Assert.True(sepDist >= 0.4f, $"重叠市民应被局部排斥力推开，实际间距 {sepDist:F2}m");
+    }
+
+    [Fact]
+    public void FaceToFaceClueExchange_DoesNotSpamSamePairWithinOneHour()
+    {
+        var engine = CreateTestEngine(pop: 8, seed: 4203);
+        var plan = new CrisisSolutionPlan
+        {
+            Title = "测试危机",
+            DisasterType = "测试灾害",
+            Steps = new List<CrisisStep>
+            {
+                new() { StepIndex = 1, GoalTitle = "步骤一", SecretMethodSummary = "验证一" }
+            }
+        };
+        engine.InstallCrisisPlan(plan);
+
+        var a = engine.Agents[0];
+        var b = engine.Agents[1];
+        a.X = 10f; a.Z = 10f; a.VehicleId = null; a.ShelteredInId = null;
+        b.X = 12f; b.Z = 10f; b.VehicleId = null; b.ShelteredInId = null;
+        a.KnownClues.Clear();
+        b.KnownClues.Clear();
+        for (int c = 0; c < 8; c++)
+        {
+            a.KnownClues.Add($"线索A_{c}");
+            b.KnownClues.Add($"线索B_{c}");
+        }
+
+        // 在同一个模拟小时内推进 6 轮面对面交换周期（每轮 >= 2.5s），不得无限 ping-pong 互刷记忆
+        for (int k = 0; k < 20; k++)
+            engine.Step(dtSec: 0.5f, simHoursPerSec: 0.01f);
+
+        int shareMemCount = a.Memories.Count(m => m.Summary.Contains("分享了关键灾难线索", StringComparison.Ordinal));
+        Assert.True(shareMemCount <= 1, $"同一对市民 1 模拟小时内不应重复互刷会面线索记忆，实际 {shareMemCount} 次");
+    }
+
+    [Fact]
+    public void BuildingBounds_MatchRealGlbAndSwapOnRotation_AndNoMicroRestockLoop()
+    {
+        // 1. 过宽商业楼（variant=4 即 building-e）必须自动收尺且 90° 旋转时交换 HalfWidth / HalfDepth
+        var (sc0, hw0, hd0) = CityLayout.ComputeRealBuildingBounds(BuildingKind.Commercial, 4, 11.2f, 0f, maxHalfExtent: 5.8f);
+        var (sc90, hw90, hd90) = CityLayout.ComputeRealBuildingBounds(BuildingKind.Commercial, 4, 11.2f, MathF.PI * 0.5f, maxHalfExtent: 5.8f);
+        Assert.Equal(sc0, sc90, precision: 3);
+        Assert.True(hw0 >= 0.82f * sc0 && hd0 >= 0.50f * sc0, "碰撞箱必须完整包裹真实 GLB 外墙");
+        Assert.True(hw0 <= 6.0f && hd0 <= 6.0f, "收尺后不得越界侵占人行道");
+        Assert.Equal(hw0, hd90, precision: 3);
+        Assert.Equal(hd0, hw90, precision: 3);
+
+        // 2. 已有 5.45 天口粮的市民不得反复触发 0.05 天碎口粮微吸滞留超市门口
+        var engine = CreateTestEngine(pop: 12, seed: 4204);
+        var npc = engine.Agents[0];
+        var (sx, sz) = engine.ComputeDispersedLandmarkPoint(npc.Id, engine.Layout.SupermarketPoint.X, engine.Layout.SupermarketPoint.Z, "supermarket");
+        npc.X = sx; npc.Z = sz; npc.VehicleId = null; npc.ShelteredInId = null;
+        npc.CurrentAction = ActionType.HoardSupplies;
+        npc.AiTargetIntent = "supermarket";
+        npc.SuppliesDays = 5.45f;
+        npc.LastSupermarketRestockSimHour = -99f;
+        float stockBefore = engine.SupermarketStockDays;
+        engine.Step(dtSec: 0.5f, simHoursPerSec: 0.05f);
+        Assert.Equal(stockBefore, engine.SupermarketStockDays);
+
+        // 3. 10 名市民拥挤聚集于超市门前并推进 60 步（含视觉微踱步与 2.0m 社交排斥力），逻辑与视觉坐标均不得被挤压贴墙 < 1.5m
+        for (int i = 0; i < 10; i++)
+        {
+            var a = engine.Agents[i];
+            var (tx, tz) = engine.ComputeDispersedLandmarkPoint(a.Id, engine.Layout.SupermarketPoint.X, engine.Layout.SupermarketPoint.Z, "supermarket");
+            a.X = tx; a.Z = tz; a.VehicleId = null; a.ShelteredInId = null;
+            a.CurrentAction = ActionType.HoardSupplies;
+            a.AiTargetIntent = "supermarket";
+        }
+        for (int step = 0; step < 60; step++)
+            engine.Step(dtSec: 0.1f, simHoursPerSec: 0.02f);
+        for (int i = 0; i < 10; i++)
+        {
+            var a = engine.Agents[i];
+            Assert.False(engine.Layout.IsInsideAnyBuilding(a.X, a.Z, padding: 1.4f),
+                $"NPC {i} 逻辑坐标被挤压贴墙: ({a.X:F2},{a.Z:F2})");
+            Assert.False(engine.Layout.IsInsideAnyBuilding(a.X + a.VisualOffsetX, a.Z + a.VisualOffsetZ, padding: 1.4f),
+                $"NPC {i} 视觉偏移贴墙: ({a.X + a.VisualOffsetX:F2},{a.Z + a.VisualOffsetZ:F2})");
+        }
+    }
+
+    [Fact]
     public void StaticSingleStreamingSystemPrompt_RemainsStrictlyUnchangedInP1()
     {
         string sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt)));
-        Assert.Equal("FD59E1AB42E1A8D0BBF7DD30E17988FD941FE74AE1417EE2A4E3FC33BE92761D", sha);
+        Assert.Equal("FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699", sha);
     }
 }

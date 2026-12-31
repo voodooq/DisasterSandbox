@@ -20,7 +20,13 @@ public readonly record struct LlmCallTelemetry(
     bool TimedOut,
     bool MalformedJson,
     bool Succeeded,
-    bool IsMock);
+    bool IsMock,
+    bool HasCrisisAction = false,
+    string? CrisisSkipReason = null,
+    int InputTokens = 0,
+    int OutputTokens = 0,
+    int CachedTokens = 0,
+    int RetryCount = 0);
 
 /// <summary>
 /// 轻量级自动测试日志落盘器：
@@ -86,9 +92,19 @@ public sealed class RunTelemetryLogger
     private int _genCount;
     private int _circuitBreakCount;
     private int _malformedJsonCount;
+    private int _nonEmptyCrisisActionCount;
+    private readonly Dictionary<string, int> _crisisEvalSkipReasons = new(StringComparer.Ordinal);
     private int _saboteurTurnsLogged;
     private int _saboteurTurnsEmitted;
     private int _saboteurTurnsRejected;
+    private long _inputTokensSum;
+    private long _outputTokensSum;
+    private long _cachedTokensSum;
+    private int _retryCountSum;
+    private readonly List<double> _latencySamplesSec = new(128);
+    private readonly Dictionary<int, int> _npcDispatchCounts = new();
+    private double _lastEventClockSec;
+    private double _maxDeadAirSec;
 
     public string LogDirectory { get; }
     public string RunId { get; }
@@ -96,6 +112,7 @@ public sealed class RunTelemetryLogger
     public string JsonlPath { get; }
     public string? LastFallbackCsvPath { get; private set; }
     public bool LiveMode { get; set; }
+    public string PromptSha256 { get; set; } = string.Empty;
     public bool IsRunStarted { get { lock (_ioLock) return _runStartLogged; } }
     public bool IsFinalized { get { lock (_ioLock) return _finalized; } }
     public int TotalAiDecisionsLogged { get { lock (_ioLock) return _totalAiDecisionsLogged; } }
@@ -209,6 +226,7 @@ public sealed class RunTelemetryLogger
                 ["disasterTitle"] = _disasterTitle,
                 ["complexityTier"] = _complexityTier,
                 ["intensityPreset"] = engine.Config.IntensityPreset.ToString(),
+                ["promptSha256"] = PromptSha256,
                 ["saboteurMode"] = engine.Config.SaboteurMode.ToString(),
                 ["saboteurCount"] = engine.Agents.Count(a => a.IsSaboteur),
                 ["thoughtBudget"] = engine.PreDisasterThoughtBudget,
@@ -243,6 +261,29 @@ public sealed class RunTelemetryLogger
 
             if (call.TimedOut) _circuitBreakCount++;
             if (call.MalformedJson) _malformedJsonCount++;
+            if (call.HasCrisisAction) _nonEmptyCrisisActionCount++;
+            if (!string.IsNullOrWhiteSpace(call.CrisisSkipReason))
+            {
+                _crisisEvalSkipReasons.TryGetValue(call.CrisisSkipReason, out int prevCnt);
+                _crisisEvalSkipReasons[call.CrisisSkipReason] = prevCnt + 1;
+            }
+            if (call.InputTokens > 0) _inputTokensSum += call.InputTokens;
+            if (call.OutputTokens > 0) _outputTokensSum += call.OutputTokens;
+            if (call.CachedTokens > 0) _cachedTokensSum += call.CachedTokens;
+            if (call.RetryCount > 0) _retryCountSum += call.RetryCount;
+            if (call.TotalSec > 0.0 && _latencySamplesSec.Count < 4096) _latencySamplesSec.Add(call.TotalSec);
+            if (call.NpcId >= 0)
+            {
+                _npcDispatchCounts.TryGetValue(call.NpcId, out int dCnt);
+                _npcDispatchCounts[call.NpcId] = dCnt + 1;
+            }
+            double nowSec = _clock.Elapsed.TotalSeconds;
+            if (_lastEventClockSec > 0.0)
+            {
+                double gap = Math.Max(0.0, nowSec - _lastEventClockSec);
+                if (gap > _maxDeadAirSec) _maxDeadAirSec = gap;
+            }
+            _lastEventClockSec = nowSec;
             if (call.Succeeded || call.IsMock)
             {
                 _totalAiDecisionsLogged++;
@@ -277,7 +318,13 @@ public sealed class RunTelemetryLogger
                 ["succeeded"] = call.Succeeded,
                 ["isMock"] = call.IsMock,
                 ["dtSimHours"] = Round3(dtSimHours),
-                ["usedBudgetRatio"] = Round4(usedBudgetRatio)
+                ["usedBudgetRatio"] = Round4(usedBudgetRatio),
+                ["hasCrisisAction"] = call.HasCrisisAction,
+                ["crisisSkipReason"] = call.CrisisSkipReason,
+                ["inputTokens"] = call.InputTokens,
+                ["outputTokens"] = call.OutputTokens,
+                ["cachedTokens"] = call.CachedTokens,
+                ["retryCount"] = call.RetryCount
             });
         }
     }
@@ -798,6 +845,21 @@ public sealed class RunTelemetryLogger
             int innocentsExpelled = engine.Agents.Count(a => !a.IsSaboteur && a.IsExposedOrExpelled);
             string saboteurModeStr = engine.Config.SaboteurMode.ToString();
 
+            double p95LatencySec = ComputePercentile(_latencySamplesSec, 0.95);
+            double cacheHitRatePct = _inputTokensSum > 0 ? Math.Clamp(_cachedTokensSum * 100.0 / _inputTokensSum, 0.0, 100.0) : 0.0;
+            double retryRatePct = totalAiDecisions > 0 ? _retryCountSum * 100.0 / totalAiDecisions : 0.0;
+            int minNpcDecisions = 0, maxNpcDecisions = 0;
+            double top3DispatchSharePct = 0.0;
+            if (_npcDispatchCounts.Count > 0)
+            {
+                var sorted = _npcDispatchCounts.Values.OrderByDescending(v => v).ToArray();
+                maxNpcDecisions = sorted[0];
+                minNpcDecisions = sorted[^1];
+                int sumAll = sorted.Sum();
+                int sumTop3 = sorted.Take(3).Sum();
+                top3DispatchSharePct = sumAll > 0 ? sumTop3 * 100.0 / sumAll : 0.0;
+            }
+
             // 先写 JSONL 终局事件
             AppendJsonlUnlocked(new Dictionary<string, object?>
             {
@@ -809,6 +871,8 @@ public sealed class RunTelemetryLogger
                 ["endReason"] = endReason,
                 ["model"] = _modelName,
                 ["providerMode"] = _providerMode,
+                ["promptSha256"] = PromptSha256,
+                ["seed"] = engine.Config.Seed,
                 ["population"] = population,
                 ["generation"] = engine.GenerationNumber,
                 ["disasterTitle"] = disasterTitle,
@@ -820,6 +884,17 @@ public sealed class RunTelemetryLogger
                 ["usedPreDisasterThoughtBudgetRatio"] = Round4(usedBudgetRatio),
                 ["avgTtftSec"] = Round3(avgTtftSec),
                 ["avgGenSec"] = Round3(avgGenSec),
+                ["p95LatencySec"] = Round3(p95LatencySec),
+                ["inputTokensTotal"] = _inputTokensSum,
+                ["outputTokensTotal"] = _outputTokensSum,
+                ["cachedTokensTotal"] = _cachedTokensSum,
+                ["cacheHitRatePct"] = Round2(cacheHitRatePct),
+                ["retryCountTotal"] = _retryCountSum,
+                ["retryRatePct"] = Round2(retryRatePct),
+                ["maxDeadAirSec"] = Round2(_maxDeadAirSec),
+                ["top3DispatchSharePct"] = Round2(top3DispatchSharePct),
+                ["minNpcDecisions"] = minNpcDecisions,
+                ["maxNpcDecisions"] = maxNpcDecisions,
                 ["crisisEvalCalls"] = engine.CrisisEvalCallsCount,
                 ["crisisEvalSkipped"] = engine.CrisisEvalSkippedCount,
                 ["circuitBreakCount"] = _circuitBreakCount,
@@ -846,7 +921,9 @@ public sealed class RunTelemetryLogger
                 ["saboteurTurnsRejected"] = _saboteurTurnsRejected,
                 ["accusationCount"] = accusationCount,
                 ["saboteursExpelled"] = saboteursExpelled,
-                ["innocentsExpelled"] = innocentsExpelled
+                ["innocentsExpelled"] = innocentsExpelled,
+                ["nonEmptyCrisisActionCount"] = _nonEmptyCrisisActionCount,
+                ["crisisEvalSkipReasons"] = _crisisEvalSkipReasons.Count > 0 ? new Dictionary<string, int>(_crisisEvalSkipReasons) : null
             });
 
             // 再组装 40 列 CSV 数据行
@@ -1090,6 +1167,14 @@ public sealed class RunTelemetryLogger
     {
         _lastSimHour = simHour;
         _lastCountdownHour = countdownHour;
+    }
+
+    private static double ComputePercentile(List<double> samples, double p)
+    {
+        if (samples.Count == 0) return 0.0;
+        var sorted = samples.OrderBy(v => v).ToArray();
+        int idx = Math.Clamp((int)Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1);
+        return sorted[idx];
     }
 
     private static string NowIso() => DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz", CultureInfo.InvariantCulture);

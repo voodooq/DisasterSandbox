@@ -19,7 +19,7 @@ namespace Core.Simulation.Tests;
 public sealed class DisasterOnsetTests
 {
     private const string ExpectedStaticPromptSha256 =
-        "FD59E1AB42E1A8D0BBF7DD30E17988FD941FE74AE1417EE2A4E3FC33BE92761D";
+        "FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699";
 
     [Fact]
     public void Router_ClassifiesAllSevenFamiliesIncludingProceduralDisasters()

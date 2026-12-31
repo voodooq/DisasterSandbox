@@ -103,6 +103,19 @@ public sealed class LLMScheduler : IDisposable
     /// </summary>
     public double LiveThoughtIntervalSec { get; set; } = LlmRuntimeOptionResolver.DefaultLiveThoughtIntervalSec;
     /// <summary>
+    /// 成本治理器（挂载后自动汇总真实 Token 消耗、L1/L2/L3 降级节拍与轻量模型切换、P0 礼物回应独立限流）
+    /// </summary>
+    public LLMCostGovernor? CostGovernor { get; set; }
+    /// <summary>
+    /// 用户当前选定的基础思考最小间隔（秒），供 CostGovernor 在此基准上动态叠加节拍缩放
+    /// </summary>
+    public double BaseMinRequestIntervalSec { get; set; }
+    /// <summary>
+    /// 当前活跃观众估算值（供观众感知思考节拍缩放使用）
+    /// </summary>
+    public int ActiveViewersHint { get; set; } = 10;
+    private double _lastCostIntervalSyncClockSec = -10.0;
+    /// <summary>
     /// 是否启用严格单人真 SSE 流式思考模式（告别批量调用与批量涌现！）
     /// </summary>
     public bool UseStreamingSingleMode { get; set; } = true;
@@ -188,9 +201,13 @@ public sealed class LLMScheduler : IDisposable
 
     /// <summary>
     /// P3 直播打赏 P0 最高优零扣时活人回应：立即插队唤醒目标 NPC 并免除本步灾前思考配额扣除
+    /// （打赏刷屏受 CostGovernor.TryAcquireP0GiftQuota 独立每分钟硬上限保护；灾爆目击不占打赏配额）
     /// </summary>
     public bool EnqueueLiveSponsorP0Response(int npcId, string reason)
     {
+        bool isDisasterWitness = !string.IsNullOrWhiteSpace(reason) && reason.StartsWith("[灾爆目击]", StringComparison.Ordinal);
+        if (!isDisasterWitness && CostGovernor != null && !CostGovernor.TryAcquireP0GiftQuota(_clockSec))
+            return false;
         string safeReason = string.IsNullOrWhiteSpace(reason) ? "[直播P0] 回应突发支援" : $"[直播P0] {reason.Trim()}";
         return Gate.Enqueue(npcId, TriggerPriority.P0_PlayerSelected, safeReason, _clockSec, bypassCooldown: true);
     }
@@ -673,11 +690,54 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 4. 询问 TriggerGate 是否放行下一批（纯 AI 模式启用强公平防饥饿打分，彻底消灭 2~3 人霸占队列！）
+        // 4. 定期同步成本治理器的观众感知 + 预算降级节拍（预热冻结期不干扰极速唤醒）
+        if (!HoldPreDisasterClock && CostGovernor != null && Mode == LLMRunMode.CloudApi
+            && (_clockSec - _lastCostIntervalSyncClockSec) >= 2.0)
+        {
+            _lastCostIntervalSyncClockSec = _clockSec;
+            int localHour = DateTime.Now.Hour;
+            bool isOffPeak = localHour is >= 2 and <= 7;
+            double scaledInterval = BaseMinRequestIntervalSec <= 0.0
+                ? (CostGovernor.CurrentLevel == CostDegradeLevel.Normal ? 0.0 : CostGovernor.ComputeEffectiveThoughtIntervalSec(1.5, ActiveViewersHint, isOffPeak))
+                : CostGovernor.ComputeEffectiveThoughtIntervalSec(BaseMinRequestIntervalSec, ActiveViewersHint, isOffPeak);
+            Gate.SetMinRequestInterval(scaledInterval);
+        }
+
+        // 5. 询问 TriggerGate 是否放行下一批（纯 AI 模式启用强公平防饥饿打分，彻底消灭 2~3 人霸占队列！）
         Func<TriggerRequest, double>? fairScorer = engine.Config.PureAiMode
             ? req => ComputeFairDispatchScore(engine, req)
             : null;
         if (!Gate.TryDequeueBatch(_clockSec, _dequeueBuf, fairScorer)) return;
+
+        // 成本治理 L2/L3 真实消费：L3_CoreCrisisOnly 拦截非核心普通社交，L2_LightweightSocial 切换备选轻量模型
+        bool preferLightweightModelForBatch = false;
+        if (CostGovernor != null && Mode != LLMRunMode.DemoMock && _dequeueBuf.Count > 0)
+        {
+            for (int i = _dequeueBuf.Count - 1; i >= 0; i--)
+            {
+                var reqChk = _dequeueBuf[i];
+                bool isCrisisCore = reqChk.Priority == TriggerPriority.P0_PlayerSelected
+                    || reqChk.Reason.Contains("接力", StringComparison.Ordinal)
+                    || reqChk.Reason.Contains("线索", StringComparison.Ordinal)
+                    || reqChk.Reason.Contains("危机", StringComparison.Ordinal)
+                    || reqChk.Reason.Contains("L3脱困", StringComparison.Ordinal)
+                    || reqChk.Reason.Contains("灾爆目击", StringComparison.Ordinal)
+                    || reqChk.Reason.Contains("关键角色", StringComparison.Ordinal);
+                if (!CostGovernor.ShouldDispatchCall(isCrisisCore, out bool preferLight))
+                {
+                    _dequeueBuf.RemoveAt(i);
+                }
+                else if (preferLight)
+                {
+                    preferLightweightModelForBatch = true;
+                }
+            }
+            if (_dequeueBuf.Count == 0)
+            {
+                Gate.NotifyRequestCompleted();
+                return;
+            }
+        }
 
         for (int i = 0; i < _dequeueBuf.Count; i++)
         {
@@ -997,7 +1057,8 @@ public sealed class LLMScheduler : IDisposable
                         },
                         secretAgenda: singleSecretAgenda,
                         hasSabotageAlert: singleHasSabotageAlert,
-                        avoidRepeatHint: singleAvoidRepeatHint);
+                        avoidRepeatHint: singleAvoidRepeatHint,
+                        preferLightweightModel: preferLightweightModelForBatch);
 
                     if (dir != null)
                     {
@@ -1722,6 +1783,8 @@ public sealed class LLMScheduler : IDisposable
         var agents = engine.Agents;
         while (_failedLlmTelemetry.TryDequeue(out var failTel))
         {
+            if (!failTel.IsMock && (failTel.InputTokens > 0 || failTel.OutputTokens > 0))
+                CostGovernor?.RecordLlmUsage(failTel.InputTokens, failTel.OutputTokens, failTel.CachedTokens);
             float usedRatio = engine.PreDisasterThoughtBudget > 0
                 ? MathF.Min(1.0f, engine.PreDisasterThoughtsCompleted / (float)engine.PreDisasterThoughtBudget)
                 : 0f;
@@ -1753,7 +1816,29 @@ public sealed class LLMScheduler : IDisposable
             float budgetRatio = engine.PreDisasterThoughtBudget > 0
                 ? MathF.Min(1.0f, engine.PreDisasterThoughtsCompleted / (float)engine.PreDisasterThoughtBudget)
                 : 0f;
-            engine.TelemetryLogger?.LogLlmDone(engine.ElapsedSimHours, engine.RemainingCountdownHours, item.Telemetry, dtSimHours, budgetRatio);
+
+            // 先解析 crisisAction 是否非空与潜在前置拦截原因，补齐 llm_done 诊断字段彻底杜绝黑盒盲区
+            var diagOrder = item.Directive.CrisisAction;
+            bool hasCrisisAction = diagOrder != null && !string.IsNullOrWhiteSpace(diagOrder.Approach);
+            string? crisisSkipReason = null;
+            if (hasCrisisAction)
+            {
+                if (engine.RemainingCountdownHours <= 0f)
+                    crisisSkipReason = "post_disaster";
+                else if (engine.CrisisPlan == null)
+                    crisisSkipReason = "no_crisis_plan";
+                else if (engine.CrisisPlan.IsFullySolved)
+                    crisisSkipReason = "already_solved";
+                else if (SuppressCrisisEvaluation)
+                    crisisSkipReason = "pre_eval_suppressed";
+                else if (!CrisisSolutionPlan.IsPlausibleCrisisAttempt(diagOrder!.Approach, item.Directive.ChosenAction))
+                    crisisSkipReason = "plausibility_rejected";
+            }
+
+            var enrichedTel = item.Telemetry with { HasCrisisAction = hasCrisisAction, CrisisSkipReason = crisisSkipReason };
+            if (!enrichedTel.IsMock && (enrichedTel.InputTokens > 0 || enrichedTel.OutputTokens > 0))
+                CostGovernor?.RecordLlmUsage(enrichedTel.InputTokens, enrichedTel.OutputTokens, enrichedTel.CachedTokens);
+            engine.TelemetryLogger?.LogLlmDone(engine.ElapsedSimHours, engine.RemainingCountdownHours, enrichedTel, dtSimHours, budgetRatio);
 
             if (!string.IsNullOrWhiteSpace(item.Directive.ProposedPersona) && string.IsNullOrWhiteSpace(npc.PersonaBio))
                 npc.PersonaBio = item.Directive.ProposedPersona;

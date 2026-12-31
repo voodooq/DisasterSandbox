@@ -68,6 +68,18 @@ public sealed class CloudApiKeyRing
         }
     }
 
+    /// <summary>
+    /// 轻量降级备选模型（当成本治理进入 L2 且模型池配置了 >=2 个模型时优先选用末位备选模型）
+    /// </summary>
+    public string LightweightModel
+    {
+        get
+        {
+            lock (_sync)
+                return _models.Count > 1 ? _models[^1] : (_models.Count > 0 ? _models[0] : string.Empty);
+        }
+    }
+
     public CloudApiKeyRing(
         string baseUrl,
         IEnumerable<string> apiKeys,
@@ -140,7 +152,7 @@ public sealed class CloudApiKeyRing
     /// <summary>
     /// 挑选下一个可用 Key 槽位（跳过当前已尝试与仍在冷却中的槽位；优先挑选令牌桶立即就绪的槽位）。
     /// </summary>
-    public CloudKeySlotLease? AcquireNextSlot(ISet<int>? excludedSlotIndices = null)
+    public CloudKeySlotLease? AcquireNextSlot(ISet<int>? excludedSlotIndices = null, string? modelOverride = null)
     {
         lock (_sync)
         {
@@ -217,11 +229,14 @@ public sealed class CloudApiKeyRing
             if (_minKeyInterval > TimeSpan.Zero)
                 chosen.NextAllowedRequestUtc = baseTime + _minKeyInterval;
 
+            string leasedModel = !string.IsNullOrWhiteSpace(modelOverride)
+                ? modelOverride.Trim()
+                : _models[_activeModelIndex];
             return new CloudKeySlotLease(
                 chosen.Index,
                 chosen.SlotLabel,
                 chosen.Secret,
-                _models[_activeModelIndex],
+                leasedModel,
                 wait);
         }
     }

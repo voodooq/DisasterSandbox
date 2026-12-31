@@ -23,7 +23,7 @@ namespace Core.Simulation.Tests;
 public sealed class KaijuInvasionTests
 {
     private const string ExpectedStaticPromptSha256 =
-        "FD59E1AB42E1A8D0BBF7DD30E17988FD941FE74AE1417EE2A4E3FC33BE92761D";
+        "FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699";
 
     private static SimulationEngine CreateEngineWithKaiju(int seed, bool dualMode = false, KaijuArchetypeId? forced = null)
     {
@@ -421,7 +421,7 @@ public sealed class KaijuInvasionTests
         titan.ChargeProgress = 0.65f;
         titan.AbilityCooldownSec = 9.0f;
 
-        var pk = new LivePkEngine();
+        var pk = new LivePkEngine { EnableL1EnvironmentalEvents = true };
         // 1) 红方高额发起生物信息素狂化 12s 对冲
         var redRes = pk.SubmitGift(engine, "v_red", "红方观众", LiveSide.Red, LiveGiftTier.High);
         Assert.True(redRes.Accepted);
@@ -436,7 +436,7 @@ public sealed class KaijuInvasionTests
         Assert.True(engine.AliveCount > 0, "严守零秒杀护栏");
 
         // 3) 再次触发红方狂化（先推进足够 CD），无人拦截到期结算清零冷却
-        var pk2 = new LivePkEngine();
+        var pk2 = new LivePkEngine { EnableL1EnvironmentalEvents = true };
         var redRes2 = pk2.SubmitGift(engine, "v_red2", "红方二号", LiveSide.Red, LiveGiftTier.High);
         Assert.True(redRes2.Accepted);
         var settled = pk2.Tick(engine, 13.0f);
@@ -522,6 +522,108 @@ public sealed class KaijuInvasionTests
         Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("研制次声波驱离发射器"));
         Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("在海岸前沿完成供能并网"));
         Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("协同防线疏散外围民众"));
+        // 兜底放行：不含旧灾种关键词但字数 >= 6 且非纯求生空话，绝不误吞
+        Assert.True(CrisisSolutionPlan.IsPlausibleCrisisAttempt("调校南门接收端测量震颤波形"));
+        Assert.False(CrisisSolutionPlan.IsPlausibleCrisisAttempt("去超市囤粮抢食物"));
+    }
+
+    [Fact]
+    public void QualityCrisisRelay_ScalesTo25And30Percent_WhileEmptyShoutStaysZero()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(24, 1515);
+        var km = new KaijuInvasionModule(1515, dualMode: false, KaijuArchetypeId.BreathTitan);
+        var engine = new SimulationEngine(cfg, km);
+        var plan = CrisisSolutionPlan.CreateRandomizedFallback(km.Name, engine.Agents, 1515);
+        engine.InstallCrisisPlan(plan);
+        // 准备足够的公开线索避免触发前置线索门槛拦截
+        for (int i = 0; i < 6; i++)
+            plan.TryAddPublicClue($"怪兽异常声呐实测样本#{i + 1}");
+
+        var specialist = engine.Agents.First(a => CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation));
+        var partner = engine.Agents.First(a => a.Id != specialist.Id);
+        partner.X = specialist.X + 4f;
+        partner.Z = specialist.Z + 4f;
+
+        // 1) 空喊口号（delta=0, Advanced=false）仍为 0
+        var emptyEval = new CrisisEvaluationResult(false, false, 0, "空喊口号没有具体方案", null, 1);
+        engine.ApplyCrisisAttemptEvaluation(specialist, "加油大家快想办法", emptyEval);
+        Assert.Equal(0, plan.Steps[0].ProgressPercent);
+
+        // 2) 关键专业 + 28m 同伴现场协同（无实体工具）-> 高质量推进提升至 25%
+        var goodEval = new CrisisEvaluationResult(true, false, 18, "现场定位参数已初步核实", null, 1);
+        engine.ApplyCrisisAttemptEvaluation(specialist, "协同南门测量低频声呐震波", goodEval);
+        Assert.Equal(25, plan.Steps[0].ProgressPercent);
+
+        // 3) 换人接力 + 关键专业 + 28m 同伴 + 实体装备 -> 最高提质至 30%
+        var specialist2 = engine.Agents.FirstOrDefault(a => a.Id != specialist.Id && CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation)) ?? partner;
+        specialist2.X = partner.X + 3f;
+        specialist2.Z = partner.Z + 3f;
+        specialist2.EquippedTool = new Core.Simulation.Agents.CraftedTool
+        {
+            Name = "便携声呐仪",
+            Description = "现场测震",
+            Durability = 1.0f,
+            MedicalProtection = 0.5f
+        };
+        engine.ApplyCrisisAttemptEvaluation(specialist2, "启用便携声呐仪复测共振频段", goodEval);
+        int expectedAfter = 25 + (CrisisSolutionPlan.IsSpecialistOccupation(specialist2.Occupation) ? 30 : 25);
+        Assert.Equal(expectedAfter, plan.Steps[0].ProgressPercent);
+    }
+
+    [Fact]
+    public void LayeredCrisisActionHint_ExpandsDynamicallyAtEscalationTriggers()
+    {
+        var engine = CreateEngineWithKaiju(1616, forced: KaijuArchetypeId.BreathTitan);
+        var highAltruist = new Core.Simulation.Agents.NPCAgent { Id = 100, Name = "高利他", Occupation = "外卖骑手", Traits = new Core.Simulation.Agents.AgentTraits { Altruism = 0.72f } };
+        var swingMid = new Core.Simulation.Agents.NPCAgent { Id = 101, Name = "中间派", Occupation = "外卖骑手", Traits = new Core.Simulation.Agents.AgentTraits { Altruism = 0.48f } };
+        var kolFollower = new Core.Simulation.Agents.NPCAgent { Id = 102, Name = "队员", Occupation = "外卖骑手", Traits = new Core.Simulation.Agents.AgentTraits { Altruism = 0.30f }, FollowingKolId = 1 };
+        var selfishLoner = new Core.Simulation.Agents.NPCAgent { Id = 103, Name = "独行侠", Occupation = "外卖骑手", Traits = new Core.Simulation.Agents.AgentTraits { Altruism = 0.22f } };
+
+        // 开局 T=25h、无 KOL、0 步完成：仅高利他/专业/持>=2线索者收到提示
+        Assert.True(DualTrackLLMClient.ShouldReceiveCrisisActionHint(highAltruist, false, 25f, false, 0));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(swingMid, false, 25f, false, 0));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(kolFollower, false, 25f, false, 0));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(selfishLoner, false, 25f, false, 0));
+
+        // 触发条件 1：T <= 14h 外围前兆 -> 中等利他中间派转化，低利他独行侠仍保持自由
+        Assert.True(DualTrackLLMClient.ShouldReceiveCrisisActionHint(swingMid, false, 13.5f, false, 0));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(selfishLoner, false, 13.5f, false, 0));
+
+        // 触发条件 2：全城出现正式 KOL -> KOL 追随者与中间派转化，独行侠仍不催促
+        Assert.True(DualTrackLLMClient.ShouldReceiveCrisisActionHint(kolFollower, false, 25f, true, 0));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(selfishLoner, false, 25f, true, 0));
+
+        // 触发条件 3：已攻克 >= 2 步
+        Assert.True(DualTrackLLMClient.ShouldReceiveCrisisActionHint(swingMid, false, 25f, false, 2));
+        Assert.False(DualTrackLLMClient.ShouldReceiveCrisisActionHint(selfishLoner, false, 25f, false, 2));
+    }
+
+    [Fact]
+    public void TelemetryLogger_TracksNonEmptyCrisisActionsAndSkipReasons()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"crisis_diag_{Guid.NewGuid():N}");
+        try
+        {
+            var logger = new RunTelemetryLogger(tempDir, "test-model", "Mock");
+            var engine = CreateEngineWithKaiju(1717, forced: KaijuArchetypeId.BreathTitan);
+            logger.BeginRun(engine, "test-model", "Mock", "怪兽入侵·深海核能巨蜥");
+            engine.AdvancePreDisasterThoughtClock();
+            logger.LogLlmDone(0.2f, 27.8f, new LlmCallTelemetry(0, "测试员", 0.5, 1.0, 1.5, false, false, true, false, HasCrisisAction: true, CrisisSkipReason: "pre_eval_suppressed"), 0.2f, 0.01f);
+            logger.LogLlmDone(0.4f, 27.6f, new LlmCallTelemetry(1, "专家", 0.5, 1.0, 1.5, false, false, true, false, HasCrisisAction: true, CrisisSkipReason: null), 0.2f, 0.02f);
+            logger.FinalizeRun(engine, manualAbort: true, "怪兽入侵·深海核能巨蜥");
+
+            string jsonl = File.ReadAllText(Directory.GetFiles(tempDir, "run_*.jsonl").Single());
+            Assert.Contains("\"hasCrisisAction\":true", jsonl);
+            Assert.Contains("\"crisisSkipReason\":\"pre_eval_suppressed\"", jsonl);
+            Assert.Contains("\"nonEmptyCrisisActionCount\":2", jsonl);
+            Assert.Contains("\"pre_eval_suppressed\":1", jsonl);
+            Assert.Equal(41, File.ReadLines(Path.Combine(tempDir, RunTelemetryLogger.SummaryCsvFileName)).First().Split(',').Length);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     [Fact]

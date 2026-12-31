@@ -378,6 +378,13 @@ public sealed class RoadGraph
                 bestFallback = e.Id;
                 continue;
             }
+            // 随机巡游/过路车避开停机坪专用支路及其他非出口死胡同，防止反复拐进去原地掉头转圈
+            var targetNode = Nodes[e.ToNodeId];
+            if (!targetNode.IsSafeZoneExit && targetNode.OutgoingEdgeIds.Count <= 1)
+            {
+                if (bestFallback < 0) bestFallback = e.Id;
+                continue;
+            }
             if (count < candidates.Length)
                 candidates[count++] = e.Id;
         }

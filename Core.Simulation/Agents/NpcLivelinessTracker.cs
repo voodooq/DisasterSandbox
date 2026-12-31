@@ -415,24 +415,31 @@ public sealed class NpcLivelinessTracker
                 a.HasVisualHeadingOverride = false;
             }
 
-            // 2. 锚点微踱步（仅修改 VisualOffsetX/Z，且严格钳位 <= 4.0m；聚谈时大幅缩小偏移避免拆散谈话圈）
+            // 2. 锚点微踱步（仅修改 VisualOffsetX/Z，且严格钳位 <= 1.6m；严禁微踱步把人拖近建筑墙根 < 2.2m！）
             st.StrollWaitSec -= dtSec;
             if (st.StrollWaitSec <= 0f)
             {
-                st.StrollWaitSec = 4.0f + (float)rng.NextDouble() * 3.0f;
-                float pickRadius = a.VisualPose == NpcVisualPose.Chatting ? 0.9f : maxRadius;
+                st.StrollWaitSec = 4.5f + (float)rng.NextDouble() * 3.5f;
+                float pickRadius = a.VisualPose == NpcVisualPose.Working
+                    ? 0.4f
+                    : (a.VisualPose == NpcVisualPose.Chatting ? 0.6f : MathF.Min(1.6f, maxRadius));
                 float ang = (float)(rng.NextDouble() * Math.PI * 2.0);
                 float rad = (float)rng.NextDouble() * pickRadius;
                 float candOx = MathF.Cos(ang) * rad;
                 float candOz = MathF.Sin(ang) * rad;
 
-                // 确保视觉落脚点不穿入建筑碰撞盒
-                var (px, pz) = layout.PushOutOfBuildings(a.X + candOx, a.Z + candOz, radius: 0.7f);
-                float safeOx = px - a.X;
-                float safeOz = pz - a.Z;
-                ClampOffset(ref safeOx, ref safeOz, MaxVisualAnchorRadiusMeters);
-                st.TargetOffsetX = safeOx;
-                st.TargetOffsetZ = safeOz;
+                // 若候选视觉落脚点落入任意建筑外墙 2.2m 缓冲内，直接放弃微踱步停在原位，彻底杜绝贴墙面向墙壁点头
+                if (layout.IsInsideAnyBuilding(a.X + candOx, a.Z + candOz, padding: 2.2f))
+                {
+                    st.TargetOffsetX = 0f;
+                    st.TargetOffsetZ = 0f;
+                }
+                else
+                {
+                    ClampOffset(ref candOx, ref candOz, MaxVisualAnchorRadiusMeters);
+                    st.TargetOffsetX = candOx;
+                    st.TargetOffsetZ = candOz;
+                }
             }
 
             float odx = st.TargetOffsetX - a.VisualOffsetX;
