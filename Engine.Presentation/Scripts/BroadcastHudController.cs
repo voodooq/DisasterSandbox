@@ -39,6 +39,7 @@ public sealed class BroadcastHudController
 	private readonly PanelContainer _torchCardPanel;
 	private readonly Label _lblTorchHeader;
 	private readonly Label _lblTorchMeta;
+	private readonly Label _lblTorchGoal;
 	private readonly Label _lblTorchArcTrack;
 	private readonly Label _lblTorchBonds;
 	private readonly PanelContainer _arcToastPanel;
@@ -61,6 +62,9 @@ public sealed class BroadcastHudController
 	private readonly Label _lblPovDualMono;
 	private readonly Label _lblPovDualSpeech;
 	private float _povDualSubRemainSec;
+	private float _povSpeechSubRemainSec;
+	private bool _povShowingLlmSubtitle;
+	public bool HasActivePovLlmSubtitle => _povShowingLlmSubtitle && _povDualSubRemainSec > 0.05f;
 	private bool _lastCompact720;
 	private bool _layoutInitialized;
 	private readonly HBoxContainer _scoreRow;
@@ -394,6 +398,10 @@ public sealed class BroadcastHudController
 		_lblTorchMeta = MakeHudLabel("血100% · 粮2.0天", 10, new Color(0.95f, 0.92f, 0.84f));
 		torchBox.AddChild(_lblTorchMeta);
 
+		_lblTorchGoal = MakeHudLabel("目标：观察局势", 10, new Color(0.48f, 0.92f, 1.0f));
+		_lblTorchGoal.AutowrapMode = TextServer.AutowrapMode.Off;
+		torchBox.AddChild(_lblTorchGoal);
+
 		_lblTorchArcTrack = MakeHudLabel("初临 ○—○ 触动 —○ 蜕变 —○ 终局", 10, new Color(1.0f, 0.84f, 0.42f));
 		torchBox.AddChild(_lblTorchArcTrack);
 
@@ -695,17 +703,17 @@ public sealed class BroadcastHudController
 			_lblClueLabel.AddThemeFontSizeOverride("font_size", 11);
 			_lblHelipad.AddThemeFontSizeOverride("font_size", 11);
 
-			// 左上火种档案卡（X=14..334, Y=10..206）与顶部记分牌留出 >= 31px 净空
+			// 左上火种档案卡（X=14..334, Y=10..222）与顶部记分牌留出 >= 31px 净空
 			_leftTopAnchorRef.OffsetLeft = 14f;
 			_leftTopAnchorRef.OffsetRight = 334f;
-			_leftTopAnchorRef.OffsetBottom = 206f;
+			_leftTopAnchorRef.OffsetBottom = 222f;
 			_dirPanel.CustomMinimumSize = new Vector2(204f, 0f);
 			_torchCardPanel.CustomMinimumSize = new Vector2(220f, 0f);
 
 			// 左中 Killfeed（X=14..334），位于左上档案卡与左下口令卡（Y=468）之间
 			_feedVBox.OffsetLeft = 14f;
 			_feedVBox.OffsetRight = 334f;
-			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 216f : 92f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 232f : 92f;
 			_feedVBox.OffsetBottom = 420f;
 
 			// 左下口令卡与底部水印（X=14..304, Y=468..678 & Y=692..710）
@@ -751,14 +759,14 @@ public sealed class BroadcastHudController
 
 			_leftTopAnchorRef.OffsetLeft = 14f;
 			_leftTopAnchorRef.OffsetRight = 420f;
-			_leftTopAnchorRef.OffsetBottom = 220f;
+			_leftTopAnchorRef.OffsetBottom = 240f;
 			_dirPanel.CustomMinimumSize = new Vector2(216f, 0f);
 			_torchCardPanel.CustomMinimumSize = new Vector2(248f, 0f);
 
 			_feedVBox.OffsetLeft = 14f;
 			_feedVBox.OffsetRight = 560f;
-			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 228f : 94f;
-			_feedVBox.OffsetBottom = 430f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 248f : 94f;
+			_feedVBox.OffsetBottom = 440f;
 
 			_leftBottomRef.OffsetLeft = 18f;
 			_leftBottomRef.OffsetRight = 420f;
@@ -801,16 +809,18 @@ public sealed class BroadcastHudController
 		string intentTag,
 		string inheritedFrom,
 		Core.Simulation.Narrative.ArcStage stage = Core.Simulation.Narrative.ArcStage.Arrival,
-		string bondsSummary = "")
+		string bondsSummary = "",
+		string goalLine = "")
 	{
 		_torchCardPanel.Visible = visible;
 		// 动态下移左中 Killfeed，彻底杜绝与档案卡/Toast 发生重叠（任何分辨率 0 像素重合）
-		_feedVBox.OffsetTop = visible ? (_lastCompact720 ? 216f : 228f) : (_lastCompact720 ? 92f : 94f);
+		_feedVBox.OffsetTop = visible ? (_lastCompact720 ? 232f : 248f) : (_lastCompact720 ? 92f : 94f);
 		if (!visible) return;
 		string safeIntent = string.IsNullOrWhiteSpace(intentTag) ? string.Empty : $" [{intentTag}]";
 		_lblTorchHeader.Text = CleanUnsupportedGlyphs($"第{Math.Max(1, generation)}代·{archetypeTag} {name}{safeIntent}");
 		string inheritSuffix = string.IsNullOrWhiteSpace(inheritedFrom) ? string.Empty : $" · 承自:{inheritedFrom}";
 		_lblTorchMeta.Text = CleanUnsupportedGlyphs($"血{Math.Clamp(healthRatio, 0f, 1f) * 100f:F0}% · 粮{MathF.Max(0f, foodDays):F1}天{inheritSuffix}");
+		_lblTorchGoal.Text = CleanUnsupportedGlyphs(string.IsNullOrWhiteSpace(goalLine) ? "目标：审视局势待机" : $"目标：{goalLine}");
 
 		string s0 = stage >= Core.Simulation.Narrative.ArcStage.Arrival ? "●" : "○";
 		string s1 = stage >= Core.Simulation.Narrative.ArcStage.Catalyst ? "●" : "○";
@@ -849,15 +859,40 @@ public sealed class BroadcastHudController
 		if (!visible || (string.IsNullOrWhiteSpace(monologue) && string.IsNullOrWhiteSpace(speech)))
 		{
 			_povDualSubRemainSec = 0f;
+			_povSpeechSubRemainSec = 0f;
+			_povShowingLlmSubtitle = false;
 			_povDualSubAnchor.Visible = false;
 			return;
 		}
-		_povDualSubRemainSec = 4.6f;
+		_povShowingLlmSubtitle = true;
+		// 真 LLM 内心 OS 长驻 14.0s，开口发言 6.5s 后柔和收起，强化主角内心戏连贯沉浸感！
+		_povDualSubRemainSec = 14.0f;
+		_povSpeechSubRemainSec = string.IsNullOrWhiteSpace(speech) ? 0f : 6.5f;
 		_lblPovDualMono.Visible = !string.IsNullOrWhiteSpace(monologue);
 		_lblPovDualMono.Text = CleanUnsupportedGlyphs($"[内心] {monologue}");
 		_lblPovDualSpeech.Visible = !string.IsNullOrWhiteSpace(speech);
 		_lblPovDualSpeech.Text = CleanUnsupportedGlyphs($"[开口] {speech}");
+		_lblPovDualSpeech.Modulate = Colors.White;
 		_povDualSubAnchor.Modulate = Colors.White;
+		_povDualSubAnchor.Visible = true;
+	}
+
+	/// <summary>
+	/// 诚实客观状态心声保底（仅在真 LLM 独白未在播时显示真实物理处境，绝不伪造 AI 台词）
+	/// </summary>
+	public void UpdatePovStateSubtitle(string statusLine)
+	{
+		if (HasActivePovLlmSubtitle) return;
+		if (string.IsNullOrWhiteSpace(statusLine))
+		{
+			_povDualSubAnchor.Visible = false;
+			return;
+		}
+		_povShowingLlmSubtitle = false;
+		_lblPovDualMono.Visible = true;
+		_lblPovDualMono.Text = CleanUnsupportedGlyphs(statusLine);
+		_lblPovDualSpeech.Visible = false;
+		_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, 0.78f);
 		_povDualSubAnchor.Visible = true;
 	}
 
@@ -947,6 +982,8 @@ public sealed class BroadcastHudController
 		_povOpeningRemainSec = 0f;
 		_povOpeningPanel.Visible = false;
 		_povDualSubRemainSec = 0f;
+		_povSpeechSubRemainSec = 0f;
+		_povShowingLlmSubtitle = false;
 		_povDualSubAnchor.Visible = false;
 		_feedVBox.OffsetTop = 94f;
 		_sideCardAlpha = 1.0f;
@@ -1175,12 +1212,22 @@ public sealed class BroadcastHudController
 		if (_povDualSubRemainSec > 0f)
 		{
 			_povDualSubRemainSec = MathF.Max(0f, _povDualSubRemainSec - d);
-			float alpha = _povDualSubRemainSec < 0.75f ? Mathf.Clamp(_povDualSubRemainSec / 0.75f, 0f, 1f) : 1f;
+			if (_povSpeechSubRemainSec > 0f)
+			{
+				_povSpeechSubRemainSec = MathF.Max(0f, _povSpeechSubRemainSec - d);
+				float spAlpha = _povSpeechSubRemainSec < 0.75f ? Mathf.Clamp(_povSpeechSubRemainSec / 0.75f, 0f, 1f) : 1f;
+				_lblPovDualSpeech.Modulate = new Color(1f, 1f, 1f, spAlpha);
+				_lblPovDualSpeech.Visible = _povSpeechSubRemainSec > 0.01f;
+			}
+			float alpha = _povDualSubRemainSec < 1.2f ? Mathf.Clamp(_povDualSubRemainSec / 1.2f, 0f, 1f) : 1f;
 			_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, alpha);
 			_povDualSubAnchor.Visible = _povDualSubRemainSec > 0.01f;
+			if (_povDualSubRemainSec <= 0.01f)
+				_povShowingLlmSubtitle = false;
 		}
-		else if (_povDualSubAnchor.Visible)
+		else if (_povDualSubAnchor.Visible && _povShowingLlmSubtitle)
 		{
+			_povShowingLlmSubtitle = false;
 			_povDualSubAnchor.Visible = false;
 		}
 	}

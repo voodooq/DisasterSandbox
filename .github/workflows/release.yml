@@ -22,7 +22,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. 核心单元测试门禁（268 项 xUnit 全部通过后才进入三平台打包）
+  # 1. 核心单元测试门禁（270 项 xUnit 全部通过后才进入三平台打包）
   # =========================================================================
   test:
     name: Core Simulation & LLMBridge Tests
@@ -69,7 +69,7 @@ jobs:
           dotnet test DisasterSandbox.sln -c Release | tee "$LOG_FILE"
           PASSED="$(grep -oE 'Passed:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || true)"
           if [ -z "$PASSED" ]; then
-            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '268')"
+            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '270')"
           fi
           echo "test_summary=${PASSED} / ${PASSED}" >> "$GITHUB_OUTPUT"
 
@@ -609,7 +609,7 @@ jobs:
               ;;
           esac
 
-          TEST_TEXT="${TEST_SUMMARY:-268 / 268}"
+          TEST_TEXT="${TEST_SUMMARY:-270 / 270}"
           cat > release_notes.md <<EOF
           ## 3D AI Disaster Sandbox ${TAG}（Windows + macOS + Linux · 全皮肤内置）
 

@@ -360,9 +360,11 @@ public partial class CrowdMultiMeshRenderer : Node3D
 
 			if (moving && npc.VisualPose is not (NpcVisualPose.Cheering or NpcVisualPose.Celebrating))
 			{
+				// 步态起伏随速度在 0.25~0.90 m/s 区间平滑渐入渐出，杜绝起停临界点 0↔0.08 突变哆嗦！
+				float moveBlend = Math.Clamp((curSpeed - 0.25f) / 0.65f, 0f, 1f);
 				float phase = _animClock * speedFreq + npc.Id * 0.73f;
-				bobY = MathF.Abs(MathF.Sin(phase)) * 0.08f;
-				swayZ = MathF.Sin(phase) * 0.05f;
+				bobY = MathF.Abs(MathF.Sin(phase)) * 0.08f * moveBlend;
+				swayZ = MathF.Sin(phase) * 0.05f * moveBlend;
 			}
 			else if (npc.IsAlive)
 			{

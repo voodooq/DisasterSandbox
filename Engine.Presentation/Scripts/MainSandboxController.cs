@@ -1092,6 +1092,7 @@ public partial class MainSandboxController : Node3D
 				_ => ""
 			}
 		};
+		string goalLine = BuildPovActionGoalSummary(bearer);
 		_broadcastHud.UpdateTorchProtagonistCard(
 			true,
 			Math.Max(1, bearer.TorchGeneration),
@@ -1102,7 +1103,43 @@ public partial class MainSandboxController : Node3D
 			intentChip,
 			_contentGuard.SanitizeBroadcastText(bearer.TorchInheritedFromSummary),
 			_engine.Torch.Arc.Stage,
-			string.Join("  ", _engine.Torch.Bonds.GetTopBonds(3).Select(b => $"{b.ShortPrefix}·{b.TargetName}")));
+			string.Join("  ", _engine.Torch.Bonds.GetTopBonds(3).Select(b => $"{b.ShortPrefix}·{b.TargetName}")),
+			goalLine);
+
+		// 诚实状态心声保底：无真 LLM 独白在播时显示真实物理处境，一旦 LLM 独白到来立即无缝替换
+		if (!_broadcastHud.HasActivePovLlmSubtitle)
+		{
+			string foodDesc = bearer.SuppliesDays < 0.6f ? "口粮紧缺" : $"余粮 {bearer.SuppliesDays:F1} 天";
+			string statusHint = bearer.Health < 0.45f
+				? $"[状态] 负伤（血{bearer.Health * 100f:F0}%），正在{goalLine}"
+				: $"[状态] {foodDesc}，当前：{goalLine}";
+			_broadcastHud.UpdatePovStateSubtitle(_contentGuard.SanitizeBroadcastText(statusHint));
+		}
+	}
+
+	private string BuildPovActionGoalSummary(NPCAgent bearer)
+	{
+		if (_engine == null) return "观察局势";
+		if (!bearer.IsAlive) return "已倒下";
+		if (bearer.IsBoardedEvacAircraft) return "已在直升机待飞";
+		if (bearer.ShelteredInId.HasValue) return "避难所内驻守中";
+		if (_engine.TryResolveAgentDesiredDestination(bearer, out float gx, out float gz, out int? targetNpcId, out string label, out _))
+		{
+			float dist = MathF.Sqrt((gx - bearer.X) * (gx - bearer.X) + (gz - bearer.Z) * (gz - bearer.Z));
+			string cleanLabel = string.IsNullOrWhiteSpace(label) ? "目标点" : label;
+			if (targetNpcId.HasValue && targetNpcId.Value >= 0 && targetNpcId.Value < _engine.Agents.Count)
+				cleanLabel = $"找{_engine.Agents[targetNpcId.Value].Name}";
+			return dist > 4f ? $"赴{cleanLabel} · {dist:F0}m" : $"{cleanLabel}现场作业";
+		}
+		return bearer.CurrentAction switch
+		{
+			ActionType.HelpOthers => "原地援救身边市民",
+			ActionType.HoardSupplies => "筹集并保管口粮",
+			ActionType.FortifyShelter => "加固掩体避险",
+			ActionType.FleeDanger or ActionType.Evacuate => "远离险区撤离中",
+			ActionType.LootSupplies => "寻觅抢占紧缺物资",
+			_ => "驻足观察局势动向"
+		};
 	}
 
 	private void HandleTorchRelayed(TorchRelayRecord relay)
@@ -1384,11 +1421,15 @@ public partial class MainSandboxController : Node3D
 		if (_isBroadcastMode && _engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId)
 		{
 			string cleanMono = evt.PartialMonologue.Contains("正在独立研判", StringComparison.Ordinal)
-				? string.Empty
+				? "正在权衡眼前局势与去留..."
 				: _contentGuard.SanitizeBroadcastText(evt.PartialMonologue);
 			string cleanSp = _contentGuard.SanitizeBroadcastText(evt.PartialSpeech);
 			if (!string.IsNullOrWhiteSpace(cleanMono) || !string.IsNullOrWhiteSpace(cleanSp))
+			{
 				_broadcastHud?.UpdatePovDualSubtitle(true, cleanMono, cleanSp);
+				if (!evt.PartialMonologue.Contains("正在独立研判", StringComparison.Ordinal) && cleanMono.Length >= 4)
+					_thoughtBubblePool?.ShowThought(evt.NpcId, cleanMono, isPriority: true);
+			}
 		}
 
 		// 2. 实时逐字更新底部广场顶部的流式思考呼吸栏
@@ -1419,9 +1460,10 @@ public partial class MainSandboxController : Node3D
 		else
 		{
 			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
+			bool isPovBearer = _engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId;
 			if (!string.IsNullOrWhiteSpace(evt.InnerMonologue))
-				_thoughtBubblePool?.ShowThought(evt.NpcId, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), isFocused);
-			if (_engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId)
+				_thoughtBubblePool?.ShowThought(evt.NpcId, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), isFocused || isPovBearer);
+			if (isPovBearer)
 				_broadcastHud?.UpdatePovDualSubtitle(true, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
 		}
 		AppendChatFeedRow(evt);
@@ -3212,7 +3254,12 @@ public partial class MainSandboxController : Node3D
 		_audioManager?.SetFocusedVehicleAudio(focusedVehAudioKey, focusedVehSpeedRatio, dt);
 
 		var onset = _engine.OnsetDirector;
-		_audioManager?.SetBgmPhase(_engine.RemainingCountdownHours <= 0f && _engine.EndState != SimulationEndState.DisasterAvertedVictory);
+		var bgmStage = _engine.EndState == SimulationEndState.DisasterAvertedVictory
+			? BgmPhase.Calm
+			: (_engine.RemainingCountdownHours <= 0f
+				? BgmPhase.Calamity
+				: (_engine.RemainingCountdownHours <= 8.0f ? BgmPhase.Tension : BgmPhase.Calm));
+		_audioManager?.SetBgmStage(bgmStage);
 		var startPlan = onset.ConsumePresentationStartPlan();
 		if (startPlan != null)
 		{

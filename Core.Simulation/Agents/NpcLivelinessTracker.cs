@@ -66,6 +66,10 @@ public sealed class NpcLivelinessTracker
         public float TargetOffsetX;
         public float TargetOffsetZ;
         public float StrollWaitSec;
+
+        // Schmitt Trigger 姿态迟滞防抖（杜绝 speed 在 0.25 附近震荡引发 [施救]/Normal 每帧抽搐）
+        public bool IsMovingPose;
+        public float PoseHoldRemainSec;
     }
 
     private readonly Dictionary<int, ProgressState> _states = new();
@@ -330,7 +334,19 @@ public sealed class NpcLivelinessTracker
             if (a.IsGrandCelebration)
                 a.IsGrandCelebration = false;
 
-            if (speed > 0.25f)
+            var st = GetOrCreate(a.Id);
+            if (st.PoseHoldRemainSec > 0f)
+                st.PoseHoldRemainSec = MathF.Max(0f, st.PoseHoldRemainSec - MathF.Max(0f, dtSec));
+
+            // 迟滞阈值：静止→行走需 >=0.60 m/s；行走→驻足需 <=0.22 m/s，并至少保持 0.65s 防高频闪跳！
+            bool wantsMove = st.IsMovingPose ? speed > 0.22f : speed >= 0.60f;
+            if (wantsMove != st.IsMovingPose && st.PoseHoldRemainSec <= 0f)
+            {
+                st.IsMovingPose = wantsMove;
+                st.PoseHoldRemainSec = 0.65f;
+            }
+
+            if (st.IsMovingPose)
             {
                 // 行走中平滑收拢视觉偏移归零，保证起步/奔跑时与逻辑位置严格贴合
                 a.VisualOffsetX *= MathF.Max(0f, 1f - dtSec * 6f);
@@ -339,12 +355,10 @@ public sealed class NpcLivelinessTracker
                 a.VisualPose = NpcVisualPose.Normal;
                 if (a.TaskWorkAnimTimerSec <= 0f)
                     a.ActiveTaskKind = NpcTaskKind.None;
-                if (_states.TryGetValue(a.Id, out var movingSt))
-                    movingSt.HasAnchor = false;
+                st.HasAnchor = false;
                 continue;
             }
 
-            var st = GetOrCreate(a.Id);
             if (!st.HasAnchor || MathF.Abs(a.X - st.AnchorLogicX) > 2.5f || MathF.Abs(a.Z - st.AnchorLogicZ) > 2.5f)
             {
                 st.HasAnchor = true;

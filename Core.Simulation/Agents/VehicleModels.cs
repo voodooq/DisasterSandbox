@@ -114,6 +114,8 @@ public sealed class VehicleAgent
     public float FuelRatio => MaxFuel > 0f ? Math.Clamp(Fuel / MaxFuel, 0f, 1f) : 0f;
     public int ZombiesRammed { get; set; }
     public float StuckSeconds { get; set; }
+    // 双车道变道冷却（杜绝两车并行时左右乒乓横移哆嗦）
+    public float LaneChangeCooldownSec { get; set; }
     public List<int> PassengerIds { get; } = new();
     public int RemainingSeats => Math.Max(0, Capacity - PassengerIds.Count);
 

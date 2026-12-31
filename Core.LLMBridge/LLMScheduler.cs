@@ -3018,6 +3018,12 @@ public sealed class LLMScheduler : IDisposable
             score += Math.Min(36.0, npc.IdleWaitSeconds * 1.8);
         }
 
+        // 7) POV 主角温和优先权（+24.0，仍受上方短窗连发 -85.0 衰减约束，增加主角独白密度但不垄断全城思考）
+        if (npc.IsPovProtagonist && npc.IsAlive)
+        {
+            score += 24.0;
+        }
+
         return score;
     }
 

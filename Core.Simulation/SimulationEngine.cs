@@ -2185,16 +2185,24 @@ public sealed class SimulationEngine
                 float frontSpeed = laneKey == 0 ? frontSpeed0 : frontSpeed1;
                 float gap = frontProg - v.EdgeProgress;
 
-                // 双车道变道绕行：若本车道前方被抛锚/慢车堵住，且相邻车道前方通畅，自动变道超车避免一辆抛锚车拖死整条主干道
-                if (edge.Lanes >= 2 && gap < minGapProgress * 2.2f && frontSpeed < 1.5f)
+                // 双车道变道绕行：若本车道前方被抛锚/慢车堵住，且相邻车道前方通畅，带 2.8s 冷却并复用 TurnBlend 平滑斜向并线（绝不乒乓横跳哆嗦）
+                if (v.LaneChangeCooldownSec > 0f)
+                    v.LaneChangeCooldownSec = MathF.Max(0f, v.LaneChangeCooldownSec - dtSec);
+                if (edge.Lanes >= 2 && v.LaneChangeCooldownSec <= 0f && gap < minGapProgress * 2.2f && frontSpeed < 1.5f)
                 {
                     int altLane = laneKey ^ 1;
                     float altFrontProg = altLane == 0 ? frontProg0 : frontProg1;
                     float altFrontSpeed = altLane == 0 ? frontSpeed0 : frontSpeed1;
                     float altGap = altFrontProg - v.EdgeProgress;
-                    if (altGap > minGapProgress * 2.4f && (altFrontSpeed > frontSpeed + 1.5f || altGap > gap + minGapProgress * 1.2f))
+                    if (altGap > minGapProgress * 2.5f && (altFrontSpeed > frontSpeed + 1.8f || altGap > gap + minGapProgress * 1.4f))
                     {
+                        v.TurnStartX = v.X;
+                        v.TurnStartZ = v.Z;
+                        v.TurnStartDirX = v.HeadingX;
+                        v.TurnStartDirZ = v.HeadingZ;
+                        v.TurnBlend = 0.15f;
                         v.LaneSlot = altLane;
+                        v.LaneChangeCooldownSec = 2.8f;
                         laneKey = altLane;
                         frontProg = altFrontProg;
                         frontSpeed = altFrontSpeed;
@@ -2213,6 +2221,11 @@ public sealed class SimulationEngine
                     maxSpeed = MathF.Min(maxSpeed, frontSpeed + (maxSpeed - frontSpeed) * t);
                 }
 
+                // 一阶车速惯性阻尼滤波（避免 0 ↔ 满速 之间单帧硬跳抖动）
+                float prevSpeed = v.CurrentSpeedMps;
+                float speedLerp = Math.Clamp(dtSec * 6.0f, 0.08f, 1.0f);
+                maxSpeed = MathF.Max(0f, prevSpeed + (maxSpeed - prevSpeed) * speedLerp);
+                if (gap < minGapProgress * 0.55f) maxSpeed = 0f;
                 v.CurrentSpeedMps = maxSpeed;
 
                 // 消耗汽油（真实物理比例）：
@@ -2327,7 +2340,17 @@ public sealed class SimulationEngine
                     }
                     else
                     {
+                        // 断头路/无可用安全出边时明确刹停并累加受困计时，防止车轮空转原地哆嗦或永久死卡
                         v.EdgeProgress = 0.98f;
+                        v.CurrentSpeedMps = 0f;
+                        v.StuckSeconds += dtSec;
+                        if (v.StuckSeconds > 18f)
+                        {
+                            v.IsAbandoned = true;
+                            edge.Blockage = MathF.Min(0.95f, edge.Blockage + 0.05f);
+                            Roads.TotalAbandonedVehicles++;
+                            DisembarkAllPassengers(v, "前方道路尽头无法通行，被迫下车徒步！");
+                        }
                     }
                 }
 
@@ -2663,7 +2686,7 @@ public sealed class SimulationEngine
     /// 统一提取市民当前明确想去的目的地坐标（涵盖找同伴协作、去医院/超市/资料馆/停机坪、自由坐标与撤离），
     /// 供「远距离优先驾车直达 → 抵达附近自动下车操作」机制与车辆导航共享。
     /// </summary>
-    private bool TryResolveAgentDesiredDestination(
+    public bool TryResolveAgentDesiredDestination(
         NPCAgent npc,
         out float tx,
         out float tz,
@@ -3287,11 +3310,12 @@ public sealed class SimulationEngine
                 }
                 if (steerX != 0f || steerZ != 0f)
                 {
-                    float pushGain = desSpeedSq > 0.04f ? 1.05f : 1.15f;
+                    // 驻足态大幅收敛社交推力上限（0.55 m/s），彻底杜绝停靠圈人群互弹高频哆嗦
+                    float pushGain = desSpeedSq > 0.04f ? 1.05f : 0.45f;
                     float px = steerX * pushGain;
                     float pz = steerZ * pushGain;
                     float pLen = MathF.Sqrt(px * px + pz * pz);
-                    const float maxPushSpeed = 1.65f;
+                    float maxPushSpeed = desSpeedSq > 0.04f ? 1.55f : 0.55f;
                     if (pLen > maxPushSpeed)
                     {
                         px = px / pLen * maxPushSpeed;
@@ -3308,6 +3332,8 @@ public sealed class SimulationEngine
                 float curSpeed = MathF.Sqrt(npc.VelX * npc.VelX + npc.VelZ * npc.VelZ);
                 if (curSpeed > 0.03f)
                 {
+                    float prevNpcX = npc.X;
+                    float prevNpcZ = npc.Z;
                     float nextX = Math.Clamp(npc.X + npc.VelX * dtSec, -half * 0.96f, half * 0.96f);
                     float nextZ = Math.Clamp(npc.Z + npc.VelZ * dtSec, -half * 0.96f, half * 0.96f);
 
@@ -3330,14 +3356,36 @@ public sealed class SimulationEngine
                     }
 
                     var (pushedX, pushedZ) = Layout.PushOutOfBuildings(nextX, nextZ, radius: 1.15f);
+                    float pdx = pushedX - nextX;
+                    float pdz = pushedZ - nextZ;
+                    float pushDistSq = pdx * pdx + pdz * pdz;
+                    if (pushDistSq > 0.0001f)
+                    {
+                        // 核心根治：被建筑墙体推回时立刻剥离指向墙内的速度分量并柔和阻尼，彻底消除贴墙角高速哆嗦！
+                        float pInv = 1f / MathF.Sqrt(pushDistSq);
+                        float wnx = pdx * pInv;
+                        float wnz = pdz * pInv;
+                        float vnDot = npc.VelX * wnx + npc.VelZ * wnz;
+                        if (vnDot < 0f)
+                        {
+                            npc.VelX -= wnx * vnDot;
+                            npc.VelZ -= wnz * vnDot;
+                        }
+                        npc.VelX *= 0.40f;
+                        npc.VelZ *= 0.40f;
+                    }
+
                     if (!Layout.IsInDeepWater(pushedX, pushedZ))
                     {
                         npc.X = pushedX;
                         npc.Z = pushedZ;
                     }
 
-                    // 只有真实行进意图速度超过阈值时才平滑旋转朝向，站立被礼让轻推散开时绝不乱转身抽搐
-                    if (desSpeedSq > 0.04f && curSpeed > 0.35f)
+                    // 只有真实行进意图速度超过阈值 AND 实际位移有进展时才平滑旋转朝向，原地推墙/微抖绝不抽搐转身！
+                    float movedDx = npc.X - prevNpcX;
+                    float movedDz = npc.Z - prevNpcZ;
+                    float movedDist = MathF.Sqrt(movedDx * movedDx + movedDz * movedDz);
+                    if (desSpeedSq > 0.25f && curSpeed > 0.60f && movedDist > 0.15f * dtSec)
                     {
                         float targetHx = npc.VelX / curSpeed;
                         float targetHz = npc.VelZ / curSpeed;
@@ -3399,9 +3447,10 @@ public sealed class SimulationEngine
         float dx = goalX - npc.X;
         float dz = goalZ - npc.Z;
         float dist = MathF.Sqrt(dx * dx + dz * dz);
-        // 距门前停靠位 <= 16m 时平稳接管对齐至各自扇形工位并停驻，避免沿着马路来回折返或冲进墙根
+        // 距门前停靠位 <= 16m 时平稳接管对齐至各自扇形工位并停驻（加迟滞死区：<=1.6m 或低速 <=2.6m 即稳稳站住，绝不来回折返哆嗦）
         if (dist > 16f) return false;
-        if (dist <= 1.2f) return true;
+        float curSpdSq = npc.VelX * npc.VelX + npc.VelZ * npc.VelZ;
+        if (dist <= 1.6f || (dist <= 2.6f && curSpdSq <= 0.25f)) return true;
         if (Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, goalX, goalZ, padding: 0.6f))
             return false;
 
