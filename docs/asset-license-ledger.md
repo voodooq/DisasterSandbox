@@ -10,7 +10,7 @@
 | **Linux 容器中文字体** | `Noto Sans CJK`（`fonts-noto-cjk` 系统包） | `live-docker/Dockerfile` Apt 安装 | **SIL Open Font License 1.1** | ✅ 允许 | ✅ 允许（按 OFL 保留版权声明即可） | 🟢 无风险 | 严禁将 Windows `msyh.ttc` / 微软雅黑随 Docker 镜像分发（避免字体版权风险） |
 | **Windows 桌面运行字体** | 用户本地系统字体回退 | Windows 客户端本机调用 | 本机 OS 授权 | ⚠️ 仅本机渲染 | ❌ 禁止随包分发 | 🟡 中（若直接导出打包） | Windows 商业发行包建议内嵌 **Noto Sans SC (SIL OFL 1.1)** 或 **HarmonyOS Sans / 思源黑体**，彻底规避字体纠纷 |
 | **核心引擎与框架** | Godot Engine 4.x (.NET) / .NET 8/10 / xUnit | 运行与构建依赖 | **MIT** | ✅ 允许 | ✅ 允许 | 🟢 无风险 | 遵守 MIT 版权声明 |
-| **环境底噪与事件音效** | 已内置 8 个 **CC0 1.0** 标准化 Ogg Vorbis 音频（`44100 Hz` 双声道，共 ~4.84 MB；来源见下方音频明细表） | `Assets/Audio/`、发布包 `DisasterSandbox_Release/Assets/Audio/`、`live-docker/data/audio/`（挂 `/app/Assets/Audio:ro`） | **CC0 1.0 Public Domain** | ✅ 允许 | ✅ 允许 | 🟢 无风险 | 原始文件暂存 `raw_audio/`（已入 `.gitignore`），可随时用 `scripts/process_cc0_audio.py` 重编码 |
+| **环境底噪与事件音效** | 已内置 19 个 **CC0 1.0** 标准化 Ogg Vorbis 音频（`44100 Hz` 双声道，共 ~8.41 MB；含 5 大场景自适应白噪音、三段式柔和→紧迫→灾爆 BGM、载具/直升机/胜负音效；来源见下方音频明细表） | `Assets/Audio/`、发布包 `DisasterSandbox_Release/Assets/Audio/`、`live-docker/data/audio/`（挂 `/app/Assets/Audio:ro`） | **CC0 1.0 Public Domain** | ✅ 允许 | ✅ 允许 | 🟢 无风险 | 原始文件暂存 `raw_audio/`（已入 `.gitignore`），可随时用 `scripts/process_cc0_audio.py` 重编码 |
 | **LLM 推理输出文本** | NVIDIA NIM / OpenAI 兼容 / 本地模型 | 运行期实时生成台词与决策 | 各供应商商用 API 条款 | ⚠️ 需合规过滤 | — | 🟡 需持续治理 | 上线前必须核对对应 API 服务商对公开直播展示的条款，且强制经 `BroadcastContentGuard` 全量敏感词拦截 |
 
 ## CC0 1.0 音频资产明细台账（`2026-12-31` 已入库并核验）
@@ -20,6 +20,10 @@
 | 本地路径（主目录） | 实际来源 URL（详情页 / 预览流） | 作者 | 许可 | 下载日期 | 时长 | 大小 | 目标 LUFS | SHA-256 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | `Assets/Audio/ambient_city.ogg` | `https://freesound.org/people/OutofPhaze/sounds/463901/`<br>(`https://cdn.freesound.org/previews/463/463901_8044044-hq.mp3`) | `OutofPhaze` | CC0 1.0 | 2026-12-31 | 32.00s | 568,821 B | -28.0 LUFS | `C5BD353598926DA33AE98531079CBF6CEE6E7079A9317855DD0843FBF8B87444` |
+| `Assets/Audio/ambient_coast.ogg` | `https://freesound.org/people/amholma/sounds/376795/`<br>(`https://cdn.freesound.org/previews/376/376795_6128004-hq.mp3`) | `amholma` | CC0 1.0 | 2026-12-31 | 32.00s | 462,449 B | -31.0 LUFS | `CE43452274D953EE845579C915D536DF9578A00C9FE9D1EF7FF28474EC18B836` |
+| `Assets/Audio/ambient_mountain.ogg` | `https://freesound.org/people/greysound/sounds/547923/`<br>(`https://cdn.freesound.org/previews/547/547923_189568-hq.mp3`) | `greysound` | CC0 1.0 | 2026-12-31 | 32.00s | 466,962 B | -31.0 LUFS | `257CD682EC8A5E63F5F36974713EE28A1FF8DC07C1413339C4408848F372A43E` |
+| `Assets/Audio/ambient_indoor.ogg` | `https://freesound.org/people/kyles/sounds/635727/`<br>(`https://cdn.freesound.org/previews/635/635727_612689-hq.mp3`) | `kyles` | CC0 1.0 | 2026-12-31 | 32.00s | 445,449 B | -33.0 LUFS | `A2BA2CDAFA28272E210A2CF1ED5502A7B3221C6E2791A72C1E054018D34DE1D0` |
+| `Assets/Audio/ambient_disaster.ogg` | `https://freesound.org/people/RyanKingArt/sounds/717579/`<br>(`https://cdn.freesound.org/previews/717/717579_11069322-hq.mp3`) | `RyanKingArt` | CC0 1.0 | 2026-12-31 | 32.00s | 272,613 B | -30.5 LUFS | `E93C7BD6D07BB8C4EE3A2BB75FCE6CE3E1119F2C8D2174D56D91D75DA2655369` |
 | `Assets/Audio/alarm.ogg` | `https://freesound.org/people/Qvantor/sounds/882931/`<br>(`https://cdn.freesound.org/previews/882/882931_19512113-hq.mp3`) | `Qvantor` | CC0 1.0 | 2026-12-31 | 4.00s | 68,800 B | -16.0 LUFS | `CF2F22964CC24E53EDA18FEC0DF2D2E543A8B5741F47B61050A7DB76B37D0A4B` |
 | `Assets/Audio/onset_impact.ogg` | `https://freesound.org/s/535557/`<br>(`https://cdn.freesound.org/previews/535/535557_9015615-hq.mp3`) | `XHALE303` | CC0 1.0 | 2026-12-31 | 2.39s | 53,617 B | -14.0 LUFS | `002586BE5D2E40D1C58BEE4936B139AE754039983C28727AB66161A9C6863792` |
 | `Assets/Audio/kaiju_roar.ogg` | `https://freesound.org/people/icyjim/sounds/476083/`<br>(`https://cdn.freesound.org/previews/476/476083_5626564-hq.mp3`) | `icyjim` | CC0 1.0 | 2026-12-31 | 4.50s | 71,616 B | -14.0 LUFS | `F8A61182D2C5F3EA8236CA84BF6F4E2D66884D746BF28F0834E846643EC42514` |
@@ -35,9 +39,9 @@
 | `Assets/Audio/veh_emergency_loop.ogg` | `https://freesound.org/people/sapperlapje/sounds/819369/`<br>(`https://cdn.freesound.org/previews/819/819369_1962855-hq.mp3`) | `sapperlapje` | CC0 1.0 | 2026-12-31 | 11.00s | 176,387 B | -19.0 LUFS | `586CA6026ABFAAF9FBDCD2743CCA4215DD8CA34A609108D3AA4FDEDCD0EA24CA` |
 | `Assets/Audio/defeat_sting.ogg` | `https://freesound.org/people/HarDuKK/sounds/412053/`<br>(`https://cdn.freesound.org/previews/412/412053_3730202-hq.mp3`) | `HarDuKK` | CC0 1.0 | 2026-12-31 | 5.00s | 90,041 B | -16.0 LUFS | `413E6A4FE879D35356D812625042145BD1DE544E00D56EC58E193FD648E700EE` |
 
-> 同步状态：以上 **15 个** `.ogg` 文件已同步复制至 `DisasterSandbox_Release/Assets/Audio/` 与 `live-docker/data/audio/`；`alert_ping` 为可选独立提示音槽位，本次未下载（代码缺文件自动静默降级）。
+> 同步状态：以上 **19 个** `.ogg` 文件已同步复制至 `DisasterSandbox_Release/Assets/Audio/` 与 `live-docker/data/audio/`；`alert_ping` 为可选独立提示音槽位，本次未下载（代码缺文件自动静默降级）。
 
 ## 审查行动清单（Phase 0 退出前确认）
 - [ ] 在私有归档中留存 Kenney 与 Quaternius CC0 页面快照与下载来源链接。
 - [ ] 正式对外分发 Windows 单机商业包前，内嵌 `Noto Sans SC`（OFL 1.1）替换对系统默认字体的隐性依赖。
-- [x] 已完成 8 个 CC0 1.0 音频素材（6 核心 + 2 可选循环 BGM）的下载、标准化转码、三目录同步与台账 SHA-256 登记。
+- [x] 已完成全部 19 个 CC0 1.0 音频素材（5 大场景自适应白噪音 + 三段式循环 BGM + 事件/载具/直升机/胜负音效）的下载、标准化转码、三目录同步与台账 SHA-256 登记。

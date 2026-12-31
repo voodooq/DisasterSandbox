@@ -33,15 +33,25 @@ if (-not (Test-Path $overrideCfg)) {
 }
 
 $requiredAudioFiles = @(
-    "ambient_city.ogg",
     "alarm.ogg",
-    "onset_impact.ogg",
-    "kaiju_roar.ogg",
-    "clue_cleared.ogg",
-    "victory_cheer.ogg",
+    "ambient_city.ogg",
+    "ambient_coast.ogg",
+    "ambient_disaster.ogg",
+    "ambient_indoor.ogg",
+    "ambient_mountain.ogg",
+    "bgm_calamity_loop.ogg",
     "bgm_calm_loop.ogg",
     "bgm_tension_loop.ogg",
-    "bgm_calamity_loop.ogg"
+    "clue_cleared.ogg",
+    "defeat_sting.ogg",
+    "heli_takeoff.ogg",
+    "kaiju_roar.ogg",
+    "onset_impact.ogg",
+    "veh_car_loop.ogg",
+    "veh_emergency_loop.ogg",
+    "veh_suv_loop.ogg",
+    "veh_van_loop.ogg",
+    "victory_cheer.ogg"
 )
 foreach ($af in $requiredAudioFiles) {
     $afPath = Join-Path $audioDir $af

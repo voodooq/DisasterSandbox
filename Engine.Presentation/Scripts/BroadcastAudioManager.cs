@@ -12,21 +12,35 @@ public enum BgmPhase : byte
 	Calamity = 2  // 灾爆高潮史诗配乐（T <= 0h）
 }
 
+public enum AmbientSceneKind : byte
+{
+	City = 0,     // 城区街道（ambient_city）
+	Coast = 1,    // 东南海湾沿岸（ambient_coast）
+	Mountain = 2, // 北山/旷野/高台停机坪（ambient_mountain）
+	Indoor = 3,   // 室内/超市/医院/资料馆/地堡（ambient_indoor）
+	Disaster = 4  // 灾爆/火海/危区（ambient_disaster）
+}
+
 /// <summary>
-/// CC0 轻量音频管理器（Phase 1 首期方案：环境底噪 + 三段式循环 BGM + 关键事件音效，彻底放弃全员实时 TTS）：
+/// CC0 轻量音频管理器（Phase 1 首期方案：5 大场景自适应白噪音 + 三段式循环 BGM + 关键事件音效，彻底放弃全员实时 TTS）：
 /// - 优先从运行目录外置 Assets/Audio/ 热加载 .ogg（推荐，Godot 4 跨平台导出最稳）并兼容 .wav 回退（免重导 .pck，严格受 docs/asset-license-ledger.md CC0 台账约束）；
-/// - 覆盖常驻底噪 ambient_city、三段式循环 BGM（bgm_calm_loop / bgm_tension_loop / bgm_calamity_loop）与 6 个事件音效：
-///   alarm / onset_impact / kaiju_roar / clue_cleared / victory_cheer / alert_ping；
-/// - 未放置音频文件时静默安全降级，绝不抛异常或阻塞纯 CPU 容器推流（PulseAudio 虚拟声卡照常工作）。
+/// - 开场预加载阶段环境白噪音保持正常温润电平，进入正式推演后自动下调，并随镜头/人物所处环境平滑交叉淡入淡出切换不同白噪音；
+/// - 未放置某分场景音频时平滑回退 ambient_city，绝不抛异常或阻塞纯 CPU 容器推流。
 /// </summary>
 public partial class BroadcastAudioManager : Node
 {
 	private const float CalmTargetDb = 3.5f;
 	private const float TensionTargetDb = 3.5f;
 	private const float CalamityTargetDb = 3.0f;
+	private const float AmbientLoadingDb = -1.0f;
+	private const float AmbientInGameDb = -6.5f;
+	private const float AmbientIndoorInGameDb = -8.5f;
+	private const float AmbientDisasterInGameDb = -4.5f;
 	private const float SilentDb = -42.0f;
 
-	private AudioStreamPlayer? _ambientPlayer;
+	private readonly Dictionary<AmbientSceneKind, AudioStreamPlayer> _ambientPlayers = new();
+	private AmbientSceneKind _ambientScene = AmbientSceneKind.City;
+	private bool _isLoadingPhase = true;
 	private AudioStreamPlayer? _bgmCalmPlayer;
 	private AudioStreamPlayer? _bgmTensionPlayer;
 	private AudioStreamPlayer? _bgmCalamityPlayer;
@@ -42,7 +56,7 @@ public partial class BroadcastAudioManager : Node
 	public int LoadedClipCount =>
 		_sfxPlayers.Count
 		+ _vehiclePlayers.Count
-		+ (_ambientPlayer?.Stream != null ? 1 : 0)
+		+ _ambientPlayers.Count
 		+ (_bgmCalmPlayer?.Stream != null ? 1 : 0)
 		+ (_bgmTensionPlayer?.Stream != null ? 1 : 0)
 		+ (_bgmCalamityPlayer?.Stream != null ? 1 : 0)
@@ -57,14 +71,24 @@ public partial class BroadcastAudioManager : Node
 			return;
 		}
 
-		// 注：Assets/Audio/*.ogg 已由 FFmpeg loudnorm 完成响度分层（ambient -28 / tension -26 / calamity -24 / sfx -14~-18 LUFS），
-		// 切勿再叠加 -10/-8 dB 大幅衰减（否则实测仅 -37 dB，普通 Windows 外放几乎听不见）；此处仅做轻度增益平衡。
-		_ambientPlayer = new AudioStreamPlayer { Name = "AmbientBed", VolumeDb = 3.0f };
-		AddChild(_ambientPlayer);
-		if (!TryLoadLoopClip(audioDir, "ambient_city", _ambientPlayer))
+		// 5 大场景自适应白噪音（均已 loudnorm 分层至 -28~-33 LUFS）：加载期温和正常（-1 dB），进正式游戏自动压小（-6.5/-8.5 dB）不压过柔和 BGM 与互动音效
+		(AmbientSceneKind Kind, string Stem)[] ambientDefs =
 		{
-			_ambientPlayer.QueueFree();
-			_ambientPlayer = null;
+			(AmbientSceneKind.City, "ambient_city"),
+			(AmbientSceneKind.Coast, "ambient_coast"),
+			(AmbientSceneKind.Mountain, "ambient_mountain"),
+			(AmbientSceneKind.Indoor, "ambient_indoor"),
+			(AmbientSceneKind.Disaster, "ambient_disaster")
+		};
+		for (int i = 0; i < ambientDefs.Length; i++)
+		{
+			var (kind, stem) = ambientDefs[i];
+			var ap = new AudioStreamPlayer { Name = $"Ambient_{stem}", VolumeDb = kind == AmbientSceneKind.City ? AmbientLoadingDb : SilentDb };
+			AddChild(ap);
+			if (TryLoadLoopClip(audioDir, stem, ap))
+				_ambientPlayers[kind] = ap;
+			else
+				ap.QueueFree();
 		}
 
 		// 三段式循环 BGM：前期柔和舒畅（bgm_calm_loop） → 临爆紧迫预警（bgm_tension_loop） → 灾爆高潮（bgm_calamity_loop）
@@ -137,14 +161,13 @@ public partial class BroadcastAudioManager : Node
 
 		if (!IsMuted)
 		{
-			if (_ambientPlayer?.Stream != null)
-				_ambientPlayer.Play();
+			SyncAmbientPlayback();
 			SyncBgmPlayback();
 		}
 
 		GD.Print(
 			$"[BroadcastAudioManager] 就绪: dir={audioDir} | loaded={LoadedClipCount} | " +
-			$"ambient={(_ambientPlayer != null ? $"ok({(_ambientPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
+			$"ambients={_ambientPlayers.Count} | " +
 			$"bgmCalm={(_bgmCalmPlayer != null ? $"ok({(_bgmCalmPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
 			$"bgmTension={(_bgmTensionPlayer != null ? $"ok({(_bgmTensionPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
 			$"bgmCalamity={(_bgmCalamityPlayer != null ? "ok" : "none")} | sfx={_sfxPlayers.Count} | veh={_vehiclePlayers.Count} | heli={(_heliTakeoffPlayer != null ? "ok" : "none")}");
@@ -154,12 +177,36 @@ public partial class BroadcastAudioManager : Node
 	{
 		if (IsMuted) return;
 		float dt = Math.Clamp((float)delta, 0.001f, 0.25f);
-		float blend = 1f - MathF.Exp(-2.2f * dt); // 约 1.8s 柔和交叉淡入淡出，彻底消除切歌咔哒声
+		float blend = 1f - MathF.Exp(-2.2f * dt); // 约 1.8s 柔和交叉淡入淡出，彻底消除切歌与场景白噪音咔哒声
 		AudioStreamPlayer? target = ResolveActiveBgmPlayer();
 
 		FadeBgmSlot(_bgmCalmPlayer, target == _bgmCalmPlayer, CalmTargetDb, blend);
 		FadeBgmSlot(_bgmTensionPlayer, target == _bgmTensionPlayer, TensionTargetDb, blend);
 		FadeBgmSlot(_bgmCalamityPlayer, target == _bgmCalamityPlayer, CalamityTargetDb, blend);
+
+		// 5 大场景白噪音平滑交叉淡化与加载/正式期音量切换
+		AudioStreamPlayer? targetAmbient = ResolveActiveAmbientPlayer();
+		float targetAmbDb = _isLoadingPhase
+			? AmbientLoadingDb
+			: (_ambientScene switch
+			{
+				AmbientSceneKind.Indoor => AmbientIndoorInGameDb,
+				AmbientSceneKind.Disaster => AmbientDisasterInGameDb,
+				_ => AmbientInGameDb
+			});
+		foreach (var kv in _ambientPlayers)
+			FadeBgmSlot(kv.Value, kv.Value == targetAmbient, targetAmbDb, blend);
+	}
+
+	/// <summary>
+	/// 切换当前镜头/焦点所处的环境白噪音场景及是否处于开场预加载阶段（加载期正常、进正式游戏后柔和压低）
+	/// </summary>
+	public void SetAmbientScene(AmbientSceneKind scene, bool isLoadingPhase)
+	{
+		if (_ambientScene == scene && _isLoadingPhase == isLoadingPhase) return;
+		_ambientScene = scene;
+		_isLoadingPhase = isLoadingPhase;
+		SyncAmbientPlayback();
 	}
 
 	/// <summary>
@@ -181,8 +228,8 @@ public partial class BroadcastAudioManager : Node
 	public void SetMuted(bool muted)
 	{
 		IsMuted = muted;
-		if (_ambientPlayer != null)
-			_ambientPlayer.StreamPaused = muted;
+		foreach (var ap in _ambientPlayers.Values)
+			ap.StreamPaused = muted;
 		if (_bgmCalmPlayer != null)
 			_bgmCalmPlayer.StreamPaused = muted;
 		if (_bgmTensionPlayer != null)
@@ -253,6 +300,25 @@ public partial class BroadcastAudioManager : Node
 		if (IsMuted || !_sfxPlayers.TryGetValue(key, out var player) || player.Stream == null)
 			return;
 		player.Play();
+	}
+
+	private AudioStreamPlayer? ResolveActiveAmbientPlayer()
+	{
+		if (_ambientPlayers.TryGetValue(_ambientScene, out var p)) return p;
+		if (_ambientPlayers.TryGetValue(AmbientSceneKind.City, out var city)) return city;
+		foreach (var ap in _ambientPlayers.Values) return ap;
+		return null;
+	}
+
+	private void SyncAmbientPlayback()
+	{
+		if (IsMuted) return;
+		var active = ResolveActiveAmbientPlayer();
+		if (active?.Stream != null && !active.Playing)
+		{
+			active.VolumeDb = _isLoadingPhase ? AmbientLoadingDb : -26.0f;
+			active.Play();
+		}
 	}
 
 	private AudioStreamPlayer? ResolveActiveBgmPlayer() => _bgmPhase switch
