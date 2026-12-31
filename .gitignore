@@ -33,6 +33,8 @@ DisasterArchiveLibrary.json
 SurvivorLineage.json
 CivilizationRelicBank.json
 test_logs/
+raw_audio/
+live-docker/data/
 .env
 .env.*
 !.env.example

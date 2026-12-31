@@ -1,0 +1,26 @@
+services:
+  disaster-live:
+    build: .
+    container_name: disaster-sandbox-live
+    restart: unless-stopped
+    network_mode: host                  # 零改代码直通 127.0.0.1:18765 互动网关
+    shm_size: '1gb'
+    env_file:
+      - .env
+    volumes:
+      - ./app:/app:ro
+      - ./data/telemetry:/data/telemetry
+      - ./data/saves:/data/saves
+      - ./data/models:/app/Assets/Models/Kaiju:ro
+      - ./data/audio:/app/Assets/Audio:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
