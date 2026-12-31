@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pulseaudio pulseaudio-utils libasound2 libpulse0 \
     ffmpeg \
     libfontconfig1 libfreetype6 libx11-6 libxcursor1 libxinerama1 libxi6 libxrandr2 \
-    libicu70 libssl3 \
+    libicu70 libssl3 zlib1g libstdc++6 \
     fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 

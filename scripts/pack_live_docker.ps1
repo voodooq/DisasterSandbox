@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     将 live-docker/ 校验并打包为 4核8G 纯 CPU Linux 云端部署包 live-docker-deploy.tar.gz。
 .DESCRIPTION
@@ -63,7 +63,7 @@ foreach ($placeholder in @(
 }
 
 # 强制校验 Linux 脚本为 LF 行尾
-foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh")) {
+foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh", "update_release.sh")) {
     $shPath = Join-Path $liveDockerDir $shName
     if (Test-Path $shPath) {
         $raw = [System.IO.File]::ReadAllText($shPath)
