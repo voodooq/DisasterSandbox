@@ -28,7 +28,11 @@ public sealed class BroadcastHudController
 	private readonly Action _onToggleResearchUi;
 	private readonly Action? _onResumeDirector;
 	private readonly Action<int>? _onSelectNpc;
+	private readonly Action? _onCancelAutoNext;
 	private readonly NpcAvatarStripController _avatarStrip;
+	private Label _lblOutageBanner = null!;
+	private Label _lblFocusIntentChip = null!;
+	private Button _btnStayForReview = null!;
 
 	// 顶部居中赛事记分牌（真实 6 格圆角 UI 发光进度灯 + 总体完成百分比！）
 	private readonly Label _lblDisaster;
@@ -109,11 +113,12 @@ public sealed class BroadcastHudController
 
 	public int FlipPageIndex => _flipPageIndex;
 
-	public BroadcastHudController(CanvasLayer parentCanvas, Theme hudTheme, Action onToggleResearchUi, Action? onResumeDirector = null, Action<int>? onSelectNpc = null)
+	public BroadcastHudController(CanvasLayer parentCanvas, Theme hudTheme, Action onToggleResearchUi, Action? onResumeDirector = null, Action<int>? onSelectNpc = null, Action? onCancelAutoNext = null)
 	{
 		_onToggleResearchUi = onToggleResearchUi;
 		_onResumeDirector = onResumeDirector;
 		_onSelectNpc = onSelectNpc;
+		_onCancelAutoNext = onCancelAutoNext;
 
 		_root = new Control
 		{
@@ -260,6 +265,10 @@ public sealed class BroadcastHudController
 		_lblDirectorName = MakeHudLabel("巡游", 12, Colors.White);
 		dirTopRow.AddChild(_lblDirectorName);
 
+		_lblFocusIntentChip = MakeHudLabel("", 10, new Color(0.98f, 0.86f, 0.42f));
+		_lblFocusIntentChip.Visible = false;
+		dirTopRow.AddChild(_lblFocusIntentChip);
+
 		_lblDirectorMeta = MakeHudLabel("", 10, new Color(0.80f, 0.86f, 0.94f));
 		_lblDirectorMeta.Visible = false;
 		dirVBox.AddChild(_lblDirectorMeta);
@@ -303,6 +312,35 @@ public sealed class BroadcastHudController
 		_btnResumeDirector.Pressed += () => _onResumeDirector?.Invoke();
 		toggleRow.AddChild(_btnResumeDirector);
 
+		_btnStayForReview = new Button
+		{
+			Text = "留在本局复盘",
+			Visible = false,
+			CustomMinimumSize = new Vector2(92f, 22f),
+			FocusMode = Control.FocusModeEnum.None
+		};
+		_btnStayForReview.AddThemeFontSizeOverride("font_size", 11);
+		_btnStayForReview.AddThemeStyleboxOverride("normal", MakeGlassStyle(new Color(0.18f, 0.08f, 0.08f, 0.88f), new Color(1.0f, 0.48f, 0.44f, 0.88f), 6, 7, 2));
+		_btnStayForReview.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.82f));
+		_btnStayForReview.Pressed += () =>
+		{
+			_isFinaleAutoNextActive = false;
+			_btnStayForReview.Visible = false;
+			_onCancelAutoNext?.Invoke();
+		};
+		toggleRow.AddChild(_btnStayForReview);
+
+		// 断流 15s 诚实系统重连提示条（仅当 API 静默 >= 15s 时显现，平时 100% 隐藏）
+		_lblOutageBanner = MakeHudLabel("", 11, new Color(1.0f, 0.84f, 0.46f));
+		_lblOutageBanner.Visible = false;
+		_lblOutageBanner.HorizontalAlignment = HorizontalAlignment.Center;
+		_lblOutageBanner.AnchorLeft = 0.25f;
+		_lblOutageBanner.AnchorRight = 0.75f;
+		_lblOutageBanner.AnchorTop = 0f;
+		_lblOutageBanner.OffsetTop = 80f;
+		_lblOutageBanner.OffsetBottom = 98f;
+		_root.AddChild(_lblOutageBanner);
+
 		// 右侧 NPC 圆形头像状态栏 + 三环(血/粮/恐) + 皇冠(KOL)/笑面虎面具(内奸) + 左侧弹出不重复对话气泡
 		_avatarStrip = new NpcAvatarStripController(_root, id => _onSelectNpc?.Invoke(id));
 
@@ -327,11 +365,11 @@ public sealed class BroadcastHudController
 		_lblSubtitleSubEn.Visible = false;
 		subAnchor.AddChild(_lblSubtitleSubEn);
 
-		// ==================== 5. 左下紧凑投票小徽章 + 迷你互动翻面卡 + 角落合规标识 ====================
+		// ==================== 5. 左下紧凑投票小徽章 + 迷你互动翻面卡（整体上抬避开底角合规水印行） ====================
 		var leftBottom = new VBoxContainer
 		{
 			AnchorLeft = 0f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetLeft = 18f, OffsetTop = -230f, OffsetRight = 460f, OffsetBottom = -14f,
+			OffsetLeft = 18f, OffsetTop = -258f, OffsetRight = 460f, OffsetBottom = -42f,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
@@ -384,10 +422,18 @@ public sealed class BroadcastHudController
 		_lblFlipLine2.ClipText = false;
 		flipVBox.AddChild(_lblFlipLine2);
 
+		// 合规标识与实时时钟独立锚定左下底角，始终常驻可见且与上方互动口令卡片留出 ~26px 清晰间距
 		_lblComplianceClock = MakeOutlinedSubtitleLabel(11, new Color(0.88f, 0.92f, 0.98f, 0.90f), outlineSize: 3);
+		_lblComplianceClock.AnchorLeft = 0f;
+		_lblComplianceClock.AnchorTop = 1f;
+		_lblComplianceClock.AnchorBottom = 1f;
+		_lblComplianceClock.OffsetLeft = 18f;
+		_lblComplianceClock.OffsetTop = -28f;
+		_lblComplianceClock.OffsetRight = 460f;
+		_lblComplianceClock.OffsetBottom = -10f;
 		_lblComplianceClock.HorizontalAlignment = HorizontalAlignment.Left;
 		_lblComplianceClock.Text = $"{BroadcastStateBuilder.ComplianceDeclaration} · {DateTimeOffset.Now:HH:mm:ss}";
-		leftBottom.AddChild(_lblComplianceClock);
+		_root.AddChild(_lblComplianceClock);
 
 		// ==================== 6. 屏幕正中线索突破 / 全城大捷文字特写（独立挂载 parentCanvas，F2 模式同样清晰可见！） ====================
 		_milestoneCenter = new CenterContainer
@@ -625,11 +671,29 @@ public sealed class BroadcastHudController
 		_lblMilestoneTitle.AddThemeFontSizeOverride("font_size", 38);
 		_lblMilestoneSub.AddThemeColorOverride("font_color", new Color(0.92f, 0.96f, 1.0f));
 		_lblMilestoneSub.Text = $"{_finaleBaseSubText} · {MathF.Ceiling(durationSec):0}秒后自动进入下一场灾难";
+		if (_btnStayForReview != null)
+			_btnStayForReview.Visible = true;
 
 		_milestoneCenter.Visible = true;
 		_milestoneCard.PivotOffset = _milestoneCard.Size * 0.5f;
 		_milestoneCenter.Modulate = new Color(1f, 1f, 1f, 1f);
 		_milestoneCard.Scale = new Vector2(0.88f, 0.88f);
+	}
+
+	public void SetOutageBanner(string? text)
+	{
+		if (_lblOutageBanner == null) return;
+		bool show = !string.IsNullOrWhiteSpace(text);
+		_lblOutageBanner.Visible = show;
+		if (show) _lblOutageBanner.Text = CleanUnsupportedGlyphs(text!);
+	}
+
+	public void UpdateFocusIntentBadge(string? shortTwoCharIntent)
+	{
+		if (_lblFocusIntentChip == null) return;
+		bool show = !string.IsNullOrWhiteSpace(shortTwoCharIntent);
+		_lblFocusIntentChip.Visible = show;
+		if (show) _lblFocusIntentChip.Text = $"[{shortTwoCharIntent}]";
 	}
 
 	public void UpdateFinaleCountdownText(float remainSec)

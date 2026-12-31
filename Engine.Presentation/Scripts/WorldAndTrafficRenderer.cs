@@ -188,8 +188,8 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_kolBeaconMmi = CreatePool(this, "KolBeacons", beaconMesh, 32, useInstanceColor: true, unshaded: true, disableFog: true);
 		_kolBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
-		var auraMesh = new TorusMesh { InnerRadius = 0.92f, OuterRadius = 1.0f, Rings = 24, RingSegments = 6 };
-		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.42f, disableFog: true);
+		var auraMesh = new TorusMesh { InnerRadius = 0.95f, OuterRadius = 1.0f, Rings = 24, RingSegments = 6 };
+		_kolAuraMmi = CreatePool(this, "KolInfluenceAuras", auraMesh, 32, useInstanceColor: true, unshaded: true, transparentAlpha: 0.22f, disableFog: true);
 		_kolAuraMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
 		// 4.5 NPC 自建郊区防空地堡 3D 可视化池（宽厚半埋加固装甲穹顶 + 地堡基座边界圈 + 顶部呼吸状态灯）
@@ -197,8 +197,8 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_shelterDomeMmi = CreatePool(this, "BuiltShelterDomes", domeMesh, 16, useInstanceColor: true, unshaded: false);
 		RegisterWeatherTargetPool(_shelterDomeMmi);
 
-		var shRingMesh = new TorusMesh { InnerRadius = 0.94f, OuterRadius = 1.0f, Rings = 28, RingSegments = 6 };
-		_shelterRingMmi = CreatePool(this, "BuiltShelterRings", shRingMesh, 16, useInstanceColor: true, unshaded: true, transparentAlpha: 0.36f);
+		var shRingMesh = new TorusMesh { InnerRadius = 0.95f, OuterRadius = 1.0f, Rings = 28, RingSegments = 6 };
+		_shelterRingMmi = CreatePool(this, "BuiltShelterRings", shRingMesh, 16, useInstanceColor: true, unshaded: true, transparentAlpha: 0.24f);
 		_shelterRingMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
 		var shLightMesh = new SphereMesh { Radius = 0.65f, Height = 1.3f, RadialSegments = 8, Rings = 6 };
@@ -210,19 +210,20 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_relicBeaconMmi = CreatePool(this, "CivilizationRelicBeacons", relicMesh, 24, useInstanceColor: true, unshaded: true, transparentAlpha: 0.78f);
 		_relicBeaconMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
-		var relicRingMesh = new TorusMesh { InnerRadius = 1.6f, OuterRadius = 2.0f, Rings = 20, RingSegments = 6 };
-		_relicRingMmi = CreatePool(this, "CivilizationRelicRings", relicRingMesh, 24, useInstanceColor: true, unshaded: true, transparentAlpha: 0.48f);
+		var relicRingMesh = new TorusMesh { InnerRadius = 1.65f, OuterRadius = 1.95f, Rings = 20, RingSegments = 6 };
+		_relicRingMmi = CreatePool(this, "CivilizationRelicRings", relicRingMesh, 24, useInstanceColor: true, unshaded: true, transparentAlpha: 0.28f);
 		_relicRingMmi.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
 
-		// 5. 选中 NPC 的高亮光环（关闭阴影与雾效，适配 100m~338m 长焦锐利追光）
+		// 5. 选中 NPC 的高亮光环（收细收柔，标出当前主角而不抢戏）
 		_selectionRing = new MeshInstance3D
 		{
 			Name = "SelectionRing",
 			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-			Mesh = new TorusMesh { InnerRadius = 1.55f, OuterRadius = 2.30f, Rings = 20, RingSegments = 8 },
+			Mesh = new TorusMesh { InnerRadius = 1.15f, OuterRadius = 1.48f, Rings = 24, RingSegments = 8 },
 			MaterialOverride = new StandardMaterial3D
 			{
-				AlbedoColor = new Color(0.24f, 0.88f, 1.0f),
+				AlbedoColor = new Color(0.24f, 0.88f, 1.0f, 0.78f),
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
 				DisableFog = true
 			}
@@ -1298,12 +1299,70 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildLandmarkMarkers(CityLayout layout)
 	{
-		// 商业超市（暖金）与市中心医院（青绿）：改为无阴影贴地微光环，彻底移除悬空大球与突兀黑影
-		AddGroundLandmarkRing("SupermarketGroundRing", layout.SupermarketPoint.X, layout.SupermarketPoint.Z, layout.SampleTerrainHeight(layout.SupermarketPoint.X, layout.SupermarketPoint.Z) + 0.14f, new Color(0.98f, 0.76f, 0.22f, 0.55f));
-		AddGroundLandmarkRing("HospitalGroundRing", layout.HospitalPoint.X, layout.HospitalPoint.Z, layout.SampleTerrainHeight(layout.HospitalPoint.X, layout.HospitalPoint.Z) + 0.14f, new Color(0.22f, 0.90f, 0.78f, 0.55f));
-
-		// 在城市中央环岛广场核心建造实体地标「📚 城市抗灾资料馆」（暖白石阶 + 蓝金穹顶主馆 + 无阴影知识灯环）
+		// 仅保留中央圆广场「📚 城市抗灾资料馆」地标本体，并为超市/医院挂载不穿楼的实体门头招牌（雨篷 + 红十字/超市顶牌）
 		BuildArchiveLibraryLandmark(layout);
+		BuildSupermarketAndHospitalSigns(layout);
+	}
+
+	private void BuildSupermarketAndHospitalSigns(CityLayout layout)
+	{
+		var font = ThemeDB.FallbackFont;
+		// 1. 东区超市实体门头：暖黄雨篷 + 立柱式「超市」标志牌（严格落于南侧正门前缘外）
+		var (sEntryX, sEntryZ, _, _) = layout.ComputeBuildingSidewalkEntry(layout.SupermarketPoint.X, layout.SupermarketPoint.Z, minClearance: 0.4f);
+		float sY = layout.SampleTerrainHeight(sEntryX, sEntryZ);
+		var marketSign = new Node3D { Name = "SupermarketEntranceSign", Position = new Vector3(sEntryX, sY, sEntryZ) };
+		_staticWorldRoot.AddChild(marketSign);
+		marketSign.AddChild(new MeshInstance3D
+		{
+			Position = new Vector3(0f, 3.8f, 0.35f),
+			Mesh = new BoxMesh { Size = new Vector3(7.4f, 0.55f, 2.2f) },
+			MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.96f, 0.72f, 0.14f), Roughness = 0.72f },
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		});
+		marketSign.AddChild(new Label3D
+		{
+			Position = new Vector3(0f, 5.2f, 1.3f),
+			Text = "超市",
+			Font = font,
+			FontSize = 72,
+			OutlineSize = 14,
+			PixelSize = 0.06f,
+			Modulate = new Color(1.0f, 0.94f, 0.62f),
+			OutlineModulate = new Color(0.24f, 0.14f, 0.02f),
+			Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
+			Shaded = false,
+			DoubleSided = true
+		});
+
+		// 2. 西区医院实体门头：洁白门楣 + 立体红十字 + 「医院」标志牌
+		var (hEntryX, hEntryZ, _, _) = layout.ComputeBuildingSidewalkEntry(layout.HospitalPoint.X, layout.HospitalPoint.Z, minClearance: 0.4f);
+		float hY = layout.SampleTerrainHeight(hEntryX, hEntryZ);
+		var hospSign = new Node3D { Name = "HospitalEntranceSign", Position = new Vector3(hEntryX, hY, hEntryZ) };
+		_staticWorldRoot.AddChild(hospSign);
+		var whiteMat = new StandardMaterial3D { AlbedoColor = new Color(0.94f, 0.96f, 0.98f), Roughness = 0.72f };
+		var redMat = new StandardMaterial3D { AlbedoColor = new Color(0.90f, 0.18f, 0.22f), Roughness = 0.55f };
+		hospSign.AddChild(new MeshInstance3D
+		{
+			Position = new Vector3(0f, 4.1f, 0.35f),
+			Mesh = new BoxMesh { Size = new Vector3(7.0f, 0.6f, 2.0f) },
+			MaterialOverride = whiteMat,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		});
+		// 立体红十字
+		hospSign.AddChild(new MeshInstance3D
+		{
+			Position = new Vector3(0f, 5.8f, 1.0f),
+			Mesh = new BoxMesh { Size = new Vector3(0.65f, 2.1f, 0.25f) },
+			MaterialOverride = redMat,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		});
+		hospSign.AddChild(new MeshInstance3D
+		{
+			Position = new Vector3(0f, 5.8f, 1.0f),
+			Mesh = new BoxMesh { Size = new Vector3(2.1f, 0.65f, 0.25f) },
+			MaterialOverride = redMat,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		});
 	}
 
 	private void BuildArchiveLibraryLandmark(CityLayout layout)
@@ -1376,10 +1435,10 @@ public partial class WorldAndTrafficRenderer : Node3D
 			Name = "LibraryAuraRing",
 			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
 			Position = new Vector3(0f, 0.16f, 0f),
-			Mesh = new TorusMesh { InnerRadius = 11.4f, OuterRadius = 12.1f, Rings = 28, RingSegments = 6 },
+			Mesh = new TorusMesh { InnerRadius = 11.6f, OuterRadius = 12.0f, Rings = 28, RingSegments = 6 },
 			MaterialOverride = new StandardMaterial3D
 			{
-				AlbedoColor = new Color(0.32f, 0.85f, 1.0f, 0.58f),
+				AlbedoColor = new Color(0.32f, 0.85f, 1.0f, 0.30f),
 				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
 			}

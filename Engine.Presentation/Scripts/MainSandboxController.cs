@@ -12,6 +12,8 @@ using Core.Simulation.Config;
 using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
 using Core.Simulation.Live;
+using Core.Simulation.Narrative;
+using Engine.Presentation.Audio;
 using Engine.Presentation.Camera;
 using Engine.Presentation.Crowd;
 using Engine.Presentation.Live;
@@ -99,9 +101,18 @@ public partial class MainSandboxController : Node3D
 	private bool _autoNextRoundEnabled = true;
 	private bool _autoNextOutroActive;
 	private float _autoNextRemainSec;
-	private const float AutoNextVictoryDurationSec = 12.0f;
+	private const float AutoNextVictoryDurationSec = 35.0f; // 满破拦截后默认 35s 快速庆功复盘收尾
 	private const float AutoNextDefeatDurationSec = 10.0f;
 	private const float PreloadHardTimeoutSec = 55.0f;
+	private readonly BroadcastContentGuard _contentGuard = new();
+	private readonly LLMCostGovernor _costGovernor = new();
+	private readonly LiveHealthMonitor _healthMonitor = new();
+	private readonly NarrativeDirector _narrativeDirector = new();
+	private int _lastHealthSucceededCount;
+	private int _lastHealthFailedCount;
+	private float _checkpointSaveAccumSec;
+	private BroadcastAudioManager? _audioManager;
+	private VBoxContainer? _advancedExperimentBox;
 
 	// 内嵌 HUD 控件引用（顶部通栏分组徽章 + 智能空态 KOL 榜 + 右侧卡片化分层透视）
 	private Label _lblTopDisaster = null!;
@@ -168,6 +179,9 @@ public partial class MainSandboxController : Node3D
 	private Button _btnSpeed = null!;
 	private Button _btnUiScale = null!;
 	private Button _btnOpenLibrary = null!;
+	private ColorRect _exitConfirmBackdrop = null!;
+	private Button _btnExitToggleFullscreen = null!;
+	private Button _btnExitCancel = null!;
 	private Button _btnOpenEvolution = null!;
 	private Button _btnOpenCrisis = null!;
 	private Button _btnShowEndgame = null!;
@@ -286,7 +300,9 @@ public partial class MainSandboxController : Node3D
 			UseStreamingSingleMode = true,
 			AutoGenerateCrisisPlan = true,
 			RequirePeerConsensusForKol = true,
-			LiveThoughtIntervalSec = resolvedLiveIntervalSec
+			LiveThoughtIntervalSec = resolvedLiveIntervalSec,
+			CostGovernor = _costGovernor,
+			BaseMinRequestIntervalSec = initIntervalSec
 		};
 		_llmScheduler.OnSpeechGenerated += HandleNpcSpeech;
 		_llmScheduler.OnStreamThinkingUpdated += HandleStreamThinkingUpdate;
@@ -297,6 +313,15 @@ public partial class MainSandboxController : Node3D
 		// P3 启动本地 HTTP 互动网关（127.0.0.1:18765，支持 /panel 直接打开 LiveTestPanel.html）
 		string rulesPath = System.IO.Path.Combine(_dataDir, "live_pk_rules.json");
 		_livePkEngine.ReloadRules(rulesPath);
+		// L1 付费有界环境事件默认关闭（冷启动仅开 L0 观赏与投票），需显式设 ENABLE_L1_PAID_EVENTS=1 才开阀
+		string? l1Raw = System.Environment.GetEnvironmentVariable("ENABLE_L1_PAID_EVENTS");
+		_livePkEngine.EnableL1EnvironmentalEvents = !string.IsNullOrWhiteSpace(l1Raw) && l1Raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
+		string? dailyBudgetRaw = System.Environment.GetEnvironmentVariable("DAILY_LLM_BUDGET_USD");
+		if (double.TryParse(dailyBudgetRaw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedBudget) && parsedBudget > 0)
+			_costGovernor.DailyBudgetUsd = parsedBudget;
+		_audioManager = new BroadcastAudioManager { Name = "BroadcastAudioManager" };
+		AddChild(_audioManager);
+		_audioManager.Initialize(_dataDir);
 		string panelPath = System.IO.Path.Combine(_dataDir, "LiveTestPanel.html");
 		_liveGateway = new LiveInteractionGateway(panelPath);
 		_liveGateway.Start();
@@ -386,9 +411,15 @@ public partial class MainSandboxController : Node3D
 				return;
 			}
 
-			// 危机/演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭
+			// 退出确认/危机/演化/资料馆/终局弹窗打开时支持按 ESC 一键关闭（最上层退出确认优先响应）
 			if (key.Keycode == Key.Escape)
 			{
+				if (_exitConfirmBackdrop != null && _exitConfirmBackdrop.Visible)
+				{
+					_exitConfirmBackdrop.Visible = false;
+					GetViewport().SetInputAsHandled();
+					return;
+				}
 				if (_crisisBackdrop != null && _crisisBackdrop.Visible)
 				{
 					_crisisBackdrop.Visible = false;
@@ -443,16 +474,37 @@ public partial class MainSandboxController : Node3D
 		}
 	}
 
-	private static void ToggleWindowFullscreen()
+	private static bool IsWindowFullscreen()
 	{
 		try
 		{
-			bool isFull = DisplayServer.WindowGetMode() is DisplayServer.WindowMode.Fullscreen or DisplayServer.WindowMode.ExclusiveFullscreen;
-			if (isFull)
+			return DisplayServer.WindowGetMode() is DisplayServer.WindowMode.Fullscreen or DisplayServer.WindowMode.ExclusiveFullscreen;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	private void ToggleWindowFullscreen()
+	{
+		try
+		{
+			if (IsWindowFullscreen())
 			{
 				DisplayServer.WindowSetMode(DisplayServer.WindowMode.Windowed);
 				DisplayServer.WindowSetFlag(DisplayServer.WindowFlags.Borderless, false);
-				DisplayServer.WindowSetSize(new Vector2I(1440, 810));
+				int screen = DisplayServer.WindowGetCurrentScreen();
+				var screenPos = DisplayServer.ScreenGetPosition(screen);
+				var screenSize = DisplayServer.ScreenGetSize(screen);
+				var winSize = screenSize.X > 0 && screenSize.Y > 0
+					? new Vector2I(
+						Math.Clamp(1440, 960, Math.Max(960, screenSize.X - 80)),
+						Math.Clamp(810, 540, Math.Max(540, screenSize.Y - 100)))
+					: new Vector2I(1440, 810);
+				DisplayServer.WindowSetSize(winSize);
+				if (screenSize.X > winSize.X && screenSize.Y > winSize.Y)
+					DisplayServer.WindowSetPosition(screenPos + (screenSize - winSize) / 2);
 			}
 			else
 			{
@@ -464,11 +516,30 @@ public partial class MainSandboxController : Node3D
 		{
 			GD.PushWarning($"[MainSandboxController] 切换全屏模式失败：{ex.Message}");
 		}
+
+		UpdateExitFullscreenButtonText();
+	}
+
+	private void UpdateExitFullscreenButtonText()
+	{
+		if (_btnExitToggleFullscreen == null) return;
+		_btnExitToggleFullscreen.Text = IsWindowFullscreen() ? "退出全屏" : "进入全屏";
+	}
+
+	private void OpenExitConfirmDialog()
+	{
+		if (_exitConfirmBackdrop == null) return;
+		UpdateExitFullscreenButtonText();
+		_exitConfirmBackdrop.Visible = true;
+		// 默认聚焦取消按钮，防止误触回车直接退出游戏
+		_btnExitCancel?.GrabFocus();
 	}
 
 	private void ToggleBroadcastMode()
 	{
 		_isBroadcastMode = !_isBroadcastMode;
+		if (_isBroadcastMode && _exitConfirmBackdrop != null)
+			_exitConfirmBackdrop.Visible = false;
 		ApplyBroadcastModeVisibility();
 		RefreshHudText();
 	}
@@ -700,10 +771,12 @@ public partial class MainSandboxController : Node3D
 			UpdateCameraFollow(dt, renderAlpha);
 		_camera.StepShake(dt);
 
-		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, _paused ? 0f : dt * _speedMultiplier, _engine.Layout, _engine.NavGrid, renderAlpha);
+		// 人物与怪兽姿态动画时钟上限钳制在 1.5x：高倍速（如 12x）仅加速物理位移与倒计时，避免原地鬼畜哆嗦
+		float animDt = _paused ? 0f : dt * MathF.Min(_speedMultiplier, 1.5f);
+		_crowdRenderer.SyncFromSimulation(_engine.Agents, _genes, animDt, _engine.Layout, _engine.NavGrid, renderAlpha);
 		bool showReveal = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
 		_worldRenderer.SyncDynamicWorld(_engine, _selectedNpcId, dt, revealSaboteurs: showReveal, renderAlpha: renderAlpha, showFocusNpcBadge: !_isBroadcastMode);
-		_kaijuRenderer?.Sync(_engine, _paused ? 0f : dt * _speedMultiplier);
+		_kaijuRenderer?.Sync(_engine, animDt);
 		if (!_isBroadcastMode)
 			_bubblePool.UpdateBubbles(_camera, _engine.Agents, _engine.Layout, dt);
 		else if (_thoughtBubblePool != null)
@@ -1013,6 +1086,8 @@ public partial class MainSandboxController : Node3D
 				_selectedNpcId = target.Id;
 		}
 
+		if (tier == BroadcastEventTier.A_Drama)
+			_audioManager?.PlayEventSfx("alert_ping");
 		_broadcastBus.Publish(new BroadcastEvent(
 			tier, tier == BroadcastEventTier.A_Drama ? 88 : 65, res.Code, res.PublicMessage,
 			res.TargetNpcId, wx, wz, res.CutCameraCloseup, _broadcastClockSec));
@@ -1167,9 +1242,9 @@ public partial class MainSandboxController : Node3D
 		}
 		else
 		{
-			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, evt.SpeechBubble);
+			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
 			if (!string.IsNullOrWhiteSpace(evt.InnerMonologue))
-				_thoughtBubblePool?.ShowThought(evt.NpcId, evt.InnerMonologue, isFocused);
+				_thoughtBubblePool?.ShowThought(evt.NpcId, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), isFocused);
 		}
 		AppendChatFeedRow(evt);
 
@@ -1282,7 +1357,7 @@ public partial class MainSandboxController : Node3D
 				case "kaiju_titan": case "dino": case "巨蜥": case "核能巨蜥": return 9;
 				case "kaiju_ape": case "yeti": case "巨猿": case "泰坦巨猿": return 10;
 				case "kaiju_dragon": case "dragon": case "翼皇": case "灾厄翼皇": return 11;
-				case "kaiju_worm": case "worm": case "squidle": case "钻地兽": case "地脉钻地兽": return 12;
+				case "kaiju_worm": case "worm": case "squidle": case "钻地兽": case "地脉钻地兽": case "触手兽": case "深渊触手兽": return 12;
 				case "kaiju_brood": case "brood": case "armabee": case "母巢兽": case "深渊母巢兽": return 13;
 				case "kaiju_duo": case "duo": case "双兽": case "海空夹击": return 14;
 			}
@@ -1294,6 +1369,7 @@ public partial class MainSandboxController : Node3D
 			DisasterCategoryPreset.Natural => 15,
 			DisasterCategoryPreset.Kaiju => 8,
 			DisasterCategoryPreset.Other => 16,
+			DisasterCategoryPreset.BroadcastSafe => 17,
 			_ => 0
 		};
 	}
@@ -1362,6 +1438,7 @@ public partial class MainSandboxController : Node3D
 				14 => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: true, forcedArchetype: KaijuArchetypeId.BreathTitan, forcedSecondaryArchetype: KaijuArchetypeId.SkySovereign) },
 				15 => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Natural, includeClassicDisasters: true),
 				16 => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Other, includeClassicDisasters: true),
+				17 => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.BroadcastSafe, includeClassicDisasters: true),
 				_ => RandomDisasterFactory.CreateRandomDisasterSet(seed, intensityPreset, includeClassicDisasters: true)
 			};
 			RandomDisasterFactory.ApplyIntensityPresetToModules(modules, intensityPreset, seed);
@@ -1422,8 +1499,15 @@ public partial class MainSandboxController : Node3D
 		string logDir = string.IsNullOrWhiteSpace(_dataDir)
 			? System.IO.Path.Combine(ProjectSettings.GlobalizePath("res://.."), "test_logs")
 			: System.IO.Path.Combine(_dataDir, "test_logs");
-		_telemetryLogger = new RunTelemetryLogger(logDir, modelName, providerMode);
+		_telemetryLogger = new RunTelemetryLogger(logDir, modelName, providerMode)
+		{
+			PromptSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt)))
+		};
 		_engine.TelemetryLogger = _telemetryLogger;
+		_narrativeDirector.Reset();
+		_healthMonitor.Reset(_broadcastClockSec);
+		_lastHealthSucceededCount = _llmScheduler.Client.SucceededRequests;
+		_lastHealthFailedCount = _llmScheduler.Client.FailedRequests + _llmScheduler.Client.TimedOutRequests;
 
 		_worldRenderer.RebuildStaticWorld(_engine);
 		_kaijuRenderer?.Reset();
@@ -1498,6 +1582,27 @@ public partial class MainSandboxController : Node3D
 		if (_engine == null || _telemetryLogger == null) return;
 		string title = string.IsNullOrWhiteSpace(_activeDisasterTitle) ? _engine.GetDisasterSummary() : _activeDisasterTitle;
 		_telemetryLogger.FinalizeRun(_engine, manualAbort, title);
+
+		// 真接线导出高光切片时间戳清单与终局人物故事卡（与 run_*.jsonl 同目录，严格基于真实事件证据）
+		try
+		{
+			var clips = HighlightTagger.TagHighlightsFromJsonl(_telemetryLogger.JsonlPath, _telemetryLogger.RunId);
+			string hlPath = System.IO.Path.Combine(_telemetryLogger.LogDirectory, $"highlights_{_telemetryLogger.RunId}.json");
+			HighlightTagger.WriteHighlightsJson(hlPath, clips);
+
+			var cards = HighlightTagger.BuildStoryCards(_engine, maxCards: 6);
+			string cardsPath = System.IO.Path.Combine(_telemetryLogger.LogDirectory, $"story_cards_{_telemetryLogger.RunId}.json");
+			string cardsJson = System.Text.Json.JsonSerializer.Serialize(cards, new System.Text.Json.JsonSerializerOptions
+			{
+				WriteIndented = true,
+				Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+			});
+			System.IO.File.WriteAllText(cardsPath, cardsJson, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+		}
+		catch (Exception ex)
+		{
+			GD.PushWarning($"[HighlightTagger] 导出高光/故事卡失败: {ex.Message}");
+		}
 	}
 
 	private void BeginPreloadPhase()
@@ -1659,7 +1764,11 @@ public partial class MainSandboxController : Node3D
 		// 在线快模型即使选“不限速”，灾前也保底 1.5s 最低物理机动窗口（避免车还没动倒计时连跳 2h）
 		if (idx == 0 && _llmScheduler != null && _llmScheduler.Mode == LLMRunMode.CloudApi)
 			intervalSec = 1.5;
-		_llmScheduler?.Gate.SetMinRequestInterval(intervalSec);
+		if (_llmScheduler != null)
+		{
+			_llmScheduler.BaseMinRequestIntervalSec = intervalSec;
+			_llmScheduler.Gate.SetMinRequestInterval(intervalSec);
+		}
 	}
 
 	private void HandleGroundClick(Vector3 worldPos)
@@ -1888,6 +1997,13 @@ public partial class MainSandboxController : Node3D
 		btnEnterBroadcast.Pressed += ToggleBroadcastMode;
 		topRow.AddChild(btnEnterBroadcast);
 
+		// 仅在非演出科研设置界面提供退出按钮（防误触二次确认，支持退出全屏或关闭游戏）
+		var btnExitApp = CreateCompactButton("退出", 12, new Color(1.0f, 0.72f, 0.72f));
+		btnExitApp.TooltipText = "退出全屏或关闭游戏（需二次确认）";
+		ApplyDangerButtonStyle(btnExitApp, solid: false);
+		btnExitApp.Pressed += OpenExitConfirmDialog;
+		topRow.AddChild(btnExitApp);
+
 		// ==================== 2. 中间自适应三栏工作区（数学上 100% 永不重叠！） ====================
 		var workspaceRow = new HBoxContainer
 		{
@@ -1956,11 +2072,12 @@ public partial class MainSandboxController : Node3D
 		_optDisaster.AddItem("怪兽: 深海核能巨蜥 (50m)");
 		_optDisaster.AddItem("怪兽: 泰坦巨猿 (42m)");
 		_optDisaster.AddItem("怪兽: 灾厄翼皇 (翼展62m)");
-		_optDisaster.AddItem("怪兽: 地脉钻地兽 (46m)");
+		_optDisaster.AddItem("怪兽: 深渊触手兽 (46m)");
 		_optDisaster.AddItem("怪兽: 深渊母巢兽 (35m)");
 		_optDisaster.AddItem("怪兽: Ⅳ级双兽海空夹击（巨蜥+翼皇）");
 		_optDisaster.AddItem("🌲 自然灾害（随机池 · 无怪兽）");
 		_optDisaster.AddItem("☢️ 其他灾害（瘟疫/丧尸/核战/外星/工业）");
+		_optDisaster.AddItem("🛡️ 直播安全包（无核战/丧尸/瘟疫）");
 		_optDisaster.Selected = ResolveDisasterDropdownIndexFromEnv();
 		_envDisasterTypeKey = System.Environment.GetEnvironmentVariable("DISASTER_TYPE")?.Trim() ?? string.Empty;
 		cardExperiment.AddChild(_optDisaster);
@@ -2000,6 +2117,24 @@ public partial class MainSandboxController : Node3D
 		}
 		cardExperiment.AddChild(_optScale);
 
+		var btnToggleAdv = CreateCompactButton("▸ 高级与观测参数", 11, new Color(0.68f, 0.80f, 0.94f));
+		btnToggleAdv.Alignment = HorizontalAlignment.Left;
+		cardExperiment.AddChild(btnToggleAdv);
+		_advancedExperimentBox = new VBoxContainer
+		{
+			Visible = false,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		_advancedExperimentBox.AddThemeConstantOverride("separation", 6);
+		cardExperiment.AddChild(_advancedExperimentBox);
+		btnToggleAdv.Pressed += () =>
+		{
+			if (_advancedExperimentBox == null) return;
+			_advancedExperimentBox.Visible = !_advancedExperimentBox.Visible;
+			btnToggleAdv.Text = _advancedExperimentBox.Visible ? "▾ 收起高级参数" : "▸ 高级与观测参数";
+			SyncLeftDrawerHeight();
+		};
+
 		_optMaxKols = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optMaxKols.AddThemeFontSizeOverride("font_size", 12);
 		_optMaxKols.AddItem("KOL 上限: 3人");
@@ -2007,7 +2142,7 @@ public partial class MainSandboxController : Node3D
 		_optMaxKols.AddItem("KOL 上限: 8人");
 		_optMaxKols.AddItem("KOL 上限: 12人");
 		_optMaxKols.Selected = 1;
-		cardExperiment.AddChild(_optMaxKols);
+		_advancedExperimentBox.AddChild(_optMaxKols);
 
 		_optSaboteurMode = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
 		_optSaboteurMode.AddThemeFontSizeOverride("font_size", 12);
@@ -2378,15 +2513,125 @@ public partial class MainSandboxController : Node3D
 				BroadcastEventTier.A_Drama, 95, "avatar_click", $"特写 · {target.Name}", npcId, target.X, target.Z, true, _broadcastClockSec));
 			_llmScheduler.Gate.Enqueue(npcId, TriggerPriority.P0_PlayerSelected, "观众点击头像聚焦特写", _broadcastClockSec, bypassCooldown: true);
 			RefreshHudText();
+		},
+		onCancelAutoNext: () =>
+		{
+			_autoNextOutroActive = false;
+			_autoNextRoundEnabled = false;
+			OpenEndgameSummary();
 		});
 		ApplyBroadcastModeVisibility();
 
-		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏、保密危机线索观察窗与开局三阶段预热 Loading 罩层
+		// 顶层构建终局总结大屏、抗灾资料馆、跨轮演化大屏、保密危机线索观察窗、开局三阶段预热 Loading 罩层与退出确认弹窗
 		BuildEndgameOverlay(canvas, hudTheme);
 		BuildArchiveLibraryOverlay(canvas, hudTheme);
 		BuildEvolutionOverlay(canvas, hudTheme);
 		BuildCrisisOverlay(canvas, hudTheme);
 		BuildPreloadOverlay(canvas, hudTheme);
+		BuildExitConfirmOverlay(canvas, hudTheme);
+	}
+
+	private void BuildExitConfirmOverlay(CanvasLayer canvas, Theme hudTheme)
+	{
+		_exitConfirmBackdrop = new ColorRect
+		{
+			Name = "ExitConfirmBackdrop",
+			Visible = false,
+			Color = new Color(0.02f, 0.04f, 0.08f, 0.68f),
+			MouseFilter = Control.MouseFilterEnum.Stop
+		};
+		_exitConfirmBackdrop.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+		_exitConfirmBackdrop.GuiInput += @event =>
+		{
+			if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+				_exitConfirmBackdrop.Visible = false;
+		};
+		canvas.AddChild(_exitConfirmBackdrop);
+
+		var center = new CenterContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		center.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+		_exitConfirmBackdrop.AddChild(center);
+
+		var card = new PanelContainer
+		{
+			Theme = hudTheme,
+			CustomMinimumSize = new Vector2(440f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Stop
+		};
+		card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.06f, 0.09f, 0.14f, 0.96f),
+			BorderColor = new Color(0.92f, 0.36f, 0.36f, 0.72f),
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			CornerRadiusTopLeft = 14, CornerRadiusTopRight = 14,
+			CornerRadiusBottomLeft = 14, CornerRadiusBottomRight = 14,
+			ContentMarginLeft = 24, ContentMarginRight = 24, ContentMarginTop = 20, ContentMarginBottom = 20
+		});
+		center.AddChild(card);
+
+		var vbox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		vbox.AddThemeConstantOverride("separation", 12);
+		card.AddChild(vbox);
+
+		var titleLbl = new Label
+		{
+			Text = "确认退出？",
+			HorizontalAlignment = HorizontalAlignment.Left
+		};
+		titleLbl.AddThemeFontSizeOverride("font_size", 18);
+		titleLbl.AddThemeColorOverride("font_color", new Color(0.98f, 0.92f, 0.92f));
+		vbox.AddChild(titleLbl);
+
+		var descLbl = new Label
+		{
+			Text = "退出游戏将结束当前推演、保存运行日志并停止本地互动网关。若只需显示窗口边框与任务栏，可选择「退出全屏」。",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			CustomMinimumSize = new Vector2(392f, 0f)
+		};
+		descLbl.AddThemeFontSizeOverride("font_size", 13);
+		descLbl.AddThemeColorOverride("font_color", new Color(0.80f, 0.86f, 0.94f));
+		vbox.AddChild(descLbl);
+
+		var hintLbl = new Label
+		{
+			Text = "快捷键：F11 / Alt+Enter 切换全屏 · Esc 取消",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		hintLbl.AddThemeFontSizeOverride("font_size", 11);
+		hintLbl.AddThemeColorOverride("font_color", new Color(0.58f, 0.68f, 0.80f));
+		vbox.AddChild(hintLbl);
+
+		var btnRow = new HBoxContainer
+		{
+			Alignment = BoxContainer.AlignmentMode.End,
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+		};
+		btnRow.AddThemeConstantOverride("separation", 10);
+		vbox.AddChild(btnRow);
+
+		_btnExitCancel = CreateCompactButton("取消", 13, new Color(0.88f, 0.92f, 0.98f));
+		_btnExitCancel.CustomMinimumSize = new Vector2(84f, 34f);
+		_btnExitCancel.Pressed += () => _exitConfirmBackdrop.Visible = false;
+		btnRow.AddChild(_btnExitCancel);
+
+		_btnExitToggleFullscreen = CreateCompactButton("退出全屏", 13, new Color(0.76f, 0.90f, 1.0f));
+		_btnExitToggleFullscreen.CustomMinimumSize = new Vector2(102f, 34f);
+		_btnExitToggleFullscreen.Pressed += () =>
+		{
+			_exitConfirmBackdrop.Visible = false;
+			ToggleWindowFullscreen();
+		};
+		btnRow.AddChild(_btnExitToggleFullscreen);
+
+		var btnConfirmQuit = CreateCompactButton("退出游戏", 13, Colors.White);
+		btnConfirmQuit.CustomMinimumSize = new Vector2(104f, 34f);
+		ApplyDangerButtonStyle(btnConfirmQuit, solid: true);
+		btnConfirmQuit.Pressed += () =>
+		{
+			// GetTree().Quit() 会触发场景树正常销毁与 _ExitTree()，自动完成日志落盘与网关释放
+			GetTree().Quit();
+		};
+		btnRow.AddChild(btnConfirmQuit);
 	}
 
 	private void BuildPreloadOverlay(CanvasLayer canvas, Theme hudTheme)
@@ -2630,6 +2875,7 @@ public partial class MainSandboxController : Node3D
 			else
 			{
 				_broadcastHud?.ShowCenterMilestone(false, ev.SolvedCount, ev.TotalCount, ev.Title, ev.SolverSummary);
+				_audioManager?.PlayEventSfx("clue_cleared");
 				_worldRenderer.TriggerCelebrationBurst(_engine, ev.X, ev.Z, isGrandVictory: false);
 				_broadcastBus.Publish(new BroadcastEvent(
 					BroadcastEventTier.A_Drama, 92, "clue_cleared",
@@ -2641,6 +2887,7 @@ public partial class MainSandboxController : Node3D
 
 		if (hasGrand)
 		{
+			_audioManager?.PlayEventSfx("victory_cheer");
 			_broadcastHud?.ShowCenterMilestone(true, grandEvt.SolvedCount, grandEvt.TotalCount, grandEvt.Title, $"{grandEvt.AliveCount}/{grandEvt.TotalAgents} 市民幸存");
 			_worldRenderer.StartGrandCelebrationShow(_engine, durationSec: 18.0f);
 		}
@@ -2671,6 +2918,8 @@ public partial class MainSandboxController : Node3D
 
 			if (ev.Detail.Contains("登岸", StringComparison.Ordinal))
 				_worldRenderer.TriggerWaterSplashRing(_engine, ev.WorldX, ev.WorldZ, radius: 30f);
+			if (ev.Kind is KaijuEventKind.Spawn or KaijuEventKind.Ability)
+				_audioManager?.PlayEventSfx("kaiju_roar");
 		}
 		_engine.PendingKaijuBroadcastEvents.Clear();
 	}
@@ -2682,11 +2931,13 @@ public partial class MainSandboxController : Node3D
 	{
 		if (_engine == null) return;
 		var onset = _engine.OnsetDirector;
+		_audioManager?.SetBgmPhase(_engine.RemainingCountdownHours <= 0f && _engine.EndState != SimulationEndState.DisasterAvertedVictory);
 		var startPlan = onset.ConsumePresentationStartPlan();
 		if (startPlan != null)
 		{
 			_autoDirector.TriggerOnsetCinematicShot(startPlan);
 			_broadcastHud?.ShowOnsetBanner(startPlan);
+			_audioManager?.PlayEventSfx(startPlan.IsMitigated ? "victory_cheer" : "alarm");
 			_worldRenderer.TriggerOnsetFamilyVfx(_engine, startPlan, _cloudCpuLiteMode);
 			if (!_cloudCpuLiteMode)
 			{
@@ -2715,8 +2966,89 @@ public partial class MainSandboxController : Node3D
 			{
 				var npc = _engine.Agents[w.WitnessNpcId];
 				string reaction = $"天啊！{w.Plan.TitleText}！快撤！";
-				_broadcastHud?.ShowImpactWitnessSubtitle34(npc.Name, reaction);
+				_broadcastHud?.ShowImpactWitnessSubtitle34(npc.Name, _contentGuard.SanitizeBroadcastText(reaction));
+				_audioManager?.PlayEventSfx("onset_impact");
 				_llmScheduler.EnqueueLiveSponsorP0Response(npc.Id, $"[灾爆目击] {w.Plan.TitleText}");
+			}
+		}
+
+		// 更新只读叙事焦点池、15s 断流诚实空镜兜底与焦点人物 2 字意图微标
+		if (_engine != null && _broadcastHud != null)
+		{
+			bool hasLiveStreamPending = _llmScheduler.Mode != LLMRunMode.DemoMock && _llmScheduler.Gate.InFlightCount > 0;
+			int curOk = _llmScheduler.Client.SucceededRequests;
+			int curFail = _llmScheduler.Client.FailedRequests + _llmScheduler.Client.TimedOutRequests;
+			if (curOk > _lastHealthSucceededCount)
+			{
+				_lastHealthSucceededCount = curOk;
+				_healthMonitor.NotifyFirstTokenOrSuccess(_broadcastClockSec);
+			}
+			if (curFail > _lastHealthFailedCount)
+			{
+				_lastHealthFailedCount = curFail;
+				_healthMonitor.NotifyFailure(_broadcastClockSec, "llm_request_failed_or_timeout");
+			}
+			_healthMonitor.Tick(_broadcastClockSec, hasLiveStreamPending);
+			_broadcastHud.SetOutageBanner(_llmScheduler.Mode == LLMRunMode.DemoMock ? null : _healthMonitor.HonestOutageBanner);
+
+			var focusPool = _narrativeDirector.RefreshFocusPool(_engine);
+			if (focusPool.Count > 0)
+			{
+				var weights = new Dictionary<int, int>(focusPool.Count);
+				for (int i = 0; i < focusPool.Count; i++)
+					weights[focusPool[i].NpcId] = focusPool[i].PriorityScore;
+				_autoDirector.UpdateNarrativeFocusPool(weights);
+			}
+			else
+			{
+				_autoDirector.UpdateNarrativeFocusPool(null);
+			}
+
+			// 每 30s 定时保存一次崩溃取证 Checkpoint 快照（仅用于故障后审计与进度复盘，重启仍开新局）
+			_checkpointSaveAccumSec += dt;
+			if (_checkpointSaveAccumSec >= 30.0f && _telemetryLogger != null && !_engine.IsCompleted && _llmScheduler.Mode != LLMRunMode.DemoMock)
+			{
+				_checkpointSaveAccumSec = 0f;
+				string ckptPath = System.IO.Path.Combine(_telemetryLogger.LogDirectory, "checkpoint_latest.json");
+				var snap = new SimulationCheckpoint(
+					_telemetryLogger.RunId,
+					DateTimeOffset.UtcNow,
+					_engine.Config.Seed,
+					_engine.GenerationNumber,
+					_engine.Agents.Count,
+					_activeDisasterTitle,
+					_engine.ElapsedSimHours,
+					_engine.RemainingCountdownHours,
+					_engine.AliveCount,
+					_engine.CrisisPlan?.SolvedStepCount ?? 0,
+					_engine.CrisisPlan?.TotalStepCount ?? 0,
+					_engine.SupermarketStockDays,
+					_engine.Helipad.FuelPercent,
+					_engine.Helipad.IsInspected);
+				LiveHealthMonitor.SaveCheckpoint(ckptPath, snap);
+			}
+			if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
+			{
+				var fa = _engine.Agents[_selectedNpcId];
+				string intentChip = fa.IsBoardedEvacAircraft ? "登机"
+					: fa.ShelteredInId.HasValue ? "避难"
+					: fa.ActiveTaskKind switch
+					{
+						NpcTaskKind.Supply => "筹粮",
+						NpcTaskKind.Medical => "救护",
+						NpcTaskKind.Research => "排查",
+						NpcTaskKind.Repair => "修坪",
+						NpcTaskKind.Rescue => "施救",
+						NpcTaskKind.Command => "统筹",
+						_ => fa.CurrentAction switch
+						{
+							ActionType.HoardSupplies => "筹粮",
+							ActionType.Evacuate or ActionType.FleeDanger => "撤离",
+							ActionType.FortifyShelter => "避难",
+							_ => ""
+						}
+					};
+				_broadcastHud.UpdateFocusIntentBadge(intentChip);
 			}
 		}
 
@@ -4110,6 +4442,33 @@ public partial class MainSandboxController : Node3D
 		btn.AddThemeStyleboxOverride("hover", Cta(new Color(0.20f, 0.48f, 0.96f, 1.0f), new Color(0.54f, 0.82f, 1.0f, 1.0f)));
 		btn.AddThemeStyleboxOverride("pressed", Cta(new Color(0.10f, 0.28f, 0.68f, 1.0f), new Color(0.38f, 0.72f, 1.0f, 0.95f)));
 		btn.AddThemeColorOverride("font_color", Colors.White);
+	}
+
+	private static void ApplyDangerButtonStyle(Button btn, bool solid)
+	{
+		static StyleBoxFlat Style(Color bg, Color border, int padX, int padY) => new()
+		{
+			BgColor = bg,
+			BorderColor = border,
+			CornerRadiusTopLeft = 7, CornerRadiusTopRight = 7,
+			CornerRadiusBottomLeft = 7, CornerRadiusBottomRight = 7,
+			BorderWidthLeft = 1, BorderWidthRight = 1, BorderWidthTop = 1, BorderWidthBottom = 1,
+			ContentMarginLeft = padX, ContentMarginRight = padX, ContentMarginTop = padY, ContentMarginBottom = padY
+		};
+		if (solid)
+		{
+			btn.AddThemeStyleboxOverride("normal", Style(new Color(0.76f, 0.20f, 0.22f, 0.96f), new Color(0.98f, 0.48f, 0.48f, 0.90f), 12, 5));
+			btn.AddThemeStyleboxOverride("hover", Style(new Color(0.88f, 0.26f, 0.28f, 1.0f), new Color(1.0f, 0.64f, 0.64f, 1.0f), 12, 5));
+			btn.AddThemeStyleboxOverride("pressed", Style(new Color(0.60f, 0.14f, 0.16f, 1.0f), new Color(0.92f, 0.40f, 0.40f, 0.95f), 12, 5));
+			btn.AddThemeColorOverride("font_color", Colors.White);
+		}
+		else
+		{
+			btn.AddThemeStyleboxOverride("normal", Style(new Color(0.26f, 0.09f, 0.10f, 0.88f), new Color(0.86f, 0.34f, 0.34f, 0.65f), 8, 3));
+			btn.AddThemeStyleboxOverride("hover", Style(new Color(0.46f, 0.13f, 0.15f, 0.96f), new Color(1.0f, 0.50f, 0.50f, 0.95f), 8, 3));
+			btn.AddThemeStyleboxOverride("pressed", Style(new Color(0.32f, 0.09f, 0.10f, 1.0f), new Color(0.94f, 0.40f, 0.40f, 0.90f), 8, 3));
+			btn.AddThemeColorOverride("font_color", new Color(1.0f, 0.78f, 0.78f));
+		}
 	}
 
 	private static void UpdateDrawerToggleStyle(Button btn, bool active)
