@@ -251,16 +251,16 @@ public sealed class NPCAgent
 {
     public int Id { get; init; }
     public string Name { get; init; } = string.Empty;
-    public AgentRole Role { get; init; }
+    public AgentRole Role { get; set; }
     /// <summary>
     /// 细粒度中文社会职业身份（如“急诊科医生”“外卖骑手”“自媒体博主”“超市老板”）
     /// </summary>
-    public string Occupation { get; init; } = "市民";
+    public string Occupation { get; set; } = "市民";
 
     // 人口学属性：性别、真实年龄与体型（直接决定 3D 造型比例、对外界认知风格、移速、口粮代谢及抗灾/抗伤能力）
-    public NpcGender Gender { get; init; } = NpcGender.Male;
-    public int Age { get; init; } = 30;
-    public BodyBuild Build { get; init; } = BodyBuild.Average;
+    public NpcGender Gender { get; set; } = NpcGender.Male;
+    public int Age { get; set; } = 30;
+    public BodyBuild Build { get; set; } = BodyBuild.Average;
 
     public AgeGroup AgeGroup => Age < 18
         ? AgeGroup.Youth
@@ -692,6 +692,14 @@ public sealed class NPCAgent
     public int SurvivedGenerations { get; set; }
     public string VeteranBestToolHint { get; set; } = string.Empty;
     public List<string> VeteranLessons { get; } = new(4);
+
+    // 可选特定性格 POV 主角与局内/跨局火种传承（严禁提供无敌/瞬移/跳过门禁特权）
+    public bool IsPovProtagonist { get; set; }
+    public Narrative.ProtagonistArchetype PovArchetype { get; set; } = Narrative.ProtagonistArchetype.None;
+    public int TorchGeneration { get; set; }
+    public string TorchVoiceStyle { get; set; } = string.Empty;
+    public string TorchInheritedFromSummary { get; set; } = string.Empty;
+    public string TorchEmberMessage { get; set; } = string.Empty;
 
     // 完全自主行走路线规划 + 动态危机碎片线索掌握状态
     public AutonomousMovePlan? MovePlan { get; set; }

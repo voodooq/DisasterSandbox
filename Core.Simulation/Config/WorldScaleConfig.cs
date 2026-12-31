@@ -55,6 +55,10 @@ public sealed class WorldScaleConfig
     /// </summary>
     public SaboteurMode SaboteurMode { get; set; } = SaboteurMode.Off;
     /// <summary>
+    /// 可选特定性格 POV 主角原型（默认 None 群像，不破坏既有纯群像测试）
+    /// </summary>
+    public Narrative.ProtagonistArchetype PovArchetype { get; set; } = Narrative.ProtagonistArchetype.None;
+    /// <summary>
     /// P1 B 层空档表演开关（默认开启）：仅写 VisualOffset/VisualHeading/VisualPose，严禁修改逻辑坐标与世界状态；
     /// 科研基准局可设为 false 一键关闭。
     /// </summary>

@@ -34,6 +34,45 @@ public sealed class BroadcastHudController
 	private Label _lblFocusIntentChip = null!;
 	private Button _btnStayForReview = null!;
 
+	// 左上极简「火种主角档案卡」（含 4 格弧光进度 + 3 动态羁绊签）+ 2.5s 心境转折 Toast + 3.5s 传火横幅 + 4.5s 定妆卡 + 双轨特写字幕
+	private readonly VBoxContainer _feedVBox;
+	private readonly PanelContainer _torchCardPanel;
+	private readonly Label _lblTorchHeader;
+	private readonly Label _lblTorchMeta;
+	private readonly Label _lblTorchArcTrack;
+	private readonly Label _lblTorchBonds;
+	private readonly PanelContainer _arcToastPanel;
+	private readonly Label _lblArcToast;
+	private float _arcToastRemainSec;
+	private const float ArcToastDurationSec = 2.5f;
+	private readonly PanelContainer _torchRelayPanel;
+	private readonly Label _lblTorchRelayTitle;
+	private readonly Label _lblTorchRelaySub;
+	private readonly Label _lblTorchRelayBio;
+	private float _torchRelayRemainSec;
+	private const float TorchRelayBannerDurationSec = 3.5f;
+	private readonly PanelContainer _povOpeningPanel;
+	private readonly Label _lblPovOpeningTitle;
+	private readonly Label _lblPovOpeningSub;
+	private readonly Label _lblPovOpeningInherit;
+	private float _povOpeningRemainSec;
+	private const float PovOpeningDurationSec = 4.5f;
+	private readonly VBoxContainer _povDualSubAnchor;
+	private readonly Label _lblPovDualMono;
+	private readonly Label _lblPovDualSpeech;
+	private float _povDualSubRemainSec;
+	private bool _lastCompact720;
+	private bool _layoutInitialized;
+	private readonly HBoxContainer _scoreRow;
+	private readonly PanelContainer _flipPanel;
+	private readonly CenterContainer _onsetCenter;
+	private readonly CenterContainer _relayCenter;
+	private readonly CenterContainer _openingCenter;
+	private readonly Label _lblComplianceClockRef;
+	private readonly PanelContainer _dirPanel;
+	private readonly Control _leftTopAnchorRef;
+	private readonly Control _leftBottomRef;
+
 	// 顶部居中赛事记分牌（真实 6 格圆角 UI 发光进度灯 + 总体完成百分比！）
 	private readonly Label _lblDisaster;
 	private readonly Label _lblCountdown;
@@ -149,6 +188,7 @@ public sealed class BroadcastHudController
 		var scoreRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
 		scoreRow.AddThemeConstantOverride("separation", 12);
 		scoreVBox.AddChild(scoreRow);
+		_scoreRow = scoreRow;
 
 		_lblDisaster = MakeHudLabel("灾难推演中", 14, new Color(0.95f, 0.97f, 1.0f));
 		_lblDisaster.ClipText = false;
@@ -211,6 +251,7 @@ public sealed class BroadcastHudController
 			OffsetLeft = 14f, OffsetTop = 94f, OffsetRight = 660f, OffsetBottom = 300f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
+		_feedVBox = feedVBox;
 		feedVBox.AddThemeConstantOverride("separation", 6);
 		_root.AddChild(feedVBox);
 
@@ -235,10 +276,11 @@ public sealed class BroadcastHudController
 		var leftTopAnchor = new VBoxContainer
 		{
 			AnchorLeft = 0f, AnchorRight = 0f, AnchorTop = 0f,
-			OffsetLeft = 14f, OffsetRight = 560f, OffsetTop = 10f, OffsetBottom = 92f,
+			OffsetLeft = 14f, OffsetRight = 560f, OffsetTop = 10f, OffsetBottom = 220f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_leftTopSideGroup = leftTopAnchor;
+		_leftTopAnchorRef = leftTopAnchor;
 		leftTopAnchor.AddThemeConstantOverride("separation", 4);
 		_root.AddChild(leftTopAnchor);
 
@@ -248,6 +290,7 @@ public sealed class BroadcastHudController
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
+		_dirPanel = dirPanel;
 		dirPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.09f, 0.16f, 0.72f), new Color(0.26f, 0.80f, 1.0f, 0.48f), 8, 10, 5));
 		leftTopAnchor.AddChild(dirPanel);
 
@@ -330,6 +373,47 @@ public sealed class BroadcastHudController
 		};
 		toggleRow.AddChild(_btnStayForReview);
 
+		// 左上极简「火种主角卡」（仅 POV 模式激活时显现，紧凑两行不遮挡顶部记分牌与左下水印）
+		_torchCardPanel = new PanelContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(228f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_torchCardPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.14f, 0.08f, 0.03f, 0.80f), new Color(1.0f, 0.62f, 0.16f, 0.82f), 8, 10, 4));
+		leftTopAnchor.AddChild(_torchCardPanel);
+
+		var torchBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		torchBox.AddThemeConstantOverride("separation", 1);
+		_torchCardPanel.AddChild(torchBox);
+
+		_lblTorchHeader = MakeHudLabel("第1代火种", 11, new Color(1.0f, 0.80f, 0.34f));
+		torchBox.AddChild(_lblTorchHeader);
+
+		_lblTorchMeta = MakeHudLabel("血100% · 粮2.0天", 10, new Color(0.95f, 0.92f, 0.84f));
+		torchBox.AddChild(_lblTorchMeta);
+
+		_lblTorchArcTrack = MakeHudLabel("初临 ○—○ 触动 —○ 蜕变 —○ 终局", 10, new Color(1.0f, 0.84f, 0.42f));
+		torchBox.AddChild(_lblTorchArcTrack);
+
+		_lblTorchBonds = MakeHudLabel("", 10, new Color(0.76f, 0.90f, 1.0f));
+		_lblTorchBonds.Visible = false;
+		torchBox.AddChild(_lblTorchBonds);
+
+		// 心境转折 2.5s 轻量金边 Toast（紧贴档案卡下方，动态让位 Killfeed 绝不重叠）
+		_arcToastPanel = new PanelContainer
+		{
+			Visible = false,
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_arcToastPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.20f, 0.12f, 0.03f, 0.86f), new Color(1.0f, 0.80f, 0.28f, 0.92f), 7, 10, 4));
+		leftTopAnchor.AddChild(_arcToastPanel);
+
+		_lblArcToast = MakeHudLabel("", 11, new Color(1.0f, 0.90f, 0.56f));
+		_arcToastPanel.AddChild(_lblArcToast);
+
 		// 断流 15s 诚实系统重连提示条（仅当 API 静默 >= 15s 时显现，平时 100% 隐藏）
 		_lblOutageBanner = MakeHudLabel("", 11, new Color(1.0f, 0.84f, 0.46f));
 		_lblOutageBanner.Visible = false;
@@ -375,6 +459,7 @@ public sealed class BroadcastHudController
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_leftBottomSideGroup = leftBottom;
+		_leftBottomRef = leftBottom;
 		leftBottom.AddThemeConstantOverride("separation", 5);
 		_root.AddChild(leftBottom);
 
@@ -407,6 +492,7 @@ public sealed class BroadcastHudController
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
+		_flipPanel = flipPanel;
 		flipPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.70f), new Color(0.96f, 0.74f, 0.28f, 0.48f), 8, 10, 5));
 		leftBottom.AddChild(flipPanel);
 
@@ -434,6 +520,7 @@ public sealed class BroadcastHudController
 		_lblComplianceClock.OffsetBottom = -10f;
 		_lblComplianceClock.HorizontalAlignment = HorizontalAlignment.Left;
 		_lblComplianceClock.Text = $"{BroadcastStateBuilder.ComplianceDeclaration} · {DateTimeOffset.Now:HH:mm:ss}";
+		_lblComplianceClockRef = _lblComplianceClock;
 		_root.AddChild(_lblComplianceClock);
 
 		// ==================== 6. 屏幕正中线索突破 / 全城大捷文字特写（独立挂载 parentCanvas，F2 模式同样清晰可见！） ====================
@@ -481,6 +568,7 @@ public sealed class BroadcastHudController
 			OffsetTop = 86f, OffsetBottom = 158f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
+		_onsetCenter = onsetCenter;
 		parentCanvas.AddChild(onsetCenter);
 
 		_onsetBannerStyle = MakeGlassStyle(new Color(0.28f, 0.04f, 0.04f, 0.78f), new Color(1.0f, 0.76f, 0.28f, 0.90f), 12, 32, 10);
@@ -501,6 +589,289 @@ public sealed class BroadcastHudController
 		obBox.AddChild(_lblOnsetBannerTitle);
 		_lblOnsetBannerSub = MakeOutlinedSubtitleLabel(13, new Color(0.98f, 0.94f, 0.88f), outlineSize: 3);
 		obBox.AddChild(_lblOnsetBannerSub);
+
+		// ==================== 8. 死亡传火 3.5s 半透明金红横幅（位于告警带下方，永不重叠） ====================
+		var relayCenter = new CenterContainer
+		{
+			Name = "TorchRelayBanner",
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
+			OffsetTop = 166f, OffsetBottom = 252f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_relayCenter = relayCenter;
+		parentCanvas.AddChild(relayCenter);
+
+		_torchRelayPanel = new PanelContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(560f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_torchRelayPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.24f, 0.05f, 0.03f, 0.84f), new Color(1.0f, 0.64f, 0.18f, 0.94f), 12, 26, 9));
+		relayCenter.AddChild(_torchRelayPanel);
+
+		var relayBox = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+		relayBox.AddThemeConstantOverride("separation", 2);
+		_torchRelayPanel.AddChild(relayBox);
+
+		_lblTorchRelayTitle = MakeOutlinedSubtitleLabel(18, new Color(1.0f, 0.86f, 0.36f), outlineSize: 4);
+		relayBox.AddChild(_lblTorchRelayTitle);
+		_lblTorchRelaySub = MakeOutlinedSubtitleLabel(13, new Color(0.98f, 0.94f, 0.88f), outlineSize: 3);
+		relayBox.AddChild(_lblTorchRelaySub);
+		_lblTorchRelayBio = MakeOutlinedSubtitleLabel(11, new Color(1.0f, 0.82f, 0.66f), outlineSize: 2);
+		_lblTorchRelayBio.Visible = false;
+		relayBox.AddChild(_lblTorchRelayBio);
+
+		// ==================== 9. 开局 4.5s 主角定妆卡（中下部，避开顶栏/地标/水印） ====================
+		var openingCenter = new CenterContainer
+		{
+			Name = "PovOpeningCard",
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0.56f, AnchorBottom = 0.78f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_openingCenter = openingCenter;
+		parentCanvas.AddChild(openingCenter);
+
+		_povOpeningPanel = new PanelContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(560f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_povOpeningPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.08f, 0.06f, 0.04f, 0.84f), new Color(1.0f, 0.72f, 0.24f, 0.92f), 14, 30, 14));
+		openingCenter.AddChild(_povOpeningPanel);
+
+		var openBox = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+		openBox.AddThemeConstantOverride("separation", 4);
+		_povOpeningPanel.AddChild(openBox);
+
+		_lblPovOpeningTitle = MakeOutlinedSubtitleLabel(22, new Color(1.0f, 0.88f, 0.42f), outlineSize: 4);
+		openBox.AddChild(_lblPovOpeningTitle);
+		_lblPovOpeningSub = MakeOutlinedSubtitleLabel(14, new Color(0.96f, 0.96f, 0.94f), outlineSize: 3);
+		openBox.AddChild(_lblPovOpeningSub);
+		_lblPovOpeningInherit = MakeOutlinedSubtitleLabel(12, new Color(1.0f, 0.76f, 0.46f), outlineSize: 2);
+		_lblPovOpeningInherit.Visible = false;
+		openBox.AddChild(_lblPovOpeningInherit);
+
+		// ==================== 10. 主角专属「内心 OS × 开口发言」双轨特写字幕（按分辨率精准锁定中路净空区） ====================
+		_povDualSubAnchor = new VBoxContainer
+		{
+			Name = "PovDualSubtitle",
+			Visible = false,
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 1f, AnchorBottom = 1f,
+			OffsetLeft = 448f, OffsetRight = -408f, OffsetTop = -126f, OffsetBottom = -42f,
+			Alignment = BoxContainer.AlignmentMode.End,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_povDualSubAnchor.AddThemeConstantOverride("separation", 3);
+		_root.AddChild(_povDualSubAnchor);
+
+		_lblPovDualMono = MakeOutlinedSubtitleLabel(15, new Color(1.0f, 0.86f, 0.56f, 0.95f), outlineSize: 3);
+		_povDualSubAnchor.AddChild(_lblPovDualMono);
+		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(22, Colors.White, outlineSize: 5);
+		_povDualSubAnchor.AddChild(_lblPovDualSpeech);
+
+		ApplyResponsiveLayout(1920f);
+	}
+
+	/// <summary>
+	/// 720p（1280×720，<=1400 宽）与 1080p（1920×1080）双分辨率精确自适应，保证所有 HUD 组件严格 0 像素重叠
+	/// </summary>
+	private void ApplyResponsiveLayout(float viewportWidth)
+	{
+		bool compact = viewportWidth <= 1400f;
+		if (_layoutInitialized && compact == _lastCompact720) return;
+		_layoutInitialized = true;
+		_lastCompact720 = compact;
+
+		if (compact)
+		{
+			// 顶部居中记分牌紧凑收窄至 <= 550px（居中 X=365..915, Y=10..70）
+			_pkTugBar.CustomMinimumSize = new Vector2(320f, 6f);
+			_scoreRow.AddThemeConstantOverride("separation", 7);
+			_lblDisaster.AddThemeFontSizeOverride("font_size", 12);
+			_lblCountdown.AddThemeFontSizeOverride("font_size", 14);
+			_lblAlive.AddThemeFontSizeOverride("font_size", 11);
+			_lblClueLabel.AddThemeFontSizeOverride("font_size", 11);
+			_lblHelipad.AddThemeFontSizeOverride("font_size", 11);
+
+			// 左上火种档案卡（X=14..334, Y=10..206）与顶部记分牌留出 >= 31px 净空
+			_leftTopAnchorRef.OffsetLeft = 14f;
+			_leftTopAnchorRef.OffsetRight = 334f;
+			_leftTopAnchorRef.OffsetBottom = 206f;
+			_dirPanel.CustomMinimumSize = new Vector2(204f, 0f);
+			_torchCardPanel.CustomMinimumSize = new Vector2(220f, 0f);
+
+			// 左中 Killfeed（X=14..334），位于左上档案卡与左下口令卡（Y=468）之间
+			_feedVBox.OffsetLeft = 14f;
+			_feedVBox.OffsetRight = 334f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 216f : 92f;
+			_feedVBox.OffsetBottom = 420f;
+
+			// 左下口令卡与底部水印（X=14..304, Y=468..678 & Y=692..710）
+			_leftBottomRef.OffsetLeft = 14f;
+			_leftBottomRef.OffsetRight = 304f;
+			_leftBottomRef.OffsetTop = -252f;
+			_leftBottomRef.OffsetBottom = -42f;
+			_flipPanel.CustomMinimumSize = new Vector2(236f, 0f);
+			_lblComplianceClockRef.OffsetLeft = 14f;
+			_lblComplianceClockRef.OffsetRight = 304f;
+
+			// 双轨特写字幕锁定中路净空区（1280 宽下 X=324..1044，宽 720px，Y=588..678，0 重叠）
+			_povDualSubAnchor.OffsetLeft = 324f;
+			_povDualSubAnchor.OffsetRight = -236f;
+			_povDualSubAnchor.OffsetTop = -132f;
+			_povDualSubAnchor.OffsetBottom = -42f;
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 13);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 18);
+
+			// 中路横幅与开局定妆卡（X=348..1040，避开左上档案卡与 50 人右侧头像列）
+			_onsetCenter.OffsetLeft = 348f;
+			_onsetCenter.OffsetRight = -240f;
+			_onsetCenter.OffsetTop = 82f;
+			_onsetCenter.OffsetBottom = 152f;
+			_relayCenter.OffsetLeft = 348f;
+			_relayCenter.OffsetRight = -240f;
+			_relayCenter.OffsetTop = 160f;
+			_relayCenter.OffsetBottom = 248f;
+			_openingCenter.OffsetLeft = 348f;
+			_openingCenter.OffsetRight = -240f;
+			_torchRelayPanel.CustomMinimumSize = new Vector2(460f, 0f);
+			_povOpeningPanel.CustomMinimumSize = new Vector2(480f, 0f);
+		}
+		else
+		{
+			_pkTugBar.CustomMinimumSize = new Vector2(460f, 6f);
+			_scoreRow.AddThemeConstantOverride("separation", 12);
+			_lblDisaster.AddThemeFontSizeOverride("font_size", 14);
+			_lblCountdown.AddThemeFontSizeOverride("font_size", 17);
+			_lblAlive.AddThemeFontSizeOverride("font_size", 13);
+			_lblClueLabel.AddThemeFontSizeOverride("font_size", 13);
+			_lblHelipad.AddThemeFontSizeOverride("font_size", 13);
+
+			_leftTopAnchorRef.OffsetLeft = 14f;
+			_leftTopAnchorRef.OffsetRight = 420f;
+			_leftTopAnchorRef.OffsetBottom = 220f;
+			_dirPanel.CustomMinimumSize = new Vector2(216f, 0f);
+			_torchCardPanel.CustomMinimumSize = new Vector2(248f, 0f);
+
+			_feedVBox.OffsetLeft = 14f;
+			_feedVBox.OffsetRight = 560f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 228f : 94f;
+			_feedVBox.OffsetBottom = 430f;
+
+			_leftBottomRef.OffsetLeft = 18f;
+			_leftBottomRef.OffsetRight = 420f;
+			_leftBottomRef.OffsetTop = -258f;
+			_leftBottomRef.OffsetBottom = -42f;
+			_flipPanel.CustomMinimumSize = new Vector2(260f, 0f);
+			_lblComplianceClockRef.OffsetLeft = 18f;
+			_lblComplianceClockRef.OffsetRight = 420f;
+
+			// 1920 宽下 X=448..1512（宽 1064px，Y=954..1038），零碰擦
+			_povDualSubAnchor.OffsetLeft = 448f;
+			_povDualSubAnchor.OffsetRight = -408f;
+			_povDualSubAnchor.OffsetTop = -126f;
+			_povDualSubAnchor.OffsetBottom = -42f;
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 15);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 22);
+
+			_onsetCenter.OffsetLeft = 460f;
+			_onsetCenter.OffsetRight = -420f;
+			_onsetCenter.OffsetTop = 86f;
+			_onsetCenter.OffsetBottom = 158f;
+			_relayCenter.OffsetLeft = 460f;
+			_relayCenter.OffsetRight = -420f;
+			_relayCenter.OffsetTop = 166f;
+			_relayCenter.OffsetBottom = 252f;
+			_openingCenter.OffsetLeft = 460f;
+			_openingCenter.OffsetRight = -420f;
+			_torchRelayPanel.CustomMinimumSize = new Vector2(560f, 0f);
+			_povOpeningPanel.CustomMinimumSize = new Vector2(560f, 0f);
+		}
+	}
+
+	public void UpdateTorchProtagonistCard(
+		bool visible,
+		int generation,
+		string archetypeTag,
+		string name,
+		float healthRatio,
+		float foodDays,
+		string intentTag,
+		string inheritedFrom,
+		Core.Simulation.Narrative.ArcStage stage = Core.Simulation.Narrative.ArcStage.Arrival,
+		string bondsSummary = "")
+	{
+		_torchCardPanel.Visible = visible;
+		// 动态下移左中 Killfeed，彻底杜绝与档案卡/Toast 发生重叠（任何分辨率 0 像素重合）
+		_feedVBox.OffsetTop = visible ? (_lastCompact720 ? 216f : 228f) : (_lastCompact720 ? 92f : 94f);
+		if (!visible) return;
+		string safeIntent = string.IsNullOrWhiteSpace(intentTag) ? string.Empty : $" [{intentTag}]";
+		_lblTorchHeader.Text = CleanUnsupportedGlyphs($"第{Math.Max(1, generation)}代·{archetypeTag} {name}{safeIntent}");
+		string inheritSuffix = string.IsNullOrWhiteSpace(inheritedFrom) ? string.Empty : $" · 承自:{inheritedFrom}";
+		_lblTorchMeta.Text = CleanUnsupportedGlyphs($"血{Math.Clamp(healthRatio, 0f, 1f) * 100f:F0}% · 粮{MathF.Max(0f, foodDays):F1}天{inheritSuffix}");
+
+		string s0 = stage >= Core.Simulation.Narrative.ArcStage.Arrival ? "●" : "○";
+		string s1 = stage >= Core.Simulation.Narrative.ArcStage.Catalyst ? "●" : "○";
+		string s2 = stage >= Core.Simulation.Narrative.ArcStage.TurningPoint ? "●" : "○";
+		string s3 = stage >= Core.Simulation.Narrative.ArcStage.Climax ? "●" : "○";
+		_lblTorchArcTrack.Text = $"初临{s0}—{s1}触动—{s2}蜕变—{s3}终局";
+
+		bool hasBonds = !string.IsNullOrWhiteSpace(bondsSummary);
+		_lblTorchBonds.Visible = hasBonds;
+		if (hasBonds) _lblTorchBonds.Text = CleanUnsupportedGlyphs(bondsSummary);
+	}
+
+	public void ShowPovOpeningCard(int generation, string name, string archetypeName, string traitTag, string initialGoal, string inheritedFrom)
+	{
+		_povOpeningRemainSec = PovOpeningDurationSec;
+		_lblPovOpeningTitle.Text = CleanUnsupportedGlyphs($"本局灵魂宿主：{name}（{archetypeName}） · 第{Math.Max(1, generation)}代火种");
+		_lblPovOpeningSub.Text = CleanUnsupportedGlyphs($"性格标签：{traitTag} ｜ 初始倾向：{initialGoal}");
+		bool hasInherit = !string.IsNullOrWhiteSpace(inheritedFrom);
+		_lblPovOpeningInherit.Visible = hasInherit;
+		if (hasInherit) _lblPovOpeningInherit.Text = CleanUnsupportedGlyphs($"承自：{inheritedFrom} 的火种遗念");
+		_povOpeningPanel.Modulate = Colors.White;
+		_povOpeningPanel.Visible = true;
+	}
+
+	public void ShowPovArcToast(string title, string summary, string deltaText)
+	{
+		_arcToastRemainSec = ArcToastDurationSec;
+		string dSuffix = string.IsNullOrWhiteSpace(deltaText) ? string.Empty : $"，{deltaText}";
+		_lblArcToast.Text = CleanUnsupportedGlyphs($"{title}：{summary}{dSuffix}");
+		_arcToastPanel.Modulate = Colors.White;
+		_arcToastPanel.Visible = true;
+	}
+
+	public void UpdatePovDualSubtitle(bool visible, string monologue, string speech)
+	{
+		if (!visible || (string.IsNullOrWhiteSpace(monologue) && string.IsNullOrWhiteSpace(speech)))
+		{
+			_povDualSubRemainSec = 0f;
+			_povDualSubAnchor.Visible = false;
+			return;
+		}
+		_povDualSubRemainSec = 4.6f;
+		_lblPovDualMono.Visible = !string.IsNullOrWhiteSpace(monologue);
+		_lblPovDualMono.Text = CleanUnsupportedGlyphs($"[内心] {monologue}");
+		_lblPovDualSpeech.Visible = !string.IsNullOrWhiteSpace(speech);
+		_lblPovDualSpeech.Text = CleanUnsupportedGlyphs($"[开口] {speech}");
+		_povDualSubAnchor.Modulate = Colors.White;
+		_povDualSubAnchor.Visible = true;
+	}
+
+	public void ShowTorchRelayBanner(int fromGen, string fromName, int toGen, string toName, string emberMessage, string arcTitle = "", string bioSummary = "")
+	{
+		_torchRelayRemainSec = TorchRelayBannerDurationSec;
+		string titleSuffix = string.IsNullOrWhiteSpace(arcTitle) ? string.Empty : $"【{arcTitle}】";
+		_lblTorchRelayTitle.Text = CleanUnsupportedGlyphs($"火种相传 · 第{fromGen}代 [{fromName}]{titleSuffix} 倒下 → 第{toGen}代 [{toName}] 接棒");
+		_lblTorchRelaySub.Text = string.IsNullOrWhiteSpace(emberMessage) ? "薪火未灭，接棒前行" : CleanUnsupportedGlyphs($"「{emberMessage}」");
+		bool hasBio = !string.IsNullOrWhiteSpace(bioSummary);
+		_lblTorchRelayBio.Visible = hasBio;
+		if (hasBio) _lblTorchRelayBio.Text = CleanUnsupportedGlyphs(bioSummary);
+		_torchRelayPanel.Modulate = Colors.White;
+		_torchRelayPanel.Visible = true;
 	}
 
 	public void ShowOnsetBanner(Core.Simulation.Disasters.DisasterOnsetPlan plan)
@@ -568,6 +939,16 @@ public sealed class BroadcastHudController
 		_onsetBannerRemainSec = 0f;
 		_onsetBannerPanel.Visible = false;
 		_witnessSubtitleRemainSec = 0f;
+		_torchRelayRemainSec = 0f;
+		_torchRelayPanel.Visible = false;
+		_torchCardPanel.Visible = false;
+		_arcToastRemainSec = 0f;
+		_arcToastPanel.Visible = false;
+		_povOpeningRemainSec = 0f;
+		_povOpeningPanel.Visible = false;
+		_povDualSubRemainSec = 0f;
+		_povDualSubAnchor.Visible = false;
+		_feedVBox.OffsetTop = 94f;
 		_sideCardAlpha = 1.0f;
 		if (_leftTopSideGroup != null) _leftTopSideGroup.Modulate = Colors.White;
 		if (_leftBottomSideGroup != null) _leftBottomSideGroup.Modulate = Colors.White;
@@ -752,6 +1133,58 @@ public sealed class BroadcastHudController
 			_milestoneCenter.Visible = false;
 	}
 
+	public void TickTorchRelayBanner(float dtSec)
+	{
+		float d = MathF.Max(0f, dtSec);
+		if (_torchRelayRemainSec > 0f)
+		{
+			_torchRelayRemainSec = MathF.Max(0f, _torchRelayRemainSec - d);
+			float alpha = _torchRelayRemainSec < 0.7f ? Mathf.Clamp(_torchRelayRemainSec / 0.7f, 0f, 1f) : 1f;
+			_torchRelayPanel.Modulate = new Color(1f, 1f, 1f, alpha);
+			_torchRelayPanel.Visible = _torchRelayRemainSec > 0.01f;
+		}
+		else if (_torchRelayPanel.Visible)
+		{
+			_torchRelayPanel.Visible = false;
+		}
+
+		if (_arcToastRemainSec > 0f)
+		{
+			_arcToastRemainSec = MathF.Max(0f, _arcToastRemainSec - d);
+			float alpha = _arcToastRemainSec < 0.55f ? Mathf.Clamp(_arcToastRemainSec / 0.55f, 0f, 1f) : 1f;
+			_arcToastPanel.Modulate = new Color(1f, 1f, 1f, alpha);
+			_arcToastPanel.Visible = _arcToastRemainSec > 0.01f;
+		}
+		else if (_arcToastPanel.Visible)
+		{
+			_arcToastPanel.Visible = false;
+		}
+
+		if (_povOpeningRemainSec > 0f)
+		{
+			_povOpeningRemainSec = MathF.Max(0f, _povOpeningRemainSec - d);
+			float alpha = _povOpeningRemainSec < 0.75f ? Mathf.Clamp(_povOpeningRemainSec / 0.75f, 0f, 1f) : 1f;
+			_povOpeningPanel.Modulate = new Color(1f, 1f, 1f, alpha);
+			_povOpeningPanel.Visible = _povOpeningRemainSec > 0.01f;
+		}
+		else if (_povOpeningPanel.Visible)
+		{
+			_povOpeningPanel.Visible = false;
+		}
+
+		if (_povDualSubRemainSec > 0f)
+		{
+			_povDualSubRemainSec = MathF.Max(0f, _povDualSubRemainSec - d);
+			float alpha = _povDualSubRemainSec < 0.75f ? Mathf.Clamp(_povDualSubRemainSec / 0.75f, 0f, 1f) : 1f;
+			_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, alpha);
+			_povDualSubAnchor.Visible = _povDualSubRemainSec > 0.01f;
+		}
+		else if (_povDualSubAnchor.Visible)
+		{
+			_povDualSubAnchor.Visible = false;
+		}
+	}
+
 	public void PushNpcSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText)
 	{
 		_avatarStrip.PushSpeechBubble(npcId, npcName, occupation, isKol, speechText);
@@ -793,6 +1226,9 @@ public sealed class BroadcastHudController
 
 	public void Tick(float dtSec, BroadcastHudSnapshot snapshot, DirectorShotCommand? shot, float shotProgress, string focusTitle, string focusMeta, SubtitleEntry? subtitle, float manualYieldRemainSec = 0f, Core.Simulation.Live.LivePkHudSnapshot? liveSnap = null)
 	{
+		float vpW = _root.GetViewportRect().Size.X;
+		if (vpW > 100f) ApplyResponsiveLayout(vpW);
+
 		// 1. 更新 8s 翻面定时器（无内奸局由 snapshot.ShowMysteryTab 自动锁定只展示互动页签）
 		_flipTimerSec += dtSec;
 		if (_flipTimerSec >= 8.0f)
@@ -895,6 +1331,16 @@ public sealed class BroadcastHudController
 				line2 = string.Join(" · ", l2);
 			}
 		}
+		else if (liveSnap != null && liveSnap.DestinyGuessActive)
+		{
+			int dTotal = liveSnap.DestinyAliveVotes + liveSnap.DestinyRelayVotes;
+			int alivePct = dTotal > 0 ? (int)MathF.Round(liveSnap.DestinyAliveVotes * 100f / dTotal) : 50;
+			int relayPct = 100 - alivePct;
+			string lockTag = liveSnap.DestinyLocked ? " [已封盘]" : "";
+			line1 = $"宿命竞猜 #活 {alivePct}% vs #传火 {relayPct}%{lockTag}";
+			if (!string.IsNullOrWhiteSpace(liveSnap.DestinyWinnerLabel))
+				line2 = liveSnap.DestinyWinnerLabel;
+		}
 		else if (liveSnap != null && (liveSnap.TugBlueVotes + liveSnap.TugRedVotes) > 0)
 		{
 			line1 = $"拔河 蓝{liveSnap.TugBlueVotes} : 红{liveSnap.TugRedVotes}（{MathF.Ceiling(liveSnap.TugRemainSec):0}s结算）";
@@ -964,10 +1410,11 @@ public sealed class BroadcastHudController
 			slot.Panel.Visible = show;
 			if (!show) continue;
 			slot.Label.Text = slot.Text;
-			// 短消息紧凑单行；长消息（>28字）固定最大宽度自动换行，避免截断或被 ShrinkBegin 挤成竖条
-			bool wrapLong = slot.Text.Length > 28;
+			// 短消息紧凑单行；长消息按分辨率宽度自动换行，避免截断或越界碰撞顶栏/右栏
+			int wrapLen = _lastCompact720 ? 18 : 28;
+			bool wrapLong = slot.Text.Length > wrapLen;
 			slot.Label.AutowrapMode = wrapLong ? TextServer.AutowrapMode.WordSmart : TextServer.AutowrapMode.Off;
-			slot.Label.CustomMinimumSize = wrapLong ? new Vector2(560f, 0f) : Vector2.Zero;
+			slot.Label.CustomMinimumSize = wrapLong ? new Vector2(_lastCompact720 ? 290f : 440f, 0f) : Vector2.Zero;
 			float alpha = slot.RemainingSec < 0.8f ? Mathf.Clamp(slot.RemainingSec / 0.8f, 0f, 1f) : 1f;
 			slot.Panel.Modulate = new Color(1f, 1f, 1f, alpha);
 			if (slot.Panel.GetThemeStylebox("panel") is StyleBoxFlat sb)

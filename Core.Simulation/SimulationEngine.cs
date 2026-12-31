@@ -58,6 +58,42 @@ public sealed class SimulationEngine
     /// </summary>
     public DisasterArchiveLibrary? ArchiveLibrary { get; set; }
     /// <summary>
+    /// 跨局火种血脉持久化仓库（TorchLineageBank.json）与局内 POV/传火管理器
+    /// </summary>
+    public Narrative.TorchLineageBank? TorchBank { get; set; }
+    public Narrative.TorchLineageManager Torch { get; } = new();
+    public event Action<Narrative.TorchRelayRecord>? OnTorchRelayed;
+    public event Action<Narrative.ArcBeat, int>? OnPovArcBeatTriggered;
+
+    /// <summary>
+    /// 仅当事件当事者为现役 POV 主角时驱动成长弧光与动态羁绊追踪（零作弊、零干扰其他 NPC）
+    /// </summary>
+    private void NotifyPovArcEvent(
+        int actorNpcId,
+        Narrative.ArcEventKind kind,
+        string summary,
+        int peerNpcId = -1,
+        string peerName = "",
+        Narrative.PovBondKind? bondKind = null,
+        int bondWeight = 1)
+    {
+        if (!Torch.IsActive || actorNpcId != Torch.CurrentBearerNpcId) return;
+        if (actorNpcId < 0 || actorNpcId >= Agents.Count) return;
+        var actor = Agents[actorNpcId];
+        bool shouldEmit = Torch.Arc.RecordEvent(kind, ElapsedSimHours, summary, out var beat);
+        if (bondKind.HasValue && peerNpcId >= 0 && peerNpcId != actorNpcId && !string.IsNullOrWhiteSpace(peerName))
+        {
+            int evtId = beat.EventId > 0 ? beat.EventId : Torch.Arc.AllocateExternalEventId();
+            Torch.Bonds.RecordInteraction(bondKind.Value, peerNpcId, peerName, bondWeight, evtId);
+        }
+        if (shouldEmit && beat.EventId > 0)
+        {
+            TelemetryLogger?.LogPovArcBeat(ElapsedSimHours, RemainingCountdownHours, actor.Id, actor.Name, Torch.Arc, beat);
+            OnPovArcBeatTriggered?.Invoke(beat, actor.Id);
+        }
+    }
+
+    /// <summary>
     /// 世界内跨世代物理遗物仓库（CivilizationRelicBank.json）：城市资料馆仅读取其中 IsCatalogedInArchive == true 的真实传世记录
     /// </summary>
     public CivilizationRelicBank? RelicBank { get; set; }
@@ -307,6 +343,10 @@ public sealed class SimulationEngine
 
         // 第二期「暗流」隐藏破坏者：仅在显式开启时按模式秘密抽取 1~2 名成年市民并分配动机（零广播、零泄露）
         SeedHiddenSaboteurs();
+
+        // 若配置了 POV 主角原型，先初始化默认局内火种主角（挂载外置 TorchBank 后可调 InitializePovTorch 承接跨局代数）
+        if (config.PovArchetype != Narrative.ProtagonistArchetype.None)
+            Torch.InitializeForRun(this, config.PovArchetype, TorchBank);
 
         string lineageNote = StartingVeteranCount > 0
             ? $"第{GenerationNumber}轮({StartingVeteranCount}老兵+{StartingNewcomerCount}新人)"
@@ -968,6 +1008,8 @@ public sealed class SimulationEngine
             CrisisPlan.AttemptHistory.RemoveAt(CrisisPlan.AttemptHistory.Count - 1);
 
         actor.PushMemory(ElapsedSimHours, $"[化解尝试] {approach} → {record.Feedback}", (completedNow || startedDeploymentNow) ? 0.96f : 0.80f);
+        if (delta > 0 || completedNow || startedDeploymentNow)
+            NotifyPovArcEvent(actor.Id, Narrative.ArcEventKind.AdvanceCrisis, completedNow ? $"攻克步骤{step.StepIndex}" : $"推进步骤{step.StepIndex}+{delta}%");
 
         float evalCountdownDelta = evalCountdownBefore - RemainingCountdownHours;
         TelemetryLogger?.LogCrisisEval(
@@ -1268,6 +1310,7 @@ public sealed class SimulationEngine
         inventor.EquippedTool = tool;
         inventor.ToolsCraftedCount++;
         Kols.RecordInvention(tool);
+        NotifyPovArcEvent(inventor.Id, Narrative.ArcEventKind.CraftTool, $"造出{tool.Name}");
 
         string descTail = string.IsNullOrWhiteSpace(tool.Description) ? "" : $"（{tool.Description}）";
         inventor.PushMemory(ElapsedSimHours, $"自发造出【{tool.Name}】[{tool.GetPrimaryEffectTag()}]{descTail}", 0.90f);
@@ -1881,6 +1924,19 @@ public sealed class SimulationEngine
         }
 
         StepAfflictionsAndAccidents(dtSec);
+        if (Torch.IsActive && Torch.CurrentBearerNpcId >= 0 && Torch.CurrentBearerNpcId < Agents.Count)
+        {
+            var bearer = Agents[Torch.CurrentBearerNpcId];
+            if (bearer.IsAlive)
+            {
+                if (bearer.Health < 0.35f)
+                    Torch.Arc.ReachedLowHealth = true;
+                else if (Torch.Arc.ReachedLowHealth && bearer.Health >= 0.50f)
+                    NotifyPovArcEvent(bearer.Id, Narrative.ArcEventKind.SurviveSevereInjury, "重伤鬼门关生还");
+                if (bearer.IsKol && !Torch.Arc.Beats.Any(b => b.Kind == Narrative.ArcEventKind.BecomeKol))
+                    NotifyPovArcEvent(bearer.Id, Narrative.ArcEventKind.BecomeKol, "扛旗成为阵营领袖");
+            }
+        }
         StepRelicExposureAndDiscovery(dtSec);
         StepFaceToFaceExchanges(dtSec);
         StepLootConflicts(dtSec);
@@ -4861,6 +4917,8 @@ public sealed class SimulationEngine
 
                         a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
                         b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
+                        NotifyPovArcEvent(a.Id, Narrative.ArcEventKind.ExchangeClue, $"与{b.Name}换线索", b.Id, b.Name, Narrative.PovBondKind.Partner, 2);
+                        NotifyPovArcEvent(b.Id, Narrative.ArcEventKind.ExchangeClue, $"获{a.Name}共享线索", a.Id, a.Name, Narrative.PovBondKind.Partner, 2);
                         // 线索交换依然 100% 真实生效，但对底部广场播报做防刷屏节流，避免刷爆广场挤走 AI 真人对话与推举
                         if (_clueFeedBroadcastCount < 6 || ElapsedSimHours - _lastClueFeedSimHour >= 2.5f)
                         {
@@ -5215,6 +5273,8 @@ public sealed class SimulationEngine
 
         helper.PushMemory(ElapsedSimHours, $"在保住自身前提下对 {recipient.Occupation}{recipient.Name} {actionDesc}", 0.88f);
         recipient.PushMemory(ElapsedSimHours, $"[救命之恩] 危难之际获 {helper.Occupation}{helper.Name} {actionDesc}，铭记于心！", 0.95f);
+        NotifyPovArcEvent(helper.Id, Narrative.ArcEventKind.HelpOther, $"出手施救{recipient.Name}", recipient.Id, recipient.Name, Narrative.PovBondKind.Partner, 2);
+        NotifyPovArcEvent(recipient.Id, Narrative.ArcEventKind.BeHelped, $"获{helper.Name}出手搭救", helper.Id, helper.Name, Narrative.PovBondKind.Benefactor, 3);
 
         if (MutualAidSavesThisRun <= 10)
             RecordTimelineStep("互助施救", $"{helper.Occupation}{helper.Name}对{recipient.Occupation}{recipient.Name}{actionDesc}");
@@ -5969,6 +6029,14 @@ public sealed class SimulationEngine
         return true;
     }
 
+    /// <summary>
+    /// 挂载外部 TorchLineageBank 后重新对齐本局 POV 主角与跨局代数（开局 0.0s 前调用）
+    /// </summary>
+    public void InitializePovTorch()
+    {
+        Torch.InitializeForRun(this, Config.PovArchetype, TorchBank);
+    }
+
     private void TryFinalizeArchive()
     {
         if (LastArchiveOutcome != null || LastGenerationMetric != null || LastRelicSettlement != null) return;
@@ -5984,6 +6052,11 @@ public sealed class SimulationEngine
                 Agents,
                 CurrentRunCreatedRelics,
                 Config.Seed);
+        if (TorchBank != null && Torch.RequestedArchetype != Narrative.ProtagonistArchetype.None)
+        {
+            bool hasSurvivingRelic = CurrentRunCreatedRelics.Count > 0 || ActiveWorldRelics.Any(r => r.IsCatalogedInArchive);
+            Torch.SettleCompletedRun(this, TorchBank, hasSurvivingRelic);
+        }
     }
 
     /// <summary>
@@ -6020,6 +6093,18 @@ public sealed class SimulationEngine
                         "skull_danger",
                         $"☠️ 遇难：{a.Occupation}{a.Name}{factionTag} 在{loc}因【{causeLabel}】身亡！",
                         a.Id, a.X, a.Z);
+                }
+
+                // 局内火种传承：现役 POV 主角阵亡立即触发物理就近移交并落盘 JSONL 黑匣子
+                if (Torch.TryHandleAgentDeath(this, a, out var relay) && relay != null)
+                {
+                    TelemetryLogger?.LogTorchRelay(ElapsedSimHours, RemainingCountdownHours, relay);
+                    PushWorldFeedEvent(
+                        WorldFeedKind.Milestone,
+                        "salute_rally",
+                        $"🔥 火种相传：第{relay.FromGeneration}代 {relay.FromNpcName}（{relay.DeathCauseLabel}）→ 第{relay.ToGeneration}代 {relay.ToNpcName}（{relay.RelayReason}，继承{relay.InheritedClueCount}条线索）",
+                        relay.ToNpcId, relay.ToX, relay.ToZ);
+                    OnTorchRelayed?.Invoke(relay);
                 }
             }
         }
@@ -6087,6 +6172,8 @@ public sealed class SimulationEngine
                     victim.Health = MathF.Max(0.10f, victim.Health - victim.ScaleIncomingDamage(0.08f));
                     looter.PushMemory(ElapsedSimHours, $"趁乱从 {victim.Occupation}{victim.Name} 手中强抢了 {stolen:F1} 天口粮！", 0.86f);
                     victim.PushMemory(ElapsedSimHours, $"遭 {looter.Occupation}{looter.Name} 趁乱暴力抢走 {stolen:F1} 天口粮！", 0.90f);
+                    NotifyPovArcEvent(looter.Id, Narrative.ArcEventKind.LootFood, $"强抢{victim.Name}口粮", victim.Id, victim.Name, Narrative.PovBondKind.Rival, 2);
+                    NotifyPovArcEvent(victim.Id, Narrative.ArcEventKind.BeLooted, $"遭{looter.Name}抢走口粮", looter.Id, looter.Name, Narrative.PovBondKind.Rival, 3);
                     if (_rng.NextDouble() < 0.45 && !victim.IsBleeding)
                         InflictBleeding(victim, 0.45f, $"遭 {looter.Name} 暴力抢粮推搡割伤");
                     PushWorldFeedEvent(
@@ -6470,6 +6557,8 @@ public sealed class SimulationEngine
             bool clearSight = d2 <= 10f * 10f || actor.SabotageActionsWitnessed >= 1 || order.Kind == SabotageKind.SabotageHelipad;
             string note = clearSight ? $"[异常目击] {clearWitnessAct}" : $"[模糊目击] {vagueWitnessAct}";
             w.PushMemory(ElapsedSimHours, note, clearSight ? 0.95f : 0.84f);
+            if (clearSight)
+                NotifyPovArcEvent(w.Id, Narrative.ArcEventKind.WitnessSabotage, $"目击{actor.Name}破坏", actor.Id, actor.Name, Narrative.PovBondKind.Rival, 3);
         }
 
         bool witnessed = witnessCount > 0;
@@ -6550,6 +6639,7 @@ public sealed class SimulationEngine
         string accuseMsg = $"⚠️ 公开质询：{accuser.Occupation}{accuser.Name}{(voteWeight >= 2 ? "[KOL·2票]" : "")} 质疑 {target.Occupation}{target.Name}：「{cleanReason}」（累计 {totalVotes}/{SaboteurHelper.ExpulsionVoteThreshold} 票）";
         PushWorldFeedEvent(WorldFeedKind.Conflict, "angry_fight", accuseMsg, accuser.Id, target.X, target.Z);
         target.PushMemory(ElapsedSimHours, $"[遭公开质询] {accuser.Occupation}{accuser.Name} 质疑我：「{cleanReason}」（{totalVotes}票）", 0.94f);
+        NotifyPovArcEvent(target.Id, Narrative.ArcEventKind.BeAccused, $"遭{accuser.Name}公开质疑", accuser.Id, accuser.Name, Narrative.PovBondKind.Rival, 2);
 
         AccusationHistory.Add(new AccusationRecord(
             ElapsedSimHours,
@@ -6575,6 +6665,8 @@ public sealed class SimulationEngine
     private void ExecuteCommunityExpulsion(NPCAgent target, NPCAgent leadAccuser, int totalVotes)
     {
         target.IsExposedOrExpelled = true;
+        if (!target.IsSaboteur)
+            NotifyPovArcEvent(target.Id, Narrative.ArcEventKind.ExpelledWrongly, $"遭{leadAccuser.Name}误判逐出", leadAccuser.Id, leadAccuser.Name, Narrative.PovBondKind.Rival, 4);
 
         // 1. 逐出 KOL 阵营；若本人是 KOL 则强制卸任解散阵营
         if (target.IsKol)

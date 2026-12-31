@@ -10,7 +10,8 @@ public enum DirectorShotKind : byte
     NpcCloseup = 3,     // 高光事件/破坏/质询/发言特写（95m~105m，默认 100m）
     KaijuFocus = 4,     // 怪兽专属镜头（165m~190m，26° FOV 下 50m 巨兽占屏 57%~66%）
     OnsetCinematic = 5, // 全灾种统一登场/满破拦截强锁运镜（S 级优先级）
-    HeliTakeoff = 6     // 直升机起飞离场追踪镜头（城市上空从近到远宏景拉升）
+    HeliTakeoff = 6,    // 直升机起飞离场追踪镜头（城市上空从近到远宏景拉升）
+    TorchRelay = 7      // 薪火移交专属镜头（1.2s 定格前任阵亡点 + 2.3s 推向新继承者）
 }
 
 public enum ViewerCameraVoteTopic : byte
@@ -61,6 +62,17 @@ public sealed class AutoDirector
     private float _shotElapsedSec;
     private float _shotPlannedHoldSec = 12f;
     private DirectorShotCommand? _currentShot;
+    private float _relayDeathX;
+    private float _relayDeathZ;
+    private int _relayHeirNpcId = -1;
+
+    /// <summary>
+    /// POV 主角跟拍锁定模式（开启 POV 时默认开启，可按 F4 或 UI 随时切换为自由导播）
+    /// </summary>
+    public bool PovFollowMode { get; set; }
+    public float TorchRelayElapsedSec => _currentShot?.Kind == DirectorShotKind.TorchRelay ? _shotElapsedSec : 0f;
+    public (float X, float Z) TorchRelayDeathPoint => (_relayDeathX, _relayDeathZ);
+    public int TorchRelayHeirNpcId => _relayHeirNpcId;
 
     public DirectorShotCommand? CurrentShot => _currentShot;
     public bool IsYieldedToManual => _clockSec < _manualYieldUntilSec;
@@ -80,6 +92,7 @@ public sealed class AutoDirector
         _lastOverviewSec = -20f;
         _lastHelipadFocusSec = -99f;
         _pendingPostOnsetNpcFocus = false;
+        _relayHeirNpcId = -1;
         _shotElapsedSec = 0f;
         _shotPlannedHoldSec = 12f;
         _currentShot = null;
@@ -183,6 +196,38 @@ public sealed class AutoDirector
     }
 
     /// <summary>
+    /// 触发 3.5s 专属「薪火移交」镜头：前 1.2s 定格前任阵亡点，后 2.3s 平滑推进至新继承者
+    /// </summary>
+    public bool TriggerTorchRelayShot(float prevX, float prevZ, int heirNpcId, float heirX, float heirZ)
+    {
+        _relayDeathX = prevX;
+        _relayDeathZ = prevZ;
+        _relayHeirNpcId = heirNpcId;
+        var cmd = new DirectorShotCommand(
+            DirectorShotKind.TorchRelay,
+            heirNpcId,
+            heirX,
+            heirZ,
+            ZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitStartZoomMeters + 16f,
+            PitchRad: 0.62f,
+            HoldDurationSec: 3.5f,
+            ReasonLabel: "薪火移交",
+            OrbitSpeedRadPerSec: 0f,
+            EndZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+            EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+        ApplyShot(cmd);
+        return true;
+    }
+
+    public bool TogglePovFollowMode()
+    {
+        PovFollowMode = !PovFollowMode;
+        if (PovFollowMode)
+            _shotElapsedSec = MathF.Max(_shotElapsedSec, _shotPlannedHoldSec);
+        return PovFollowMode;
+    }
+
+    /// <summary>
     /// 响应直升机满员/启航起飞（S 级强锁 9.5s 跟踪飞越城市上空并由近及远拉升广角）
     /// </summary>
     public bool TriggerHeliTakeoffShot(float padX, float padZ)
@@ -272,6 +317,30 @@ public sealed class AutoDirector
         {
             _pendingPostOnsetNpcFocus = false;
             _lastOverviewSec = _clockSec; // 刚看过全局广角，重置 60s 全景间隔防连播两次全景
+        }
+
+        // 1.8 POV 主角锁定跟拍：平时平滑锚定当前现役火种主角（灾难登场/怪兽高能/直升机/传火演出期间自动让权，结束立刻回归）
+        if (PovFollowMode && engine.Torch.IsActive && engine.Torch.CurrentBearerNpcId >= 0 && engine.Torch.CurrentBearerNpcId < engine.Agents.Count)
+        {
+            var pov = engine.Agents[engine.Torch.CurrentBearerNpcId];
+            if (pov.IsAlive && !pov.HasEscapedRegion)
+            {
+                var povShot = new DirectorShotCommand(
+                    DirectorShotKind.NpcCloseup,
+                    pov.Id,
+                    pov.X,
+                    pov.Z,
+                    MiniatureBattlefieldConfig.SoloPortraitStartZoomMeters + 8f,
+                    MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+                    HoldDurationSec: 12.0f,
+                    ReasonLabel: $"🔥 第{pov.TorchGeneration}代火种",
+                    OrbitSpeedRadPerSec: 0f,
+                    EndZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters + 4f,
+                    EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+                ApplyShot(povShot);
+                newShot = povShot;
+                return true;
+            }
         }
 
         // 2. 每隔 60s 插入 1 次 26° 长焦全景呼吸镜（305m~338m 俯瞰全城火海/雪原与车流）

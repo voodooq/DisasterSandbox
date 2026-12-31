@@ -51,6 +51,7 @@ public sealed partial class NpcAvatarStripController
 		public bool IsSelected;
 		public bool IsSpeaking;
 		public bool IsExpelled;
+		public bool IsTorchBearer;
 		public const float BaseCellSize = 52.0f;
 		public float PulsePhase;
 		public Action<int>? OnClicked;
@@ -103,6 +104,14 @@ public sealed partial class NpcAvatarStripController
 						? new Color(1.0f, 0.84f, 0.28f, glow)
 						: new Color(0.26f, 0.90f, 1.0f, glow));
 				DrawArc(c, 21.8f, 0f, Mathf.Tau, 32, haloCol, 2.0f, true);
+			}
+
+			// 现役火种主角醒目金橙双层边框（即使未被鼠标选中也一眼在头像墙里认出）
+			if (IsTorchBearer && IsAlive)
+			{
+				float emberGlow = 0.72f + 0.26f * Mathf.Sin(PulsePhase * 4.2f);
+				DrawArc(c, 22.8f, 0f, Mathf.Tau, 32, new Color(1.0f, 0.56f, 0.12f, emberGlow), 2.3f, true);
+				DrawArc(c, 20.9f, 0f, Mathf.Tau, 32, new Color(1.0f, 0.84f, 0.28f, 0.92f), 1.4f, true);
 			}
 
 			// 深色玻璃底圆（阵亡时整体压暗灰化，与存活市民一眼区分）
@@ -438,8 +447,10 @@ public sealed partial class NpcAvatarStripController
 	private float _clockSec;
 	private int _activeCols = 2;
 	private float _activeCellSize = AvatarCell.BaseCellSize;
+	private bool _compact720;
 	private int _lastLayoutCount = -1;
 	private int _lastLayoutAvailH = -1;
+	private bool _lastLayoutCompact;
 
 	public bool Visible
 	{
@@ -592,6 +603,7 @@ public sealed partial class NpcAvatarStripController
 
 		// 1.5 根据实际可视高度与当前人口自适应切换列数与头像尺寸（彻底零滚动条！）
 		float availH = _root.Size.Y > 120f ? _root.Size.Y : (_root.GetViewportRect().Size.Y - 24f);
+		_compact720 = _root.GetViewportRect().Size.X <= 1400f;
 		UpdateResponsiveGridLayout(agents.Count, availH);
 
 		// 2. 更新活跃气泡倒计时
@@ -653,7 +665,10 @@ public sealed partial class NpcAvatarStripController
 			cell.IsSelected = a.Id == selectedNpcId;
 			cell.IsSpeaking = a.IsAlive && speakingSet.Contains(a.Id);
 			cell.IsExpelled = a.IsExposedOrExpelled;
+			cell.IsTorchBearer = a.IsPovProtagonist && a.IsAlive;
 			cell.PulsePhase = _clockSec;
+			if (cell.IsTorchBearer)
+				cell.TooltipText += $" | 第{Math.Max(1, a.TorchGeneration)}代火种主角";
 
 			if (genes != null && i < genes.Count)
 			{
@@ -692,7 +707,8 @@ public sealed partial class NpcAvatarStripController
 			float anchorY = Math.Clamp(row * (_activeCellSize + VSep), 4f, maxH);
 			float y = i == 0 ? anchorY : MathF.Max(anchorY, usedBottomY + 8f);
 			if (y > maxH) y = MathF.Max(4f, usedBottomY - 82f);
-			p.Position = new Vector2(MathF.Max(0f, _bubbleLayer.Size.X - 244f), y);
+			float bubbleW = _compact720 ? 196f : 244f;
+			p.Position = new Vector2(MathF.Max(0f, _bubbleLayer.Size.X - bubbleW), y);
 			usedBottomY = y + MathF.Max(58f, p.Size.Y);
 		}
 	}
@@ -705,9 +721,10 @@ public sealed partial class NpcAvatarStripController
 	{
 		int safeCount = Math.Max(1, count);
 		int roundedH = Math.Max(200, (int)MathF.Round(availH));
-		if (safeCount == _lastLayoutCount && roundedH == _lastLayoutAvailH) return;
+		if (safeCount == _lastLayoutCount && roundedH == _lastLayoutAvailH && _compact720 == _lastLayoutCompact) return;
 		_lastLayoutCount = safeCount;
 		_lastLayoutAvailH = roundedH;
+		_lastLayoutCompact = _compact720;
 
 		int chosenCols = 6;
 		float chosenCell = 36f;
@@ -736,10 +753,13 @@ public sealed partial class NpcAvatarStripController
 			_cells[i].ApplyCellSize(chosenCell);
 
 		float stripW = chosenCols * chosenCell + Math.Max(0, chosenCols - 1) * HSep;
+		float bubbleBudget = _compact720 ? 204f : 278f;
 		_grid.OffsetLeft = -stripW;
 		_grid.OffsetRight = 0f;
-		_bubbleLayer.OffsetRight = -(stripW + 14f);
-		_root.OffsetLeft = -(stripW + 278f);
+		_bubbleLayer.OffsetRight = -(stripW + (_compact720 ? 8f : 14f));
+		_root.OffsetLeft = -(stripW + bubbleBudget);
+		for (int i = 0; i < _bubbleBodies.Count; i++)
+			_bubbleBodies[i].CustomMinimumSize = new Vector2(_compact720 ? 172f : 215f, 0f);
 	}
 
 	private static byte ResolveToolBadgeKind(CraftedTool tool)

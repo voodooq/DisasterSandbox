@@ -229,6 +229,7 @@ public sealed class RunTelemetryLogger
                 ["promptSha256"] = PromptSha256,
                 ["saboteurMode"] = engine.Config.SaboteurMode.ToString(),
                 ["saboteurCount"] = engine.Agents.Count(a => a.IsSaboteur),
+                ["povArchetype"] = Narrative.ProtagonistArchetypeSpec.ToEnvKey(engine.Config.PovArchetype),
                 ["thoughtBudget"] = engine.PreDisasterThoughtBudget,
                 ["supermarketInitDays"] = Round1(engine.SupermarketInitialStockDays)
             });
@@ -583,6 +584,66 @@ public sealed class RunTelemetryLogger
         }
     }
 
+    public void LogPovArcBeat(
+        float simHour,
+        float countdownHour,
+        int bearerNpcId,
+        string bearerName,
+        Narrative.ProtagonistArcState arc,
+        Narrative.ArcBeat beat)
+    {
+        lock (_ioLock)
+        {
+            if (_finalized) return;
+            UpdateTimeAnchor(simHour, countdownHour);
+            AppendJsonlUnlocked(new Dictionary<string, object?>
+            {
+                ["ts"] = NowIso(),
+                ["simHour"] = Round2(simHour),
+                ["countdownHour"] = Round2(countdownHour),
+                ["event"] = "pov_arc_beat",
+                ["eventId"] = beat.EventId,
+                ["bearerNpcId"] = bearerNpcId,
+                ["bearerName"] = bearerName,
+                ["kind"] = beat.Kind.ToString(),
+                ["stage"] = beat.StageAfter.ToString(),
+                ["isReversal"] = beat.IsReversal,
+                ["resolve"] = arc.Resolve,
+                ["empathy"] = arc.Empathy,
+                ["trustInCity"] = arc.TrustInCity,
+                ["summary"] = beat.Summary
+            });
+        }
+    }
+
+    public void LogTorchRelay(
+        float simHour,
+        float countdownHour,
+        Narrative.TorchRelayRecord relay)
+    {
+        lock (_ioLock)
+        {
+            if (_finalized) return;
+            UpdateTimeAnchor(simHour, countdownHour);
+            AppendJsonlUnlocked(new Dictionary<string, object?>
+            {
+                ["ts"] = NowIso(),
+                ["simHour"] = Round2(simHour),
+                ["countdownHour"] = Round2(countdownHour),
+                ["event"] = "torch_relay",
+                ["fromGeneration"] = relay.FromGeneration,
+                ["toGeneration"] = relay.ToGeneration,
+                ["fromNpcId"] = relay.FromNpcId,
+                ["fromNpcName"] = relay.FromNpcName,
+                ["deathCause"] = relay.DeathCauseLabel,
+                ["toNpcId"] = relay.ToNpcId,
+                ["toNpcName"] = relay.ToNpcName,
+                ["inheritedClueCount"] = relay.InheritedClueCount,
+                ["relayReason"] = relay.RelayReason
+            });
+        }
+    }
+
     public void LogDisasterOnset(
         float simHour,
         float countdownHour,
@@ -923,7 +984,11 @@ public sealed class RunTelemetryLogger
                 ["saboteursExpelled"] = saboteursExpelled,
                 ["innocentsExpelled"] = innocentsExpelled,
                 ["nonEmptyCrisisActionCount"] = _nonEmptyCrisisActionCount,
-                ["crisisEvalSkipReasons"] = _crisisEvalSkipReasons.Count > 0 ? new Dictionary<string, int>(_crisisEvalSkipReasons) : null
+                ["crisisEvalSkipReasons"] = _crisisEvalSkipReasons.Count > 0 ? new Dictionary<string, int>(_crisisEvalSkipReasons) : null,
+                ["povArchetype"] = Narrative.ProtagonistArchetypeSpec.ToEnvKey(engine.Torch.RequestedArchetype),
+                ["torchRelayCount"] = engine.Torch.Relays.Count,
+                ["torchFinalGeneration"] = engine.Torch.IsActive || engine.Torch.RequestedArchetype != Narrative.ProtagonistArchetype.None ? engine.Torch.CurrentGeneration : 0,
+                ["torchSurvived"] = engine.Torch.DidBearerSurvive(engine)
             });
 
             // 再组装 40 列 CSV 数据行

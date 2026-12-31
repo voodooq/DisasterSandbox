@@ -147,6 +147,9 @@ public sealed class DualTrackLLMClient : IDisposable
     /// </summary>
     public static string BuildNpcVoiceStyle(NPCAgent npc)
     {
+        if (!string.IsNullOrWhiteSpace(npc.TorchVoiceStyle))
+            return npc.TorchVoiceStyle;
+
         string traitTone = npc.Traits.Skepticism >= 0.65f
             ? "多疑嘴硬、爱泼冷水反驳"
             : npc.Traits.Altruism <= 0.32f
@@ -843,7 +846,9 @@ public sealed class DualTrackLLMClient : IDisposable
         object? secretAgenda = null,
         bool hasSabotageAlert = false,
         string? avoidRepeatHint = null,
-        bool preferLightweightModel = false)
+        bool preferLightweightModel = false,
+        object? torchLegacy = null,
+        object? arcContext = null)
     {
         var ep = track == LLMTrack.LocalHighFreq ? _local : _cloud;
         if (string.IsNullOrWhiteSpace(ep.BaseUrl))
@@ -1070,6 +1075,8 @@ public sealed class DualTrackLLMClient : IDisposable
                 voiceStyle,
                 avoidRepeat,
                 me = npcPayload,
+                torchLegacy,
+                arcContext,
                 secretAgenda,
                 activeHints = hintsSb.ToString()
             }, CompactJsonOptions);

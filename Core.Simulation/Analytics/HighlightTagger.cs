@@ -13,7 +13,9 @@ public sealed record HighlightClipTag(
     float SimHour,
     double OffsetSec,
     int Severity,
-    string EvidenceSummary);
+    string EvidenceSummary,
+    bool BiographyReel = false,
+    int StorySequenceOrder = 0);
 
 /// <summary>
 /// 终局人物故事卡快照（供 UI 弹窗与短视频封面图导出使用，证据唯一源自 C# 确定性状态）
@@ -64,6 +66,8 @@ public static class HighlightTagger
 
         DateTimeOffset? runStartTs = null;
         string runId = runIdFallback ?? Path.GetFileNameWithoutExtension(jsonlPath);
+        bool hasPovRun = false;
+        int bioSeq = 0;
 
         foreach (string line in File.ReadLines(jsonlPath, Encoding.UTF8))
         {
@@ -81,6 +85,13 @@ public static class HighlightTagger
                     runStartTs = ts;
                     if (root.TryGetProperty("runId", out var rip) && !string.IsNullOrWhiteSpace(rip.GetString()))
                         runId = rip.GetString()!;
+                    string povKey = root.TryGetProperty("povArchetype", out var pp) ? pp.GetString() ?? "off" : "off";
+                    if (!string.IsNullOrWhiteSpace(povKey) && !string.Equals(povKey, "off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasPovRun = true;
+                        bioSeq++;
+                        tags.Add(new HighlightClipTag(runId, "pov_opening", "主角登场定妆", simHour, 0.0, 4, $"原型:{povKey}", BiographyReel: true, StorySequenceOrder: bioSeq));
+                    }
                     continue;
                 }
 
@@ -115,9 +126,35 @@ public static class HighlightTagger
                         if (act is "departed" or "destroyed")
                             tags.Add(new HighlightClipTag(runId, evt, act == "departed" ? "直升机升空撤离" : "停机坪危机迫降", simHour, Math.Round(offsetSec, 1), 5, act));
                         break;
+                    case "pov_arc_beat":
+                        hasPovRun = true;
+                        bool isRev = root.TryGetProperty("isReversal", out var rvp) && rvp.GetBoolean();
+                        string stStr = root.TryGetProperty("stage", out var stp) ? stp.GetString() ?? "" : "";
+                        if (isRev || stStr == "TurningPoint")
+                        {
+                            string bSum = root.TryGetProperty("summary", out var bs) ? bs.GetString() ?? "心境转折" : "心境转折";
+                            bioSeq++;
+                            tags.Add(new HighlightClipTag(runId, "pov_turning_point", isRev ? "心境反转时刻" : "主角心境蜕变", simHour, Math.Round(offsetSec, 1), isRev ? 5 : 4, bSum, BiographyReel: true, StorySequenceOrder: bioSeq));
+                        }
+                        break;
+                    case "torch_relay":
+                        hasPovRun = true;
+                        string fromN = root.TryGetProperty("fromNpcName", out var fn) ? fn.GetString() ?? "前任" : "前任";
+                        string toN = root.TryGetProperty("toNpcName", out var tn) ? tn.GetString() ?? "继承者" : "继承者";
+                        bioSeq++;
+                        tags.Add(new HighlightClipTag(runId, "torch_relay", $"火种相传：{fromN}→{toN}", simHour, Math.Round(offsetSec, 1), 5, $"{fromN}→{toN}", BiographyReel: true, StorySequenceOrder: bioSeq));
+                        break;
                     case "run_end":
                         string endR = root.TryGetProperty("endReason", out var er) ? er.GetString() ?? "" : "";
-                        tags.Add(new HighlightClipTag(runId, evt, $"终局结算：{endR}", simHour, Math.Round(offsetSec, 1), 5, endR));
+                        if (hasPovRun)
+                        {
+                            bioSeq++;
+                            tags.Add(new HighlightClipTag(runId, "pov_finale", $"传记终局：{endR}", simHour, Math.Round(offsetSec, 1), 5, endR, BiographyReel: true, StorySequenceOrder: bioSeq));
+                        }
+                        else
+                        {
+                            tags.Add(new HighlightClipTag(runId, evt, $"终局结算：{endR}", simHour, Math.Round(offsetSec, 1), 5, endR));
+                        }
                         break;
                 }
             }

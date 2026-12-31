@@ -6,6 +6,8 @@ using Core.Simulation.BeliefSystem;
 using Core.Simulation.Config;
 using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
+using Core.Simulation.Live;
+using Core.Simulation.Narrative;
 using Core.Simulation.World;
 
 namespace Core.LLMBridge;
@@ -820,6 +822,12 @@ public sealed class LLMScheduler : IDisposable
                 PoisonCluesPlanted = src.PoisonCluesPlanted,
                 LastSabotageSimHour = src.LastSabotageSimHour,
                 LastAccuseSimHour = src.LastAccuseSimHour,
+                IsPovProtagonist = src.IsPovProtagonist,
+                PovArchetype = src.PovArchetype,
+                TorchGeneration = src.TorchGeneration,
+                TorchVoiceStyle = src.TorchVoiceStyle,
+                TorchInheritedFromSummary = src.TorchInheritedFromSummary,
+                TorchEmberMessage = src.TorchEmberMessage,
                 Traits = src.Traits
             };
             for (int m = 0; m < Math.Min(3, src.Memories.Count); m++)
@@ -977,6 +985,9 @@ public sealed class LLMScheduler : IDisposable
             : null;
         // 严格身份隔离：仅真实内奸本人（且未被驱逐、未在灾爆后认知崩塌停手）才在私有 user JSON 中注入 secretAgenda，绝不泄露给任何他人！
         object? singleSecretAgenda = null;
+        // 仅现役 POV 火种主角（含局内继承者）在 user JSON 中注入精简 torchLegacy（<=60字）与 arcContext（<=55字），绝不改动静态 System Prompt
+        object? singleTorchLegacy = null;
+        object? singleArcContext = null;
         if (singleStreaming)
         {
             var realActor = engine.Agents[batchSnapshots[0].Snapshot.Id];
@@ -988,6 +999,35 @@ public sealed class LLMScheduler : IDisposable
                         || engine.CrisisPlan.Steps.Any(s => !s.IsSolved && s.ProgressPercent > 0));
                 singleSecretAgenda = SaboteurHelper.BuildPrivateSecretAgenda(
                     realActor, simHour, remainingHours, hasActiveStepOrDeployment);
+            }
+            if (realActor.IsPovProtagonist && realActor.PovArchetype != ProtagonistArchetype.None)
+            {
+                var spec = ProtagonistArchetypeSpec.Get(realActor.PovArchetype);
+                string archLabel = spec != null ? spec.DisplayName : realActor.PovArchetype.ToString();
+                string? inheritedFrom = string.IsNullOrWhiteSpace(realActor.TorchInheritedFromSummary)
+                    ? null
+                    : realActor.TorchInheritedFromSummary;
+                string? emberMessage = null;
+                if (!string.IsNullOrWhiteSpace(realActor.TorchEmberMessage))
+                {
+                    var guard = new BroadcastContentGuard();
+                    string safeEmber = guard.SanitizeBroadcastText(realActor.TorchEmberMessage)
+                        .Replace('\r', ' ')
+                        .Replace('\n', ' ')
+                        .Trim();
+                    if (safeEmber.Length > TorchLineageManager.MaxEmberMessageLength)
+                        safeEmber = safeEmber[..TorchLineageManager.MaxEmberMessageLength];
+                    emberMessage = string.IsNullOrWhiteSpace(safeEmber) ? null : safeEmber;
+                }
+                singleTorchLegacy = new
+                {
+                    generation = Math.Max(1, realActor.TorchGeneration),
+                    archetype = archLabel,
+                    inheritedFrom,
+                    emberMessage
+                };
+                if (engine.Torch.IsActive && realActor.Id == engine.Torch.CurrentBearerNpcId)
+                    singleArcContext = PovBiographyBuilder.BuildArcContextForPrompt(engine.Torch.Arc, engine.Torch.Bonds);
             }
         }
         bool singleHasSabotageAlert = singleStreaming && engine.RecentSabotageAlertHints.Count > 0;
@@ -1058,7 +1098,9 @@ public sealed class LLMScheduler : IDisposable
                         secretAgenda: singleSecretAgenda,
                         hasSabotageAlert: singleHasSabotageAlert,
                         avoidRepeatHint: singleAvoidRepeatHint,
-                        preferLightweightModel: preferLightweightModelForBatch);
+                        preferLightweightModel: preferLightweightModelForBatch,
+                        torchLegacy: singleTorchLegacy,
+                        arcContext: singleArcContext);
 
                     if (dir != null)
                     {

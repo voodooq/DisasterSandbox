@@ -16,7 +16,7 @@ GATEWAY_URL = os.getenv("SANDBOX_GATEWAY_URL", "http://127.0.0.1:18765/command")
 GATEWAY_TOKEN = os.getenv("SANDBOX_GATEWAY_TOKEN", "")
 
 WHITELIST_CMD_PATTERN = re.compile(
-    r"^(#蓝|#红|#查[1-6]|7|8|9|blue|red|c[1-6])$",
+    r"^(#蓝|#红|#查[1-6]|#角[1-6]|#活|#传火|7|8|9|blue|red|c[1-6]|p[1-6])$",
     re.IGNORECASE,
 )
 

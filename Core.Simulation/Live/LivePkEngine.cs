@@ -29,7 +29,10 @@ public enum LiveCommandKind : byte
     InspectSuspect = 3, // #查1 ~ #查6 / c1 ~ c6
     VoteCamera = 4,     // 7 / 8 / 9
     Gift = 5,
-    Control = 6
+    Control = 6,
+    VotePovArchetype = 7, // #角1 ~ #角6 / p1 ~ p6（局间投票决定下局 POV 主角原型）
+    DestinyAlive = 8,     // #活（免费 L0 宿命竞猜：赌初代主角存活）
+    DestinyRelay = 9      // #传火（免费 L0 宿命竞猜：赌本局至少阵亡传火 1 次）
 }
 
 public enum LiveClashKind : byte
@@ -126,7 +129,13 @@ public sealed record LivePkHudSnapshot(
     int RedSponsoredCount = 0,
     int CamHelipadVotes = 0,
     int CamLeaderVotes = 0,
-    int CamSuspectVotes = 0);
+    int CamSuspectVotes = 0,
+    bool DestinyGuessActive = false,
+    bool DestinyLocked = false,
+    string DestinyLockReason = "",
+    int DestinyAliveVotes = 0,
+    int DestinyRelayVotes = 0,
+    string DestinyWinnerLabel = "");
 
 /// <summary>
 /// P3 红蓝互动 PK、60s 民意拔河、#查1~#查6 锁票制与 12s 神迹拦截对冲核心引擎（零 Godot 依赖）：
@@ -188,6 +197,12 @@ public sealed class LivePkEngine
 
     private readonly Dictionary<string, int> _crossRunDetectiveWins = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _intermissionVotes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _povArchetypeVotes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _destinyVotes = new(StringComparer.OrdinalIgnoreCase); // true = #活, false = #传火
+    private bool _destinyLocked;
+    private string _destinyLockReason = string.Empty;
+    private bool _destinyActive;
+    private string _destinyWinnerLabel = string.Empty;
 
     /// <summary>
     /// 判断是否处于收官/计票敏感锁定窗口（终局冲刺 <= 2.0h 或最终物理部署期锁定 L1 环境事件）
@@ -227,6 +242,30 @@ public sealed class LivePkEngine
     }
 
     public void ClearIntermissionVotes() => _intermissionVotes.Clear();
+
+    /// <summary>
+    /// 局间 20s 免费白名单投票决定下局 POV 主角性格原型（#角1~#角6 / p1~p6）
+    /// </summary>
+    public bool SubmitPovArchetypeVote(string viewerId, int slot)
+    {
+        if (string.IsNullOrWhiteSpace(viewerId) || slot < 1 || slot > 6) return false;
+        _povArchetypeVotes[viewerId.Trim()] = slot;
+        return true;
+    }
+
+    public Narrative.ProtagonistArchetype ResolveWinningPovArchetype(Narrative.ProtagonistArchetype fallback = Narrative.ProtagonistArchetype.None)
+    {
+        if (_povArchetypeVotes.Count == 0) return fallback;
+        int winSlot = _povArchetypeVotes.Values
+            .GroupBy(v => v)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key)
+            .First().Key;
+        var resolved = Narrative.ProtagonistArchetypeSpec.FromVoteSlot(winSlot);
+        return resolved != Narrative.ProtagonistArchetype.None ? resolved : fallback;
+    }
+
+    public void ClearPovArchetypeVotes() => _povArchetypeVotes.Clear();
 
     public void RecordCrossRunDetectiveHit(string maskedNickname, int bonus = 1)
     {
@@ -306,6 +345,11 @@ public sealed class LivePkEngine
         _conversionsUsed = 0;
         _blueSponsoredCount = 0;
         _redSponsoredCount = 0;
+        _destinyVotes.Clear();
+        _destinyLocked = false;
+        _destinyLockReason = string.Empty;
+        _destinyActive = false;
+        _destinyWinnerLabel = string.Empty;
         HasAnyLiveEvent = false;
     }
 
@@ -335,6 +379,18 @@ public sealed class LivePkEngine
             return new ParsedLiveCommand(LiveCommandKind.InspectSuspect, SlotOrCamNumber: c[2] - '0');
         if (lower.Length == 2 && lower[0] == 'c' && lower[1] >= '1' && lower[1] <= '6')
             return new ParsedLiveCommand(LiveCommandKind.InspectSuspect, SlotOrCamNumber: lower[1] - '0');
+
+        // 局间选角白名单：#角1~#角6 或 p1~p6
+        if (c.Length == 3 && c.StartsWith("#角", StringComparison.Ordinal) && c[2] >= '1' && c[2] <= '6')
+            return new ParsedLiveCommand(LiveCommandKind.VotePovArchetype, SlotOrCamNumber: c[2] - '0');
+        if (lower.Length == 2 && lower[0] == 'p' && lower[1] >= '1' && lower[1] <= '6')
+            return new ParsedLiveCommand(LiveCommandKind.VotePovArchetype, SlotOrCamNumber: lower[1] - '0');
+
+        // 免费 L0 宿命竞猜白名单：#活 / #传火（零物理干预）
+        if (c is "#活" or "活")
+            return new ParsedLiveCommand(LiveCommandKind.DestinyAlive);
+        if (c is "#传火" or "传火")
+            return new ParsedLiveCommand(LiveCommandKind.DestinyRelay);
 
         return new ParsedLiveCommand(LiveCommandKind.Invalid);
     }
@@ -427,6 +483,16 @@ public sealed class LivePkEngine
             case LiveCommandKind.InspectSuspect:
                 return RecordMysteryBallot(engine, suspectSlots, viewerId, safeNick, parsed.SlotOrCamNumber);
 
+            case LiveCommandKind.VotePovArchetype:
+                SubmitPovArchetypeVote(viewerId, parsed.SlotOrCamNumber);
+                var arch = Narrative.ProtagonistArchetypeSpec.FromVoteSlot(parsed.SlotOrCamNumber);
+                string archName = Narrative.ProtagonistArchetypeSpec.Get(arch)?.DisplayName ?? $"角色#{parsed.SlotOrCamNumber}";
+                return new LiveActionResult(true, "vote_pov", $"{safeNick} 投票下局主角：{archName}");
+
+            case LiveCommandKind.DestinyAlive:
+            case LiveCommandKind.DestinyRelay:
+                return SubmitDestinyGuess(engine, viewerId, safeNick, betAlive: parsed.Kind == LiveCommandKind.DestinyAlive);
+
             default:
                 return new LiveActionResult(false, "unsupported", "未支持的口令");
         }
@@ -443,6 +509,7 @@ public sealed class LivePkEngine
             return new LiveActionResult(false, "no_mystery", "本局未开启暗流模式");
 
         CheckAndApplyMysteryLock(engine);
+        CheckAndApplyDestinyLock(engine);
         if (_mysteryLocked)
             return new LiveActionResult(false, "mystery_locked", $"嫌疑榜已锁票（{_mysteryLockReason}）");
 
@@ -496,6 +563,60 @@ public sealed class LivePkEngine
             _mysteryLocked = true;
             _mysteryLockReason = "已有明确破绽/口误自爆";
         }
+    }
+
+    public LiveActionResult SubmitDestinyGuess(SimulationEngine engine, string viewerId, string safeNick, bool betAlive)
+    {
+        if (engine.Torch.RequestedArchetype == Narrative.ProtagonistArchetype.None)
+            return new LiveActionResult(false, "no_pov", "本局未开启 POV 主角模式");
+        _destinyActive = true;
+        CheckAndApplyDestinyLock(engine);
+        if (_destinyLocked)
+            return new LiveActionResult(false, "destiny_locked", $"宿命竞猜已封盘（{_destinyLockReason}）");
+        _destinyVotes[viewerId.Trim()] = betAlive;
+        return new LiveActionResult(true, betAlive ? "destiny_alive" : "destiny_relay", $"{safeNick} 竞猜：{(betAlive ? "#活" : "#传火")}");
+    }
+
+    public void CheckAndApplyDestinyLock(SimulationEngine engine)
+    {
+        if (engine.Torch.RequestedArchetype == Narrative.ProtagonistArchetype.None)
+        {
+            _destinyActive = false;
+            return;
+        }
+        _destinyActive = true;
+        if (_destinyLocked) return;
+        if (engine.Torch.Relays.Count > 0)
+        {
+            _destinyLocked = true;
+            _destinyLockReason = "主角已首次传火";
+        }
+        else if (engine.RemainingCountdownHours <= 6.0f)
+        {
+            _destinyLocked = true;
+            _destinyLockReason = "已进入 T-6h 封盘线";
+        }
+    }
+
+    public string ResolveDestinyWinner(SimulationEngine engine)
+    {
+        if (engine.Torch.RequestedArchetype == Narrative.ProtagonistArchetype.None)
+            return string.Empty;
+        bool relayed = engine.Torch.Relays.Count > 0;
+        bool alive = engine.Torch.DidBearerSurvive(engine);
+        int aliveVotes = _destinyVotes.Values.Count(v => v);
+        int relayVotes = _destinyVotes.Values.Count(v => !v);
+        int total = aliveVotes + relayVotes;
+        string winTag = relayed ? "#传火 胜" : (alive ? "#活 胜" : "初代陨落无接棒");
+        if (total == 0)
+        {
+            _destinyWinnerLabel = $"竞猜结果：{winTag}（本局无人下注）";
+            return _destinyWinnerLabel;
+        }
+        int winnerCount = relayed ? relayVotes : (alive ? aliveVotes : 0);
+        int pct = (int)MathF.Round(winnerCount * 100f / total);
+        _destinyWinnerLabel = $"竞猜结果：{winTag} · {pct}% 观众猜中（{aliveVotes}活 / {relayVotes}传火）";
+        return _destinyWinnerLabel;
     }
 
     /// <summary>
@@ -789,6 +910,7 @@ public sealed class LivePkEngine
         var events = new List<LiveActionResult>(2);
 
         CheckAndApplyMysteryLock(engine);
+        CheckAndApplyDestinyLock(engine);
 
         // 1. 结算 12s 对冲窗口到期
         if (_activeClash != LiveClashKind.None && _clockSec >= _clashEndsAtSec)
@@ -876,6 +998,9 @@ public sealed class LivePkEngine
         float clashRemain = _activeClash != LiveClashKind.None ? MathF.Max(0f, (float)(_clashEndsAtSec - _clockSec)) : 0f;
         float skyRemain = IsSkyEyeActive ? MathF.Max(0f, (float)(_skyEyeEndsAtSec - _clockSec)) : 0f;
 
+        int aliveVotes = _destinyVotes.Values.Count(v => v);
+        int relayVotes = _destinyVotes.Values.Count(v => !v);
+
         return new LivePkHudSnapshot(
             IsLiveActive: HasAnyLiveEvent,
             TugBlueRatio: blueRatio,
@@ -893,7 +1018,13 @@ public sealed class LivePkEngine
             SponsoredCount: _blueSponsoredCount + _redSponsoredCount,
             ConversionsUsed: _conversionsUsed,
             BlueSponsoredCount: _blueSponsoredCount,
-            RedSponsoredCount: _redSponsoredCount);
+            RedSponsoredCount: _redSponsoredCount,
+            DestinyGuessActive: _destinyActive,
+            DestinyLocked: _destinyLocked,
+            DestinyLockReason: _destinyLockReason,
+            DestinyAliveVotes: aliveVotes,
+            DestinyRelayVotes: relayVotes,
+            DestinyWinnerLabel: _destinyWinnerLabel);
     }
 
     /// <summary>
