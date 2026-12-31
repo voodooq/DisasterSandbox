@@ -860,16 +860,19 @@
     }
 
     .feature-points li {
-      display: flex;
-      align-items: flex-start;
-      gap: 8px;
+      display: block;
+      position: relative;
+      padding-left: 16px;
+      line-height: 1.62;
     }
 
     .feature-points li::before {
       content: "";
+      position: absolute;
+      left: 0;
+      top: 0.62em;
       width: 6px;
       height: 6px;
-      margin-top: 8px;
       border-radius: 50%;
       background: var(--accent-cyan);
       flex-shrink: 0;
@@ -1289,9 +1292,11 @@
     .inline-code {
       font-family: var(--font-mono);
       font-size: 0.86em;
-      padding: 2px 6px;
+      padding: 1px 5px;
       border-radius: 5px;
       background: var(--bg-elevated);
+      overflow-wrap: anywhere;
+      word-break: break-word;
       border: 1px solid var(--border-subtle);
       color: var(--text-primary);
       overflow-wrap: anywhere;
@@ -1314,7 +1319,7 @@
 
     @media (min-width: 1120px) {
       .download-grid {
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(3, minmax(0, 1fr));
       }
     }
 
@@ -1322,8 +1327,9 @@
       background: var(--bg-surface);
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
-      padding: 26px;
+      padding: 22px;
       box-shadow: var(--shadow-card);
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 16px;
@@ -1339,25 +1345,37 @@
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 14px;
+      gap: 10px;
     }
 
     .download-platform {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       min-width: 0;
     }
 
+    .download-platform .feature-icon {
+      flex-shrink: 0;
+      width: 40px;
+      height: 40px;
+    }
+
     .download-platform h3 {
-      font-size: 1.18rem;
-      margin-bottom: 4px;
+      font-size: 1.06rem;
+      margin-bottom: 3px;
     }
 
     .download-meta {
-      font-size: 0.84rem;
+      font-size: 0.78rem;
       color: var(--text-muted);
       font-family: var(--font-mono);
+      line-height: 1.4;
+    }
+
+    .download-badge {
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .download-badge {
@@ -1387,11 +1405,15 @@
 
     .download-card .code-wrap {
       margin-bottom: 0;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .download-card pre {
       padding: 12px 14px;
-      font-size: 0.82rem;
+      font-size: 0.80rem;
+      overflow-x: auto;
+      white-space: pre;
     }
 
     .download-tip {
@@ -1410,14 +1432,15 @@
 
     .download-actions {
       display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
+      flex-direction: column;
+      gap: 8px;
       margin-top: auto;
-      padding-top: 6px;
+      padding-top: 8px;
     }
 
     .download-actions .btn {
-      flex: 1 1 180px;
+      width: 100%;
+      justify-content: center;
     }
 
     .release-banner {
@@ -1729,8 +1752,8 @@
                   </svg>
                 </div>
                 <div>
-                  <h3>Windows 独立单机版</h3>
-                  <div class="download-meta tabular">v1.4.0-rc5 · x64 · 含 Kenney + 怪兽皮肤 + 柔和配乐</div>
+                  <h3>Windows 独立版</h3>
+                  <div class="download-meta tabular">v1.4.0-rc5 · x64 · 全皮肤+柔和配乐</div>
                 </div>
               </div>
               <span class="download-badge">Win 10 / 11</span>
@@ -1741,9 +1764,9 @@
             </p>
 
             <ul class="feature-points">
-              <li>双击 <span class="inline-code">DisasterSandbox.exe</span> 或离线批处理即刻试玩</li>
-              <li>内置本地大模型、云端 API 与三层灾难 <span class="inline-code">.bat</span> 模板（默认 <span class="inline-code">DISASTER_CATEGORY=mixed</span>、真全屏 <span class="inline-code">F11</span> 切换、24h 自动连播）</li>
-              <li>世界内遗物仓库（<span class="inline-code">CivilizationRelicBank.json</span>）与老兵传承保存在本地程序目录，方便随时备份</li>
+              <li>双击 <span class="inline-code">DisasterSandbox.exe</span> 或批处理脚本即刻开玩</li>
+              <li>内置 <span class="inline-code">.bat</span> 模板（默认混合随机、<span class="inline-code">F11</span> 全屏、24h 连播）</li>
+              <li>存档与遗物库保存在程序目录，方便随时备份</li>
             </ul>
 
             <div class="download-tip">
@@ -1774,8 +1797,8 @@
                   </svg>
                 </div>
                 <div>
-                  <h3>macOS 通用单机版</h3>
-                  <div class="download-meta tabular">v1.4.0-rc5 · Universal · 含 Kenney + 怪兽皮肤 + 柔和配乐</div>
+                  <h3>macOS 通用版</h3>
+                  <div class="download-meta tabular">v1.4.0-rc5 · Universal · 全皮肤+柔和配乐</div>
                 </div>
               </div>
               <span class="download-badge badge-mac">M1–M4 + Intel</span>
@@ -1822,8 +1845,8 @@
                   </svg>
                 </div>
                 <div>
-                  <h3>Linux x64 直播端</h3>
-                  <div class="download-meta tabular">v1.4.0-rc5 · Self-Contained .NET 10 · 4核8G 纯 CPU</div>
+                  <h3>Linux 直播端</h3>
+                  <div class="download-meta tabular">v1.4.0-rc5 · .NET 10 自包含 · 纯 CPU</div>
                 </div>
               </div>
               <span class="download-badge">Docker / X11</span>
