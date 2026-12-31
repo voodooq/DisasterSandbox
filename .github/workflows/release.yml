@@ -22,7 +22,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. 核心单元测试门禁（270 项 xUnit 全部通过后才进入三平台打包）
+  # 1. 核心单元测试门禁（275 项 xUnit 全部通过后才进入三平台打包）
   # =========================================================================
   test:
     name: Core Simulation & LLMBridge Tests
@@ -69,7 +69,7 @@ jobs:
           dotnet test DisasterSandbox.sln -c Release | tee "$LOG_FILE"
           PASSED="$(grep -oE 'Passed:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || true)"
           if [ -z "$PASSED" ]; then
-            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '270')"
+            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '275')"
           fi
           echo "test_summary=${PASSED} / ${PASSED}" >> "$GITHUB_OUTPUT"
 
@@ -228,6 +228,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/windows/Assets/Models/Kaiju" | Out-Null
           Copy-Item "Engine.Presentation/Assets/Models/Kaiju/kaiju_roster.json" "dist/windows/Assets/Models/Kaiju/" -Force
           Copy-Item "Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png" "dist/windows/Assets/Models/Kaiju/" -Force
+          if (Test-Path "Assets/Audio") {
+            New-Item -ItemType Directory -Force -Path "dist/windows/Assets/Audio" | Out-Null
+            Copy-Item "Assets/Audio/*.ogg" "dist/windows/Assets/Audio/" -Force
+          }
 
           $tag = "${{ needs.test.outputs.release_tag }}"
           $zipPath = "release/DisasterSandbox-$tag-Windows-x64.zip"
@@ -406,6 +410,10 @@ jobs:
           mkdir -p dist/macos/Assets/Models/Kaiju
           cp Engine.Presentation/Assets/Models/Kaiju/kaiju_roster.json dist/macos/Assets/Models/Kaiju/
           cp Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png dist/macos/Assets/Models/Kaiju/
+          if [ -d Assets/Audio ]; then
+            mkdir -p dist/macos/Assets/Audio
+            cp Assets/Audio/*.ogg dist/macos/Assets/Audio/
+          fi
           chmod +x dist/macos/Launch_Local_LLM.command dist/macos/Launch_Cloud_API.command
 
           TAG="${{ needs.test.outputs.release_tag }}"
@@ -609,19 +617,19 @@ jobs:
               ;;
           esac
 
-          TEST_TEXT="${TEST_SUMMARY:-270 / 270}"
+          TEST_TEXT="${TEST_SUMMARY:-275 / 275}"
           cat > release_notes.md <<EOF
           ## 3D AI Disaster Sandbox ${TAG}（Windows + macOS + Linux · 全皮肤内置）
 
           🌐 **在线官网**：[https://disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)
 
-          本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，已内置 Kenney CC0 城市/人物/载具皮肤、Quaternius CC0 怪兽入侵资产与 8 个 CC0 标准化 Ogg Vorbis 音频。
+          本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，已内置 Kenney CC0 城市/人物/载具皮肤、Quaternius CC0 怪兽入侵资产与 19 个 CC0 标准化 Ogg Vorbis 音频（含 5 大场景自适应白噪音与三段式柔和→紧迫→灾爆 BGM）。
 
           ### ✨ 核心亮点（${TAG} · ${TEST_TEXT} 项单测全量通过）
+          - **POV 主角主线节拍 × 防乒乓对手戏**：现役 POV 主角动态比例基准（目标 `22%~28%`、前 10 轮 `2~3` 次、全员正常觉醒）、真实互动搭档 `+35` 一次性连携唤醒（6 轮/1.5h 冷却防死循环）、火种接棒无损切换；底部三行特写字幕（`[内心]` 14s + `[开口]` 6.5s + `对手戏` 18s）、3D 淡金头顶独白（11s）与右侧暖橙对手戏边框。
+          - **5 大场景自适应 CC0 白噪音 × 三段式柔和配乐**：新增城街/海岸/山林/室内/灾爆 5 段自适应环境底噪（加载期正常、正式进游戏平滑压低），搭配柔和→紧迫→灾爆 1.8s 交叉淡化循环 BGM 与载具/直升机/胜负音效。
           - **合规双闸门 × 成本治理 × 15s 断流诚实监控**：内置 \`BroadcastContentGuard\`、\`broadcast_safe\` 安全灾种池、\`LLMCostGovernor\`（真实 SSE \`include_usage\` Token 核算与 L1/L2/L3 降级）、\`LiveHealthMonitor\`（15s 无首字诚实提示与崩溃取证快照）。
-          - **只读叙事导演与高光切片**：\`NarrativeDirector\` 动态焦点主角池真接管 \`AutoDirector\` 镜头权重，终局自动落盘 \`highlights_*.json\` 与 \`story_cards_*.json\`；默认关闭 L1 付费环境事件（\`ENABLE_L1_PAID_EVENTS=0\`）。
-          - **纯 CPU Linux Docker 推流套件与 CC0 音频**：附带 \`live-docker/\` 容器编排、\`DRY_RUN\` 离线验收、\`verify_cloud.sh\` 一键抓图录屏、\`BroadcastAudioManager\` 6 事件音效 + 双阶段循环 BGM。
-          - **实机修复与视觉打磨**：超市/医院门头招牌、超市门口防撞墙防叠罗汉、停机坪支路死胡同修复、怪兽正面行走与「深渊触手兽」改名、\`12x\` 动作防哆嗦、\`F2\` 退出二次确认。
+          - **纯 CPU Linux Docker 推流套件**：附带 \`live-docker/\` 容器编排、\`DRY_RUN\` 离线验收、\`verify_cloud.sh\` 一键抓图录屏、\`update_release.sh\` SHA-256 强制校验无损升级脚本。
 
           ---
 

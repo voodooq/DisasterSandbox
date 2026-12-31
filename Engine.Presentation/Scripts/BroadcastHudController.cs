@@ -61,9 +61,12 @@ public sealed class BroadcastHudController
 	private readonly VBoxContainer _povDualSubAnchor;
 	private readonly Label _lblPovDualMono;
 	private readonly Label _lblPovDualSpeech;
+	private readonly Label _lblPovDualExchange;
 	private float _povDualSubRemainSec;
 	private float _povSpeechSubRemainSec;
+	private float _povExchangeRemainSec;
 	private bool _povShowingLlmSubtitle;
+	private string _povLastStatusLine = string.Empty;
 	public bool HasActivePovLlmSubtitle => _povShowingLlmSubtitle && _povDualSubRemainSec > 0.05f;
 	private bool _lastCompact720;
 	private bool _layoutInitialized;
@@ -674,10 +677,15 @@ public sealed class BroadcastHudController
 		_povDualSubAnchor.AddThemeConstantOverride("separation", 3);
 		_root.AddChild(_povDualSubAnchor);
 
-		_lblPovDualMono = MakeOutlinedSubtitleLabel(15, new Color(1.0f, 0.86f, 0.56f, 0.95f), outlineSize: 3);
+		_lblPovDualMono = MakeOutlinedSubtitleLabel(14, new Color(1.0f, 0.86f, 0.56f, 0.95f), outlineSize: 3);
 		_povDualSubAnchor.AddChild(_lblPovDualMono);
-		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(22, Colors.White, outlineSize: 5);
+		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 5);
 		_povDualSubAnchor.AddChild(_lblPovDualSpeech);
+		_lblPovDualExchange = MakeOutlinedSubtitleLabel(13, new Color(1.0f, 0.72f, 0.42f, 0.94f), outlineSize: 3);
+		_lblPovDualExchange.Visible = false;
+		_lblPovDualExchange.AutowrapMode = TextServer.AutowrapMode.Off;
+		_lblPovDualExchange.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+		_povDualSubAnchor.AddChild(_lblPovDualExchange);
 
 		ApplyResponsiveLayout(1920f);
 	}
@@ -725,13 +733,15 @@ public sealed class BroadcastHudController
 			_lblComplianceClockRef.OffsetLeft = 14f;
 			_lblComplianceClockRef.OffsetRight = 304f;
 
-			// 双轨特写字幕锁定中路净空区（1280 宽下 X=324..1044，宽 720px，Y=588..678，0 重叠）
+			// 三行特写字幕锁定中路净空区（1280 宽下 X=324..1044，宽 720px，Y=574..682 高 108px，避开左下口令卡/水印与右侧头像墙）
 			_povDualSubAnchor.OffsetLeft = 324f;
 			_povDualSubAnchor.OffsetRight = -236f;
-			_povDualSubAnchor.OffsetTop = -132f;
-			_povDualSubAnchor.OffsetBottom = -42f;
-			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 13);
-			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 18);
+			_povDualSubAnchor.OffsetTop = -146f;
+			_povDualSubAnchor.OffsetBottom = -38f;
+			_povDualSubAnchor.AddThemeConstantOverride("separation", 2);
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 12);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 16);
+			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 12);
 
 			// 中路横幅与开局定妆卡（X=348..1040，避开左上档案卡与 50 人右侧头像列）
 			_onsetCenter.OffsetLeft = 348f;
@@ -776,13 +786,15 @@ public sealed class BroadcastHudController
 			_lblComplianceClockRef.OffsetLeft = 18f;
 			_lblComplianceClockRef.OffsetRight = 420f;
 
-			// 1920 宽下 X=448..1512（宽 1064px，Y=954..1038），零碰擦
+			// 1920 宽下 X=448..1512（宽 1064px，Y=934..1038 高 104px），零碰擦
 			_povDualSubAnchor.OffsetLeft = 448f;
 			_povDualSubAnchor.OffsetRight = -408f;
-			_povDualSubAnchor.OffsetTop = -126f;
+			_povDualSubAnchor.OffsetTop = -146f;
 			_povDualSubAnchor.OffsetBottom = -42f;
-			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 15);
-			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 22);
+			_povDualSubAnchor.AddThemeConstantOverride("separation", 3);
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 14);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 20);
+			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 13);
 
 			_onsetCenter.OffsetLeft = 460f;
 			_onsetCenter.OffsetRight = -420f;
@@ -874,7 +886,23 @@ public sealed class BroadcastHudController
 		_lblPovDualSpeech.Text = CleanUnsupportedGlyphs($"[开口] {speech}");
 		_lblPovDualSpeech.Modulate = Colors.White;
 		_povDualSubAnchor.Modulate = Colors.White;
-		_povDualSubAnchor.Visible = true;
+		_povDualSubAnchor.Visible = _povOpeningRemainSec <= 0.01f;
+	}
+
+	/// <summary>
+	/// 更新主角「最近对手戏」保留行（单行省略号截断，调用方需先经 BroadcastContentGuard 清洗）
+	/// </summary>
+	public void UpdatePovExchangeLine(string line)
+	{
+		if (string.IsNullOrWhiteSpace(line)) return;
+		string clean = line.Replace('\r', ' ').Replace('\n', ' ').Trim();
+		if (clean.Length > 44) clean = clean[..43] + "…";
+		_povExchangeRemainSec = 18.0f;
+		_lblPovDualExchange.Text = CleanUnsupportedGlyphs(clean);
+		_lblPovDualExchange.Modulate = Colors.White;
+		_lblPovDualExchange.Visible = true;
+		if (_povOpeningRemainSec <= 0.01f)
+			_povDualSubAnchor.Visible = true;
 	}
 
 	/// <summary>
@@ -882,10 +910,14 @@ public sealed class BroadcastHudController
 	/// </summary>
 	public void UpdatePovStateSubtitle(string statusLine)
 	{
+		_povLastStatusLine = statusLine ?? string.Empty;
 		if (HasActivePovLlmSubtitle) return;
 		if (string.IsNullOrWhiteSpace(statusLine))
 		{
-			_povDualSubAnchor.Visible = false;
+			if (_povExchangeRemainSec <= 0.01f)
+				_povDualSubAnchor.Visible = false;
+			else
+				_lblPovDualMono.Visible = false;
 			return;
 		}
 		_povShowingLlmSubtitle = false;
@@ -893,7 +925,7 @@ public sealed class BroadcastHudController
 		_lblPovDualMono.Text = CleanUnsupportedGlyphs(statusLine);
 		_lblPovDualSpeech.Visible = false;
 		_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, 0.78f);
-		_povDualSubAnchor.Visible = true;
+		_povDualSubAnchor.Visible = _povOpeningRemainSec <= 0.01f;
 	}
 
 	public void ShowTorchRelayBanner(int fromGen, string fromName, int toGen, string toName, string emberMessage, string arcTitle = "", string bioSummary = "")
@@ -983,7 +1015,11 @@ public sealed class BroadcastHudController
 		_povOpeningPanel.Visible = false;
 		_povDualSubRemainSec = 0f;
 		_povSpeechSubRemainSec = 0f;
+		_povExchangeRemainSec = 0f;
 		_povShowingLlmSubtitle = false;
+		_povLastStatusLine = string.Empty;
+		_lblPovDualExchange.Text = string.Empty;
+		_lblPovDualExchange.Visible = false;
 		_povDualSubAnchor.Visible = false;
 		_feedVBox.OffsetTop = 94f;
 		_sideCardAlpha = 1.0f;
@@ -1219,22 +1255,53 @@ public sealed class BroadcastHudController
 				_lblPovDualSpeech.Modulate = new Color(1f, 1f, 1f, spAlpha);
 				_lblPovDualSpeech.Visible = _povSpeechSubRemainSec > 0.01f;
 			}
-			float alpha = _povDualSubRemainSec < 1.2f ? Mathf.Clamp(_povDualSubRemainSec / 1.2f, 0f, 1f) : 1f;
-			_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, alpha);
-			_povDualSubAnchor.Visible = _povDualSubRemainSec > 0.01f;
+			else if (_lblPovDualSpeech.Visible)
+			{
+				_lblPovDualSpeech.Visible = false;
+			}
 			if (_povDualSubRemainSec <= 0.01f)
+			{
 				_povShowingLlmSubtitle = false;
+				_lblPovDualMono.Visible = false;
+			}
 		}
-		else if (_povDualSubAnchor.Visible && _povShowingLlmSubtitle)
+
+		if (_povExchangeRemainSec > 0f)
 		{
-			_povShowingLlmSubtitle = false;
+			_povExchangeRemainSec = MathF.Max(0f, _povExchangeRemainSec - d);
+			float exAlpha = _povExchangeRemainSec < 1.2f ? Mathf.Clamp(_povExchangeRemainSec / 1.2f, 0f, 1f) : 1f;
+			_lblPovDualExchange.Modulate = new Color(1f, 1f, 1f, exAlpha);
+			_lblPovDualExchange.Visible = _povExchangeRemainSec > 0.01f;
+		}
+		else if (_lblPovDualExchange.Visible)
+		{
+			_lblPovDualExchange.Visible = false;
+		}
+
+		// 开局 4.5s 主角定妆卡显示期间自动让位隐藏特写字幕，定妆结束自动恢复
+		bool hasAnyLine = _povDualSubRemainSec > 0.01f || _povExchangeRemainSec > 0.01f
+			|| (!_povShowingLlmSubtitle && !string.IsNullOrWhiteSpace(_povLastStatusLine));
+		if (_povOpeningRemainSec > 0.01f)
+		{
+			_povDualSubAnchor.Visible = false;
+		}
+		else if (hasAnyLine)
+		{
+			float containerAlpha = _povShowingLlmSubtitle
+				? (_povDualSubRemainSec > 0.01f ? (_povDualSubRemainSec < 1.2f ? Mathf.Clamp(_povDualSubRemainSec / 1.2f, 0f, 1f) : 1f) : 1f)
+				: (_povExchangeRemainSec > 0.01f ? 0.96f : 0.78f);
+			_povDualSubAnchor.Modulate = new Color(1f, 1f, 1f, containerAlpha);
+			_povDualSubAnchor.Visible = true;
+		}
+		else if (_povDualSubAnchor.Visible)
+		{
 			_povDualSubAnchor.Visible = false;
 		}
 	}
 
-	public void PushNpcSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText)
+	public void PushNpcSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText, bool isPovCoStar = false)
 	{
-		_avatarStrip.PushSpeechBubble(npcId, npcName, occupation, isKol, speechText);
+		_avatarStrip.PushSpeechBubble(npcId, npcName, occupation, isKol, speechText, isPovCoStar);
 	}
 
 	public void TickAvatars(Core.Simulation.SimulationEngine engine, IReadOnlyList<Core.Simulation.Agents.AppearanceGene>? genes, int selectedNpcId, bool revealSaboteurs, float dtSec)

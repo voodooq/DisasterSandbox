@@ -171,6 +171,8 @@ public sealed class LLMScheduler : IDisposable
     private readonly List<int> _diverseAwakeningOrder = new(64);
     private readonly List<int> _recentDispatchedNpcIds = new(16);
     private readonly HashSet<int> _evidenceViewedNpcIds = new();
+    private readonly Dictionary<int, (int ExpiresAtDispatch, float ExpiresAtSimHour)> _povCoStarBonus = new();
+    private readonly Dictionary<int, (int CooldownUntilDispatch, float CooldownUntilSimHour)> _povCoStarCooldown = new();
     private readonly float[] _lastConfidenceSnapshot = new float[4096];
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly Random _diplomacyRng = new(2026);
@@ -183,6 +185,10 @@ public sealed class LLMScheduler : IDisposable
     private int _roundRobinCursor;
     private int _kolDiplomacyCursor;
     private int _deliveredCount;
+    private int _totalDispatchCount;
+    private int _lastPovBearerId = -1;
+    private int _povHandoverDispatchBase;
+    private int _povBearerDispatchesSinceHandover;
     private int _lastRoiVisionTurn = -99;
     private int _streamTurnCounter;
     private bool _dynamicDisasterRequested;
@@ -271,6 +277,8 @@ public sealed class LLMScheduler : IDisposable
         while (_completedCrisisEvals.TryDequeue(out _)) { }
         _recentChats.Clear();
         _recentDispatchedNpcIds.Clear();
+        _povCoStarBonus.Clear();
+        _povCoStarCooldown.Clear();
         _inFlightStuckRecovery.Clear();
         _clockSec = 0;
         _p1ScanTimerSec = 0;
@@ -280,6 +288,10 @@ public sealed class LLMScheduler : IDisposable
         _roundRobinCursor = 0;
         _kolDiplomacyCursor = 0;
         _deliveredCount = 0;
+        _totalDispatchCount = 0;
+        _lastPovBearerId = engine.Torch.IsActive ? engine.Torch.CurrentBearerNpcId : -1;
+        _povHandoverDispatchBase = 0;
+        _povBearerDispatchesSinceHandover = 0;
         _streamTurnCounter = 0;
         _lastRoiVisionTurn = -99;
         _evidenceViewedNpcIds.Clear();
@@ -744,6 +756,8 @@ public sealed class LLMScheduler : IDisposable
         for (int i = 0; i < _dequeueBuf.Count; i++)
         {
             var dReq = _dequeueBuf[i];
+            if (engine.Torch.IsActive)
+                SyncActivePovBearer(engine);
             RecordDispatchedNpc(dReq.NpcId);
             if (dReq.Reason.StartsWith("[L3脱困]", StringComparison.Ordinal)
                 || dReq.Reason.StartsWith("[直播P0]", StringComparison.Ordinal))
@@ -1962,7 +1976,14 @@ public sealed class LLMScheduler : IDisposable
                     }
 
                     if (closeEnough)
+                    {
                         engine.ApplyNpcAidAction(npc, aidOrder);
+                        if (engine.Torch.IsActive && npc.Id == engine.Torch.CurrentBearerNpcId
+                            && aidOrder.TargetNpcId is int aidPartner && aidPartner != npc.Id)
+                        {
+                            TryRegisterPovCoStar(engine, aidPartner, "与主角互助施救回应");
+                        }
+                    }
                 }
             }
 
@@ -2255,9 +2276,14 @@ public sealed class LLMScheduler : IDisposable
                     target.PushMemory(engine.ElapsedSimHours, $"收到 {npc.Occupation}{npc.Name} @回复：「{item.Directive.SpeechBubble}」", 0.72f);
                     if (item.Directive.BroadcastConfidence > 0.05f)
                         BeliefPropagator.ApplyMessage(target, InfoSourceType.SocialChat, item.Directive.BroadcastConfidence, engine.ElapsedSimHours, npc.IsKol ? 0.65f : 0.45f);
-                    // 对话接力调度：被 @回复的存活同伴获得回应机会，但严控防乒乓垄断（近期刚发过言或显著超均值者不抢 P1 队，仅写记忆）
-                    if (!target.HasEscapedRegion && !IsOverScheduledForFastTrack(engine, target))
-                        Gate.Enqueue(target.Id, TriggerPriority.P2_EventCitizen, $"收到{npc.Name}@回复后自主回应", _clockSec);
+                    // 对话接力调度：若由现役 POV 主角发起 @回复，挂载防乒乓对手戏 +35 权重；否则按原防垄断规则接力
+                    if (!target.HasEscapedRegion)
+                    {
+                        if (engine.Torch.IsActive && npc.Id == engine.Torch.CurrentBearerNpcId)
+                            TryRegisterPovCoStar(engine, target.Id, $"回应主角{npc.Name}@发言");
+                        else if (!IsOverScheduledForFastTrack(engine, target))
+                            Gate.Enqueue(target.Id, TriggerPriority.P2_EventCitizen, $"收到{npc.Name}@回复后自主回应", _clockSec);
+                    }
                     // 语义一致性对齐：若非 KOL 市民明确 @回复了一位存活 KOL 且话语表达支持/协同入伙，但模型漏填了 followKolId（null，而非明确拒绝的 -1），自动同步落入其阵营
                     if (!npc.IsKol && target.IsKol && !item.Directive.WantBecomeKol
                         && item.Directive.WantFollowKolId == null
@@ -2804,7 +2830,8 @@ public sealed class LLMScheduler : IDisposable
                     || a.AiTargetIntent.Equals("helipad", StringComparison.OrdinalIgnoreCase);
                 if (alreadyHeadingPad) continue;
                 if (_clockSec - a.LastClueWakeupClockSec < 20.0) continue;
-                if (CountRecentDispatches(a.Id, 4) > 0) continue;
+                int padCooldownWin = (engine.Torch.IsActive && a.Id == engine.Torch.CurrentBearerNpcId) ? 2 : 4;
+                if (CountRecentDispatches(a.Id, padCooldownWin) > 0) continue;
 
                 bool canInspect = EvacuationHelipad.CanInspectAircraft(a);
                 double prio = (!engine.Helipad.IsFuelAndCheckReady && canInspect ? 32.0 : 12.0)
@@ -2864,6 +2891,26 @@ public sealed class LLMScheduler : IDisposable
                 queued++;
             }
         }
+
+        // 2.5 POV 主角主线节奏穿插：过 recent2 且占比 < 25% 时主动入队（防止开局硬等 23 轮冷场，同时严禁垄断全城）
+        if (engine.Torch.IsActive)
+        {
+            SyncActivePovBearer(engine);
+            int bearerId = engine.Torch.CurrentBearerNpcId;
+            if (bearerId >= 0 && bearerId < count)
+            {
+                var bearer = agents[bearerId];
+                int relDispatches = Math.Max(0, _totalDispatchCount - _povHandoverDispatchBase);
+                double povShare = relDispatches == 0 ? 0.0 : _povBearerDispatchesSinceHandover / (double)relDispatches;
+                if (bearer.IsAlive && !bearer.HasEscapedRegion
+                    && CountRecentDispatches(bearerId, 2) == 0
+                    && (relDispatches == 0 || povShare < 0.25))
+                {
+                    if (Gate.Enqueue(bearerId, TriggerPriority.P1_KeyRole, "POV主角主线节奏回访", _clockSec))
+                        queued++;
+                }
+            }
+        }
         if (queued >= 3) return;
 
         // 3. 危机插队：脚下着火、流血、被困或断粮的灵魂优先重新思考自救（求助/就医/抢粮）
@@ -2871,7 +2918,8 @@ public sealed class LLMScheduler : IDisposable
         {
             var a = agents[i];
             if (!a.IsAlive || a.HasEscapedRegion) continue;
-            if (CountRecentDispatches(a.Id, 3) > 0) continue;
+            int crisisCooldownWin = (engine.Torch.IsActive && a.Id == engine.Torch.CurrentBearerNpcId) ? 2 : 3;
+            if (CountRecentDispatches(a.Id, crisisCooldownWin) > 0) continue;
             float hazard = engine.Grid.SampleHazardAt(a.X, a.Z);
             if (hazard > 0.16f || a.SuppliesDays < 0.65f || a.IsBleeding || a.IsTrapped)
             {
@@ -2913,11 +2961,77 @@ public sealed class LLMScheduler : IDisposable
         _roundRobinCursor = (_roundRobinCursor + Math.Max(1, addedStarved)) % count;
     }
 
-    private void RecordDispatchedNpc(int npcId)
+    /// <summary>
+    /// 同步现役火种主角（发生死亡传火接棒时立刻重置比例基线，新继承者不被前任计数拖累）
+    /// </summary>
+    private void SyncActivePovBearer(SimulationEngine engine)
     {
+        if (!engine.Torch.IsActive)
+        {
+            _lastPovBearerId = -1;
+            return;
+        }
+        int currentId = engine.Torch.CurrentBearerNpcId;
+        if (currentId != _lastPovBearerId)
+        {
+            _lastPovBearerId = currentId;
+            _povHandoverDispatchBase = _totalDispatchCount;
+            _povBearerDispatchesSinceHandover = 0;
+            _povCoStarBonus.Clear();
+        }
+    }
+
+    /// <summary>
+    /// 为与现役 POV 主角产生真实互动的存活 NPC 挂载短期 +35 对手戏回应权重（含一次性消耗与 6 轮/1.5h 冷却防乒乓）
+    /// </summary>
+    public bool TryRegisterPovCoStar(SimulationEngine engine, int partnerNpcId, string reason = "对手戏自主回应")
+    {
+        if (!engine.Torch.IsActive) return false;
+        SyncActivePovBearer(engine);
+        int bearerId = engine.Torch.CurrentBearerNpcId;
+        if (partnerNpcId < 0 || partnerNpcId >= engine.Agents.Count || partnerNpcId == bearerId) return false;
+
+        var partner = engine.Agents[partnerNpcId];
+        if (!partner.IsAlive || partner.HasEscapedRegion) return false;
+
+        if (_povCoStarCooldown.TryGetValue(partnerNpcId, out var cd)
+            && _totalDispatchCount < cd.CooldownUntilDispatch
+            && engine.ElapsedSimHours < cd.CooldownUntilSimHour)
+        {
+            return false;
+        }
+
+        _povCoStarBonus[partnerNpcId] = (_totalDispatchCount + 3, engine.ElapsedSimHours + 1.0f);
+        _povCoStarCooldown[partnerNpcId] = (_totalDispatchCount + 6, engine.ElapsedSimHours + 1.5f);
+        Gate.Enqueue(partnerNpcId, TriggerPriority.P1_KeyRole, $"[对手戏] {reason}", _clockSec);
+        return true;
+    }
+
+    /// <summary>
+    /// 记录一次真实派发（供单测模拟与实机调度共用，维护 recent 窗口、POV 接棒后比例与对手戏一次性消耗）
+    /// </summary>
+    public void RecordDispatchedNpc(int npcId)
+    {
+        _totalDispatchCount++;
+        _povCoStarBonus.Remove(npcId);
+        if (_lastPovBearerId >= 0 && npcId == _lastPovBearerId)
+            _povBearerDispatchesSinceHandover++;
         _recentDispatchedNpcIds.Add(npcId);
         if (_recentDispatchedNpcIds.Count > 12)
             _recentDispatchedNpcIds.RemoveAt(0);
+    }
+
+    public int TotalDispatchCount => _totalDispatchCount;
+
+    public bool HasActivePovCoStarBonus(SimulationEngine engine, int npcId)
+    {
+        if (!engine.Torch.IsActive || !_povCoStarBonus.TryGetValue(npcId, out var b)) return false;
+        if (_totalDispatchCount >= b.ExpiresAtDispatch || engine.ElapsedSimHours >= b.ExpiresAtSimHour)
+        {
+            _povCoStarBonus.Remove(npcId);
+            return false;
+        }
+        return true;
     }
 
     public int CountRecentDispatches(int npcId, int windowSize)
@@ -2949,6 +3063,10 @@ public sealed class LLMScheduler : IDisposable
     private bool IsOverScheduledForFastTrack(SimulationEngine engine, NPCAgent npc)
     {
         if (npc.AiDecisionCount == 0) return false;
+        if (engine.Torch.IsActive && npc.Id == engine.Torch.CurrentBearerNpcId)
+            return CountRecentDispatches(npc.Id, 2) > 0;
+        if (HasActivePovCoStarBonus(engine, npc.Id))
+            return false;
         if (CountRecentDispatches(npc.Id, 4) > 0) return true;
         double avg = ComputeAverageAliveDecisions(engine);
         return npc.AiDecisionCount >= avg + 1.5;
@@ -2956,10 +3074,9 @@ public sealed class LLMScheduler : IDisposable
 
     /// <summary>
     /// 计算纯 AI 模式下的公平防饥饿出队权重（分数越高越先出队）：
-    /// - 0 思考未觉醒市民获 +120 强保底，杜绝长期 0 思考饥饿；
-    /// - 按与全城均值的差值施加对称奖惩（落后 +35/次，超额 -45/次）；
-    /// - 短窗口内连发（最近 4 次发车内出现）扣 -85 分，10 次内 >=2 次再扣 -50/次，彻底消灭 2~3 人乒乓垄断；
-    /// - 停机坪开放窗口期间给知情/整备请求额外 +45 抬权。
+    /// - 非 POV 模式 100% 保持原规则（0 思考 +120 保底、均值对称奖惩、recent4 -85、recent10 -50）；
+    /// - POV 模式仅对现役火种主角启用动态比例基准（每 3~4 轮 1 次、目标 22%~28%），
+    ///   并对产生真实互动的搭档挂短期一次性 +35 对手戏权重（严禁硬控服从）。
     /// </summary>
     public double ComputeFairDispatchScore(SimulationEngine engine, TriggerRequest req)
     {
@@ -2972,28 +3089,72 @@ public sealed class LLMScheduler : IDisposable
         if (!npc.IsAlive || npc.HasEscapedRegion)
             return -1000.0;
 
+        bool povActive = engine.Torch.IsActive;
+        if (povActive) SyncActivePovBearer(engine);
+        bool isActiveBearer = povActive && npc.Id == engine.Torch.CurrentBearerNpcId;
+
         double avg = ComputeAverageAliveDecisions(engine);
         double score = req.Priority == TriggerPriority.P1_KeyRole ? 14.0 : 0.0;
+
+        int relDispatches = povActive ? Math.Max(0, _totalDispatchCount - _povHandoverDispatchBase) : 0;
+        double povShare = (povActive && relDispatches > 0) ? _povBearerDispatchesSinceHandover / (double)relDispatches : 0.0;
+        double povTargetBudget = povActive ? Math.Max(avg + 3.0, relDispatches * 0.25) : 0.0;
 
         // 1) 未觉醒强保底（仍保留线索实用度微调，先醒关键线索人但不饿死普通市民）
         if (npc.AiDecisionCount == 0)
         {
             score += 120.0 + Math.Min(18.0, npc.KnownClues.Count * 5.0);
         }
-        else
+        else if (!isActiveBearer)
         {
-            // 2) 均值公平性奖惩
+            // 2) 非主角保持对称均值公平性奖惩
             double deficit = avg - npc.AiDecisionCount;
             score += deficit >= 0.0 ? deficit * 35.0 : deficit * 45.0;
         }
+        else
+        {
+            // POV 现役主角动态比例基准：未超 povTargetBudget 且占比 <= 28% 时免除 -45 超均值罚分
+            if (_povBearerDispatchesSinceHandover <= povTargetBudget && povShare <= 0.28)
+            {
+                score += 24.0;
+            }
+            else if (povShare > 0.28)
+            {
+                // 超过 28% 恢复超额衰减，防止刷屏垄断全城配额
+                score -= 45.0 * Math.Max(1.0, (povShare - 0.25) * 20.0);
+            }
+            else
+            {
+                double deficit = avg - npc.AiDecisionCount;
+                score += deficit >= 0.0 ? deficit * 35.0 : deficit * 45.0;
+            }
+        }
 
-        // 3) 短窗口防连发 / 防两人乒乓霸屏
-        int recent4 = CountRecentDispatches(npc.Id, 4);
-        if (recent4 > 0)
-            score -= 85.0 * recent4;
-        int recent10 = CountRecentDispatches(npc.Id, 10);
-        if (recent10 >= 2)
-            score -= 50.0 * (recent10 - 1);
+        // 3) 短窗口防连发：POV 主角放宽为 recent2，其余市民保持 recent4 与 recent10 严防乒乓霸屏
+        if (isActiveBearer)
+        {
+            int recent2 = CountRecentDispatches(npc.Id, 2);
+            if (recent2 > 0)
+                score -= 110.0 * recent2;
+            else if (relDispatches == 0 || povShare < 0.25)
+                // 开局穿插与主线节拍：已过 recent2 且占比低于 25% 时允许插播于未觉醒路人之间（每 ~4 轮 1 次）
+                score += 135.0;
+        }
+        else
+        {
+            int recent4 = CountRecentDispatches(npc.Id, 4);
+            if (recent4 > 0)
+                score -= 85.0 * recent4;
+            int recent10 = CountRecentDispatches(npc.Id, 10);
+            if (recent10 >= 2)
+                score -= 50.0 * (recent10 - 1);
+        }
+
+        // 3.5) POV 对手戏连携唤醒权重（一次性消耗 + 3 轮/1.0h 过期 + 6 轮/1.5h 冷却）
+        if (povActive && !isActiveBearer && HasActivePovCoStarBonus(engine, npc.Id))
+        {
+            score += 35.0;
+        }
 
         // 4) 停机坪开放窗口知情唤醒抬权
         float crisisProg = engine.CrisisPlan?.ComputeOverallProgressRatio() ?? 0f;
@@ -3016,12 +3177,6 @@ public sealed class LLMScheduler : IDisposable
         if (npc.IdleWaitSeconds > 0f)
         {
             score += Math.Min(36.0, npc.IdleWaitSeconds * 1.8);
-        }
-
-        // 7) POV 主角温和优先权（+24.0，仍受上方短窗连发 -85.0 衰减约束，增加主角独白密度但不垄断全城思考）
-        if (npc.IsPovProtagonist && npc.IsAlive)
-        {
-            score += 24.0;
         }
 
         return score;

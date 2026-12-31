@@ -23,6 +23,7 @@ public sealed partial class NpcAvatarStripController
 		public string SpeakerName = string.Empty;
 		public string Occupation = string.Empty;
 		public bool IsKol;
+		public bool IsPovCoStar;
 		public string Text = string.Empty;
 		public float RemainingSec;
 		public float TotalDurationSec;
@@ -440,6 +441,7 @@ public sealed partial class NpcAvatarStripController
 	private readonly List<AvatarCell> _cells = new(50);
 	private readonly List<AvatarBubbleEntry> _bubbles = new(4);
 	private readonly List<PanelContainer> _bubblePanels = new(3);
+	private readonly List<StyleBoxFlat> _bubbleStyles = new(3);
 	private readonly List<Label> _bubbleSpeakers = new(3);
 	private readonly List<Label> _bubbleBodies = new(3);
 	private readonly Dictionary<string, float> _dedupeMap = new(32, StringComparer.Ordinal);
@@ -502,7 +504,7 @@ public sealed partial class NpcAvatarStripController
 				CustomMinimumSize = new Vector2(180f, 0f),
 				MouseFilter = Control.MouseFilterEnum.Ignore
 			};
-			panel.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+			var bStyle = new StyleBoxFlat
 			{
 				BgColor = new Color(0.05f, 0.08f, 0.14f, 0.86f),
 				BorderColor = new Color(0.32f, 0.82f, 1.0f, 0.72f),
@@ -510,7 +512,8 @@ public sealed partial class NpcAvatarStripController
 				CornerRadiusTopLeft = 12, CornerRadiusTopRight = 4,
 				CornerRadiusBottomLeft = 12, CornerRadiusBottomRight = 12,
 				ContentMarginLeft = 10, ContentMarginRight = 10, ContentMarginTop = 6, ContentMarginBottom = 6
-			});
+			};
+			panel.AddThemeStyleboxOverride("panel", bStyle);
 			var vbox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
 			vbox.AddThemeConstantOverride("separation", 2);
 			panel.AddChild(vbox);
@@ -532,6 +535,7 @@ public sealed partial class NpcAvatarStripController
 
 			_bubbleLayer.AddChild(panel);
 			_bubblePanels.Add(panel);
+			_bubbleStyles.Add(bStyle);
 			_bubbleSpeakers.Add(spk);
 			_bubbleBodies.Add(body);
 		}
@@ -549,7 +553,7 @@ public sealed partial class NpcAvatarStripController
 	/// <summary>
 	/// 推送一条发言至右侧头像旁气泡流（内置 14s 去重，绝不重复刷屏！）
 	/// </summary>
-	public void PushSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText)
+	public void PushSpeechBubble(int npcId, string npcName, string occupation, bool isKol, string speechText, bool isPovCoStar = false)
 	{
 		if (string.IsNullOrWhiteSpace(speechText)) return;
 		string clean = speechText.Replace('\r', ' ').Replace('\n', ' ').Trim();
@@ -578,6 +582,7 @@ public sealed partial class NpcAvatarStripController
 			SpeakerName = npcName,
 			Occupation = occupation,
 			IsKol = isKol,
+			IsPovCoStar = isPovCoStar,
 			Text = clean,
 			RemainingSec = hold,
 			TotalDurationSec = hold
@@ -694,8 +699,30 @@ public sealed partial class NpcAvatarStripController
 
 			var b = _bubbles[i];
 			p.Visible = true;
-			_bubbleSpeakers[i].Text = b.IsKol ? $"★ {b.SpeakerName} · {b.Occupation}" : $"{b.SpeakerName} · {b.Occupation}";
-			_bubbleSpeakers[i].AddThemeColorOverride("font_color", b.IsKol ? new Color(1.0f, 0.84f, 0.30f) : new Color(0.46f, 0.88f, 1.0f));
+			// 直接回应 POV 主角的对手戏气泡附加醒目暖橙微边框，让观众一眼分辨谁在和主角飙戏
+			var st = _bubbleStyles[i];
+			if (b.IsPovCoStar)
+			{
+				st.BorderColor = new Color(1.0f, 0.58f, 0.18f, 0.94f);
+				st.BorderWidthLeft = 2;
+				st.BorderWidthRight = 3;
+				st.BorderWidthTop = 2;
+				st.BorderWidthBottom = 2;
+			}
+			else
+			{
+				st.BorderColor = new Color(0.32f, 0.82f, 1.0f, 0.72f);
+				st.BorderWidthLeft = 1;
+				st.BorderWidthRight = 2;
+				st.BorderWidthTop = 1;
+				st.BorderWidthBottom = 1;
+			}
+			string prefix = b.IsPovCoStar ? "↩ " : (b.IsKol ? "★ " : string.Empty);
+			_bubbleSpeakers[i].Text = $"{prefix}{b.SpeakerName} · {b.Occupation}";
+			Color spkColor = b.IsPovCoStar
+				? new Color(1.0f, 0.72f, 0.36f)
+				: (b.IsKol ? new Color(1.0f, 0.84f, 0.30f) : new Color(0.46f, 0.88f, 1.0f));
+			_bubbleSpeakers[i].AddThemeColorOverride("font_color", spkColor);
 			_bubbleBodies[i].Text = b.Text;
 
 			float alpha = b.RemainingSec < 0.9f ? Mathf.Clamp(b.RemainingSec / 0.9f, 0f, 1f) : 1f;

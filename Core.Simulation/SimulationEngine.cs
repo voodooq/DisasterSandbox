@@ -64,6 +64,10 @@ public sealed class SimulationEngine
     public Narrative.TorchLineageManager Torch { get; } = new();
     public event Action<Narrative.TorchRelayRecord>? OnTorchRelayed;
     public event Action<Narrative.ArcBeat, int>? OnPovArcBeatTriggered;
+    /// <summary>
+    /// 最近一次触发 POV 主角弧光的互动对方 NPC ID（供调度器连携唤醒对手戏，无互动对方时为 -1）
+    /// </summary>
+    public int LastPovInteractionPeerNpcId { get; private set; } = -1;
 
     /// <summary>
     /// 仅当事件当事者为现役 POV 主角时驱动成长弧光与动态羁绊追踪（零作弊、零干扰其他 NPC）
@@ -80,6 +84,7 @@ public sealed class SimulationEngine
         if (!Torch.IsActive || actorNpcId != Torch.CurrentBearerNpcId) return;
         if (actorNpcId < 0 || actorNpcId >= Agents.Count) return;
         var actor = Agents[actorNpcId];
+        LastPovInteractionPeerNpcId = (peerNpcId >= 0 && peerNpcId != actorNpcId) ? peerNpcId : -1;
         bool shouldEmit = Torch.Arc.RecordEvent(kind, ElapsedSimHours, summary, out var beat);
         if (bondKind.HasValue && peerNpcId >= 0 && peerNpcId != actorNpcId && !string.IsNullOrWhiteSpace(peerName))
         {

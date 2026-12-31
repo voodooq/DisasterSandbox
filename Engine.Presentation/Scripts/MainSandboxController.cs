@@ -345,6 +345,50 @@ public partial class MainSandboxController : Node3D
 		StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster?.Selected ?? 0);
 	}
 
+	private AmbientSceneKind ResolveCurrentAmbientScene()
+	{
+		if (_isPreloading || _engine == null) return AmbientSceneKind.City;
+
+		var shotKind = _autoDirector.CurrentShot?.Kind;
+		if (shotKind is DirectorShotKind.HelipadFocus or DirectorShotKind.HeliTakeoff)
+			return AmbientSceneKind.Mountain;
+
+		// 优先取当前聚焦人物的真实坐标与室内/地堡状态，否则取当前镜头焦点坐标
+		float fx = _camera.FocusTarget.X;
+		float fz = _camera.FocusTarget.Z;
+		NPCAgent? focusedNpc = (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
+			? _engine.Agents[_selectedNpcId]
+			: null;
+		if (focusedNpc != null && focusedNpc.IsAlive && !focusedNpc.HasEscapedRegion)
+		{
+			fx = focusedNpc.X;
+			fz = focusedNpc.Z;
+			if (focusedNpc.ShelteredInId.HasValue)
+				return AmbientSceneKind.Indoor;
+		}
+
+		// 灾爆且非满破大捷，或焦点处险情明显偏高时切入灾变环境底噪
+		if ((_engine.RemainingCountdownHours <= 0f && _engine.EndState != SimulationEndState.DisasterAvertedVictory)
+			|| _engine.Grid.SampleHazardAt(fx, fz) > 0.25f)
+			return AmbientSceneKind.Disaster;
+
+		// 室内地标近距（超市/医院/资料馆 <= 22m）切入柔和室内白噪音
+		static float D2(float ax, float az, (float X, float Z) pt)
+			=> (ax - pt.X) * (ax - pt.X) + (az - pt.Z) * (az - pt.Z);
+		if (D2(fx, fz, _engine.Layout.LibraryPoint) <= 22f * 22f
+			|| D2(fx, fz, _engine.Layout.HospitalPoint) <= 22f * 22f
+			|| D2(fx, fz, _engine.Layout.SupermarketPoint) <= 22f * 22f)
+			return AmbientSceneKind.Indoor;
+
+		// 北山高地 / 旷野 -> 山野风声；东南树脂海湾沿岸 -> 轻柔海浪
+		if (fz <= _engine.Layout.WildernessStartZ + 12f)
+			return AmbientSceneKind.Mountain;
+		if (fx >= 45f && fz >= 55f)
+			return AmbientSceneKind.Coast;
+
+		return AmbientSceneKind.City;
+	}
+
 	private static string ResolveWritableDir(string envKey, string dockerDir, string fallbackPath)
 	{
 		string? envDir = System.Environment.GetEnvironmentVariable(envKey)?.Trim();
@@ -1168,6 +1212,14 @@ public partial class MainSandboxController : Node3D
 		string tag = beat.IsReversal ? "心境反转" : ProtagonistArcState.GetStageDisplayName(beat.StageAfter);
 		_broadcastHud?.ShowPovArcToast(tag, _contentGuard.SanitizeBroadcastText(beat.Summary), string.Join(" ", deltas));
 		_audioManager?.PlayEventSfx("clue_cleared");
+
+		// 真实面对面互动（换线索 / 互助施救 / 抢夺冲突 / 指控）连携唤醒搭档一次对手戏（受 6 轮冷却与 1 次消耗约束）
+		if (_engine != null && _engine.LastPovInteractionPeerNpcId >= 0
+			&& beat.Kind is ArcEventKind.HelpOther or ArcEventKind.BeHelped or ArcEventKind.LootFood or ArcEventKind.BeLooted
+				or ArcEventKind.ExchangeClue or ArcEventKind.WitnessSabotage or ArcEventKind.BeAccused)
+		{
+			_llmScheduler.TryRegisterPovCoStar(_engine, _engine.LastPovInteractionPeerNpcId, beat.Summary);
+		}
 	}
 
 	private void ProcessLiveGatewayAndPkTick(float dt)
@@ -1459,12 +1511,30 @@ public partial class MainSandboxController : Node3D
 		}
 		else
 		{
-			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
-			bool isPovBearer = _engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId;
+			string safeSpeech = _contentGuard.SanitizeBroadcastText(evt.SpeechBubble);
+			bool povActive = _engine != null && _engine.Torch.IsActive;
+			bool isPovBearer = povActive && evt.NpcId == _engine!.Torch.CurrentBearerNpcId;
+			bool isCoStarToPov = povActive && !isPovBearer && evt.ReplyToNpcId == _engine!.Torch.CurrentBearerNpcId;
+			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, safeSpeech, isCoStarToPov);
 			if (!string.IsNullOrWhiteSpace(evt.InnerMonologue))
 				_thoughtBubblePool?.ShowThought(evt.NpcId, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), isFocused || isPovBearer);
 			if (isPovBearer)
-				_broadcastHud?.UpdatePovDualSubtitle(true, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
+			{
+				_broadcastHud?.UpdatePovDualSubtitle(true, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), safeSpeech);
+				if (evt.ReplyToNpcId is int rId && rId >= 0 && rId < _engine!.Agents.Count)
+				{
+					string targetName = _contentGuard.SanitizeBroadcastText(_engine.Agents[rId].Name);
+					_broadcastHud?.UpdatePovExchangeLine($"{_contentGuard.SanitizeBroadcastText(evt.NpcName)} ↪ {targetName}：“{safeSpeech}”");
+				}
+			}
+			else if (isCoStarToPov)
+			{
+				int bearerId = _engine!.Torch.CurrentBearerNpcId;
+				string bearerName = bearerId >= 0 && bearerId < _engine.Agents.Count
+					? _contentGuard.SanitizeBroadcastText(_engine.Agents[bearerId].Name)
+					: "主角";
+				_broadcastHud?.UpdatePovExchangeLine($"{_contentGuard.SanitizeBroadcastText(evt.NpcName)} ↩ {bearerName}：“{safeSpeech}”");
+			}
 		}
 		AppendChatFeedRow(evt);
 
@@ -1881,6 +1951,7 @@ public partial class MainSandboxController : Node3D
 		}
 
 		_isPreloading = true;
+		_audioManager?.SetAmbientScene(AmbientSceneKind.City, isLoadingPhase: true);
 		// 预热冻结期禁止在 0.0s 市民尚未出门移动前就隔空解开危机阶段，也不提前扣减灾前思考配额与倒计时！
 		_llmScheduler.SuppressCrisisEvaluation = true;
 		_llmScheduler.HoldPreDisasterClock = true;
@@ -1989,6 +2060,7 @@ public partial class MainSandboxController : Node3D
 	{
 		if (!_isPreloading) return;
 		_isPreloading = false;
+		_audioManager?.SetAmbientScene(ResolveCurrentAmbientScene(), isLoadingPhase: false);
 		_llmScheduler.SuppressCrisisEvaluation = false;
 		_llmScheduler.HoldPreDisasterClock = false;
 		if (_loadingBackdrop != null) _loadingBackdrop.Visible = false;
@@ -3260,6 +3332,7 @@ public partial class MainSandboxController : Node3D
 				? BgmPhase.Calamity
 				: (_engine.RemainingCountdownHours <= 8.0f ? BgmPhase.Tension : BgmPhase.Calm));
 		_audioManager?.SetBgmStage(bgmStage);
+		_audioManager?.SetAmbientScene(ResolveCurrentAmbientScene(), _isPreloading);
 		var startPlan = onset.ConsumePresentationStartPlan();
 		if (startPlan != null)
 		{

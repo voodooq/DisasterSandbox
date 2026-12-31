@@ -16,6 +16,7 @@ public partial class ThoughtBubblePool : Control
 {
 	public const int MaxThoughtBubbles = 4;
 	private const float HoldDurationSec = 5.4f;
+	private const float PriorityHoldDurationSec = 11.0f;
 	private const float FadeOutSec = 1.1f;
 	private const float DedupeWindowSec = 16.0f;
 	private const float MaxVisibleDistance = 240.0f;
@@ -44,6 +45,7 @@ public partial class ThoughtBubblePool : Control
 	{
 		public Control Wrapper = null!;
 		public PanelContainer Pill = null!;
+		public StyleBoxFlat PillStyle = null!;
 		public Label TextLabel = null!;
 		public ThoughtTailDots Dots = null!;
 		public int NpcId = -1;
@@ -82,7 +84,7 @@ public partial class ThoughtBubblePool : Control
 			{
 				MouseFilter = MouseFilterEnum.Ignore
 			};
-			pill.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+			var pillStyle = new StyleBoxFlat
 			{
 				BgColor = new Color(0.06f, 0.10f, 0.16f, 0.74f),
 				BorderColor = new Color(0.76f, 0.90f, 1.0f, 0.56f),
@@ -98,7 +100,8 @@ public partial class ThoughtBubblePool : Control
 				ContentMarginRight = 9,
 				ContentMarginTop = 4,
 				ContentMarginBottom = 4
-			});
+			};
+			pill.AddThemeStyleboxOverride("panel", pillStyle);
 			vbox.AddChild(pill);
 
 			var textLbl = new Label
@@ -124,6 +127,7 @@ public partial class ThoughtBubblePool : Control
 			{
 				Wrapper = wrapper,
 				Pill = pill,
+				PillStyle = pillStyle,
 				TextLabel = textLbl,
 				Dots = dots
 			};
@@ -191,9 +195,16 @@ public partial class ThoughtBubblePool : Control
 		}
 
 		target.NpcId = npcId;
-		target.TotalSec = isPriority ? HoldDurationSec + 1.2f : HoldDurationSec;
+		// 现役 POV 主角/焦点角色头顶独白延长至 11.0s 并叠加淡金细边，强化人物内心戏存在感
+		target.TotalSec = isPriority ? PriorityHoldDurationSec : HoldDurationSec;
 		target.RemainingSec = target.TotalSec;
 		target.IsPriority = isPriority;
+		target.PillStyle.BorderColor = isPriority
+			? new Color(1.0f, 0.78f, 0.28f, 0.90f)
+			: new Color(0.76f, 0.90f, 1.0f, 0.56f);
+		target.TextLabel.AddThemeColorOverride("font_color", isPriority
+			? new Color(1.0f, 0.93f, 0.72f, 0.98f)
+			: new Color(0.92f, 0.97f, 1.0f, 0.96f));
 		target.TextLabel.Text = clean;
 		target.TextLabel.CustomMinimumSize = new Vector2(MathF.Min(178f, MathF.Max(68f, clean.Length * 11.5f)), 0f);
 		target.Wrapper.Visible = false;
