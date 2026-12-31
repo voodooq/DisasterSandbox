@@ -1,0 +1,110 @@
+<#
+.SYNOPSIS
+    将 live-docker/ 校验并打包为 4核8G 纯 CPU Linux 云端部署包 live-docker-deploy.tar.gz。
+.DESCRIPTION
+    严格排除 .env、data/telemetry/* 与 data/saves/*，杜绝把本地密钥或测试日志打进部署包。
+    需先将 Godot 4.8 (.NET) 导出的 Linux/X11 包放入 live-docker/app/DisasterSandbox.x86_64。
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputPath = "e:\work\sanbox\DisasterSandbox_Release\live-docker-deploy.tar.gz"
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$liveDockerDir = Join-Path $repoRoot "live-docker"
+$appDir = Join-Path $liveDockerDir "app"
+$audioDir = Join-Path $liveDockerDir "data\audio"
+$modelsDir = Join-Path $liveDockerDir "data\models"
+
+Write-Host "=== [1/4] 前置完整性校验 ===" -ForegroundColor Cyan
+
+$missing = New-Object System.Collections.Generic.List[string]
+
+$godotBin = Join-Path $appDir "DisasterSandbox.x86_64"
+if (-not (Test-Path $godotBin)) {
+    $missing.Add("缺少 Linux 可执行包: $godotBin（请先在 Godot 4.8 .NET 编辑器新增 Linux 预设并导出到此路径）")
+}
+
+$overrideCfg = Join-Path $appDir "override.cfg"
+if (-not (Test-Path $overrideCfg)) {
+    $missing.Add("缺少纯 CPU 渲染覆盖配置: $overrideCfg")
+}
+
+$oggCount = (Get-ChildItem -Path $audioDir -Filter "*.ogg" -File -ErrorAction SilentlyContinue).Count
+if ($oggCount -lt 8) {
+    $missing.Add("live-docker/data/audio/ 下仅找到 $oggCount 个 .ogg（预期 8 个 CC0 音频，请先运行 scripts/process_cc0_audio.py）")
+}
+
+$rosterJson = Join-Path $modelsDir "kaiju_roster.json"
+$atlasPng = Join-Path $modelsDir "Atlas_Monsters.png"
+if (-not (Test-Path $rosterJson) -or -not (Test-Path $atlasPng)) {
+    $missing.Add("live-docker/data/models/ 缺少 kaiju_roster.json 或 Atlas_Monsters.png")
+}
+
+if ($missing.Count -gt 0) {
+    Write-Host "[BLOCKED] 打包前校验未通过：" -ForegroundColor Red
+    foreach ($item in $missing) {
+        Write-Host "  - $item" -ForegroundColor Yellow
+    }
+    exit 1
+}
+
+# 强制校验 Linux 脚本为 LF 行尾
+foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh")) {
+    $shPath = Join-Path $liveDockerDir $shName
+    if (Test-Path $shPath) {
+        $raw = [System.IO.File]::ReadAllText($shPath)
+        if ($raw.Contains("`r")) {
+            Write-Host "[INFO] 检测到 $shName 含 CR，自动转为 LF..." -ForegroundColor Yellow
+            $lf = $raw.Replace("`r`n", "`n").Replace("`r", "`n")
+            [System.IO.File]::WriteAllText($shPath, $lf, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+}
+
+Write-Host "=== [2/4] 使用 tar.exe 打包（严格排除 .env / telemetry / saves） ===" -ForegroundColor Cyan
+$outDir = Split-Path -Parent $OutputPath
+if (-not (Test-Path $outDir)) {
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+}
+if (Test-Path $OutputPath) {
+    Remove-Item -Force $OutputPath
+}
+
+$tarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
+if (-not $tarCmd) {
+    throw "未找到 Windows 内置 tar.exe"
+}
+
+& $tarCmd.Source `
+    --exclude="live-docker/.env" `
+    --exclude="live-docker/.env.local" `
+    --exclude="live-docker/data/telemetry/*" `
+    --exclude="live-docker/data/saves/*" `
+    -czf $OutputPath `
+    -C $repoRoot `
+    "live-docker"
+
+if ($LASTEXITCODE -ne 0) {
+    throw "tar.exe 打包失败，退出码: $LASTEXITCODE"
+}
+
+Write-Host "=== [3/4] 校验归档不含敏感文件 ===" -ForegroundColor Cyan
+$badEntries = & $tarCmd.Source -tzf $OutputPath | Select-String -Pattern "^live-docker/\.env$|^live-docker/data/telemetry/.+|^live-docker/data/saves/.+"
+if ($badEntries) {
+    Remove-Item -Force $OutputPath
+    throw "安全拦截：归档中检测到敏感/测试文件: $($badEntries -join ', ')"
+}
+
+Write-Host "=== [4/4] 打包完成 ===" -ForegroundColor Green
+$pkg = Get-Item $OutputPath
+$sizeMb = [Math]::Round($pkg.Length / 1MB, 2)
+Write-Host ("归档路径: {0}" -f $pkg.FullName)
+Write-Host ("归档大小: {0} MB ({1} bytes)" -f $sizeMb, $pkg.Length)
+Write-Host ""
+Write-Host "上云上传与解压命令示例：" -ForegroundColor Cyan
+Write-Host ("  scp `"{0}`" user@YOUR_CLOUD_IP:~/" -f $pkg.FullName)
+Write-Host "  ssh user@YOUR_CLOUD_IP 'tar -xzf ~/live-docker-deploy.tar.gz && cd ~/live-docker && cp -n .env.example .env && chmod +x entrypoint.sh healthcheck.sh verify_cloud.sh app/DisasterSandbox.x86_64'"
+Write-Host "  # 编辑 ~/live-docker/.env 填入真实 RTMP_URL 与 API Key 后执行: ./verify_cloud.sh"

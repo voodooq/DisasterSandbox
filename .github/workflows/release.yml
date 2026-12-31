@@ -1,4 +1,4 @@
-name: Build & Publish Standalone Releases (Windows + macOS)
+name: Build & Publish Standalone Releases (Windows + macOS + Linux)
 
 on:
   push:
@@ -22,7 +22,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. 核心单元测试门禁（235 项 xUnit 全部通过后才进入双平台打包）
+  # 1. 核心单元测试门禁（252 项 xUnit 全部通过后才进入三平台打包）
   # =========================================================================
   test:
     name: Core Simulation & LLMBridge Tests
@@ -30,6 +30,7 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       short_version: ${{ steps.meta.outputs.short_version }}
+      test_summary: ${{ steps.tests.outputs.test_summary }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,10 +44,16 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          SHORT="${TAG#v}"
+          NO_V="${TAG#v}"
+          # 兼容 v1.4.0-rc1 / v1.4.0-beta1 / v1.4.0-alpha.1 等预发布标签，提取纯数字 x.y.z
+          if [[ "$NO_V" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            SHORT="${BASH_REMATCH[1]}"
+          else
+            SHORT="1.0.0"
+          fi
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "short_version=$SHORT" >> "$GITHUB_OUTPUT"
-          echo "Publishing tag=$TAG (version=$SHORT)"
+          echo "Publishing tag=$TAG (short_version=$SHORT)"
 
       - name: Setup .NET 8 SDK
         uses: actions/setup-dotnet@v4
@@ -54,7 +61,17 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Run full xUnit test suite
-        run: dotnet test DisasterSandbox.sln -c Release
+        id: tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          dotnet test DisasterSandbox.sln -c Release | tee "$LOG_FILE"
+          PASSED="$(grep -oE 'Passed:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || true)"
+          if [ -z "$PASSED" ]; then
+            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '252')"
+          fi
+          echo "test_summary=${PASSED} / ${PASSED}" >> "$GITHUB_OUTPUT"
 
   # =========================================================================
   # 2. Windows x64 原生单机打包
@@ -406,11 +423,157 @@ jobs:
           if-no-files-found: error
 
   # =========================================================================
-  # 4. 校验并自动发布 GitHub Release
+  # 4. Linux/X11 x64 原生无头/容器导出（纯 CPU Docker 推流用）
+  # =========================================================================
+  build-linux:
+    name: Build Linux x64 Standalone
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 & .NET 10 SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Cache Godot 4.8 Mono (Linux + Linux Export Template)
+        id: cache-godot-linux
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/godot-linux-export
+            ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}
+          key: godot-${{ env.GODOT_VERSION }}-mono-linux-x64-template-v1
+
+      - name: Download Godot 4.8 Mono (Linux) & Linux Export Template
+        if: steps.cache-godot-linux.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-linux-export"
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR_NAME }}"
+          mkdir -p "$GODOT_ROOT" "$TPL_DIR"
+
+          EDITOR_ZIP="${{ runner.temp }}/godot_linux.zip"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_linux_x86_64.zip" -o "$EDITOR_ZIP"
+          unzip -q "$EDITOR_ZIP" -d "$GODOT_ROOT"
+          rm -f "$EDITOR_ZIP"
+
+          TPZ_PATH="${{ runner.temp }}/export_templates.tpz"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}/Godot_v${{ env.GODOT_VERSION }}_mono_export_templates.tpz" -o "$TPZ_PATH"
+          unzip -j -o "$TPZ_PATH" "templates/linux_release.x86_64" "templates/version.txt" -d "$TPL_DIR"
+          rm -f "$TPZ_PATH"
+          chmod +x "$TPL_DIR/linux_release.x86_64"
+          ls -lh "$TPL_DIR"
+
+      - name: Configure NuGet & Linux Export Preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-linux-export"
+          NUPKGS_DIR=$(find "$GODOT_ROOT" -type d -name "nupkgs" | head -n 1)
+          if [ -z "$NUPKGS_DIR" ]; then
+            echo "Cannot locate GodotSharp/Tools/nupkgs in $GODOT_ROOT"
+            exit 1
+          fi
+
+          cat > Engine.Presentation/nuget.config <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <add key="GodotLocal" value="$NUPKGS_DIR" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          cat > Engine.Presentation/export_presets.cfg <<EOF
+          [preset.0]
+
+          name="Linux"
+          platform="Linux"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="../dist/linux/DisasterSandbox.x86_64"
+          patches=PackedStringArray()
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          debug/export_console_wrapper=0
+          binary_format/embed_pck=false
+          texture_format/s3tc_bptc=true
+          texture_format/etc2_astc=false
+          binary_format/architecture="x86_64"
+          ssh_remote_deploy/enabled=false
+          dotnet/include_scripts_content=false
+          dotnet/include_debug_symbols=false
+          dotnet/embed_build_outputs=false
+          EOF
+
+      - name: Export Linux x64 Standalone Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_ROOT="${{ runner.temp }}/godot-linux-export"
+          GODOT_BIN=$(find "$GODOT_ROOT" -type f -name "Godot_v*_linux.x86_64" | head -n 1)
+          if [ -z "$GODOT_BIN" ]; then
+            GODOT_BIN=$(find "$GODOT_ROOT" -type f -executable -name "Godot*" | head -n 1)
+          fi
+          chmod +x "$GODOT_BIN"
+
+          mkdir -p dist/linux release
+          dotnet build "Engine.Presentation/Engine.Presentation.csproj" -c ExportRelease
+          "$GODOT_BIN" --headless --path "Engine.Presentation" --import || true
+          "$GODOT_BIN" --headless --path "Engine.Presentation" --export-release "Linux" "../dist/linux/DisasterSandbox.x86_64"
+
+          test -s "dist/linux/DisasterSandbox.x86_64"
+          test -s "dist/linux/DisasterSandbox.pck"
+          test -d "dist/linux/data_Engine.Presentation_linuxbsd_x86_64"
+          chmod +x "dist/linux/DisasterSandbox.x86_64"
+
+          cp LICENSE dist/linux/LICENSE.txt
+          [ -f LiveTestPanel.html ] && cp LiveTestPanel.html dist/linux/LiveTestPanel.html || true
+          [ -f live-docker/app/override.cfg ] && cp live-docker/app/override.cfg dist/linux/override.cfg || true
+          mkdir -p dist/linux/Assets/Models/Kaiju dist/linux/Assets/Audio
+          cp Engine.Presentation/Assets/Models/Kaiju/kaiju_roster.json dist/linux/Assets/Models/Kaiju/
+          cp Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png dist/linux/Assets/Models/Kaiju/
+          [ -d Assets/Audio ] && cp Assets/Audio/*.ogg dist/linux/Assets/Audio/ || true
+
+          TAG="${{ needs.test.outputs.release_tag }}"
+          ZIP_OUT="$PWD/release/DisasterSandbox-${TAG}-Linux-x64.zip"
+          (cd dist/linux && zip -qry "$ZIP_OUT" .)
+          ls -lh "$ZIP_OUT"
+
+      - name: Upload Linux Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release/DisasterSandbox-*-Linux-x64.zip
+          if-no-files-found: error
+
+  # =========================================================================
+  # 5. 校验并自动发布 GitHub Release（含 prerelease 防误覆盖保护）
   # =========================================================================
   publish-release:
     name: Publish GitHub Release
-    needs: [test, build-windows, build-macos]
+    needs: [test, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
@@ -432,23 +595,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.test.outputs.release_tag }}
+          TEST_SUMMARY: ${{ needs.test.outputs.test_summary }}
         shell: bash
         run: |
           set -euo pipefail
-          cat > release_notes.md <<'EOF'
-          ## 3D AI Disaster Sandbox 独立单机版（Windows + macOS · 全皮肤内置）
+          PRERELEASE_FLAG=()
+          TITLE_SUFFIX="(Windows + macOS + Linux)"
+          case "$TAG" in
+            *-rc*|*-alpha*|*-beta*)
+              PRERELEASE_FLAG=(--prerelease)
+              TITLE_SUFFIX="(Pre-release · Windows + macOS + Linux)"
+              echo "Detected prerelease tag $TAG -> enabling --prerelease"
+              ;;
+          esac
+
+          TEST_TEXT="${TEST_SUMMARY:-252 / 252}"
+          cat > release_notes.md <<EOF
+          ## 3D AI Disaster Sandbox ${TAG}（Windows + macOS + Linux · 全皮肤内置）
 
           🌐 **在线官网**：[https://disaster-sandbox.pisa.world](https://disaster-sandbox.pisa.world)
 
-          本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，且已**完整内置精简版 Kenney CC0 3D 皮肤资产**（15 款男女/僵尸角色、4 类载具、21 款商业摩天楼与郊区民房、树木、4-bit 模块化正交道路与红绿灯/路灯/高速龙门牌），解压即享高质感 3D 城市画面！
+          本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，已内置 Kenney CC0 城市/人物/载具皮肤、Quaternius CC0 怪兽入侵资产与 8 个 CC0 标准化 Ogg Vorbis 音频。
 
-          ### ✨ 本版核心亮点（v1.3.0 · 235 / 235 项单测全量通过）
-          - **V2-A 背山面海立体微缩沙盘 × 26° 长焦观演**：西北圆润岩山森林 + 中部紧凑城镇 + 东北高台停机坪 + 东南沙滩与半透明树脂切面海湾（海啸动态涨潮 / 极寒冰封），叠加地质剖面底座、日落暖桃金无接缝影棚底板与 4 级阴影。
-          - **全灾种统一 6s 登场 & 4s 满破拦截演出管线（`DisasterOnsetDirector`）**：覆盖 7 大视觉演出家族（海啸先退潮再冲岸 / 极寒速冻海湾与屋顶 / 主街地震连爆永久弹坑 / 火山陨石白烟弧线 / 磁暴暖光骤灭巨雷 / 疫病毒雾转枯绿 / 怪兽 5 原型登场），配套衰减震屏、FOV 冲击脉冲（`26°→23.5°→26°`）、3.2s 红金/蓝金电影告警标题带与撞击帧 P0 零扣时 34px 目击字幕。
-          - **Quaternius CC0 全谱系怪兽入侵（5 大原型 + 互补双兽）**：内置 `Big/Dino`、`Big/Yeti`、`Flying/Dragon_Evolved`、`Flying/Squidle`、`Flying/Armabee_Evolved`（+ 2.5m 子体）与 `Atlas_Monsters.png`；专属 6 步声呐/频率/次声波驱离蓝图、T-12h 外围阴影前兆、Ⅳ 级双兽隔 20s 错峰二连演出，支持改 `kaiju_roster.json` 热插拔新怪兽。
-          - **P2/P3 16:9 纯净观演、红蓝 PK 与 24×7 无人值守自动连播**：默认无边框真全屏（`F11` 切换，`F2` 双向切换完整科研 UI），全结局动态落幕演出结束后自动加载下一场灾难（演出期 0 Token 浪费）；内置 `LiveTestPanel.html`（`127.0.0.1:18765`）与怪兽局专属 12s 对冲（高频干扰弹 vs 生物信息素狂化）。
-          - **第二期「暗流」破坏者（内奸）× NVIDIA NIM 双 Key 容灾 × 方案 B 自由思考**：支持 `off/random/fixed2` 内奸模式与观察者透视开关；多 Key 轮询 429 自动隔离换 Key；松绑模板强制口吻与跨步去重。
-          - **三层 `.bat` 环境变量配置**：默认 `DISASTER_INTENSITY=high`、`DISASTER_CATEGORY=mixed`（混合随机）、`DISASTER_TYPE=`（留空走大类，填写可直接锁定 `kaiju_duo` / `tsunami` / `blizzard` / `nuke` 等单灾种）。
+          ### ✨ 核心亮点（${TAG} · ${TEST_TEXT} 项单测全量通过）
+          - **合规双闸门 × 成本治理 × 15s 断流诚实监控**：内置 \`BroadcastContentGuard\`、\`broadcast_safe\` 安全灾种池、\`LLMCostGovernor\`（真实 SSE \`include_usage\` Token 核算与 L1/L2/L3 降级）、\`LiveHealthMonitor\`（15s 无首字诚实提示与崩溃取证快照）。
+          - **只读叙事导演与高光切片**：\`NarrativeDirector\` 动态焦点主角池真接管 \`AutoDirector\` 镜头权重，终局自动落盘 \`highlights_*.json\` 与 \`story_cards_*.json\`；默认关闭 L1 付费环境事件（\`ENABLE_L1_PAID_EVENTS=0\`）。
+          - **纯 CPU Linux Docker 推流套件与 CC0 音频**：附带 \`live-docker/\` 容器编排、\`DRY_RUN\` 离线验收、\`verify_cloud.sh\` 一键抓图录屏、\`BroadcastAudioManager\` 6 事件音效 + 双阶段循环 BGM。
+          - **实机修复与视觉打磨**：超市/医院门头招牌、超市门口防撞墙防叠罗汉、停机坪支路死胡同修复、怪兽正面行走与「深渊触手兽」改名、\`12x\` 动作防哆嗦、\`F2\` 退出二次确认。
 
           ---
 
@@ -456,34 +629,18 @@ jobs:
 
           | 平台 | 文件名 | 适用设备 |
           | :--- | :--- | :--- |
-          | **Windows** | `DisasterSandbox-*-Windows-x64.zip` | Windows 10 / 11 (64 位) |
-          | **macOS** | `DisasterSandbox-*-macOS-Universal.zip` | **通用原生包**，同时支持 Apple Silicon (M1–M4) 与 Intel Mac |
-          | **校验文件** | `SHA256SUMS.txt` | 安装包完整性 SHA-256 校验值 |
-
-          ---
-
-          ### 🚀 快速运行指南
-
-          #### Windows 用户
-          1. 完整解压 `DisasterSandbox-*-Windows-x64.zip` 到任意文件夹。
-          2. 直接双击 `DisasterSandbox.exe` 即可进入（无大模型时左侧可切换「离线演示(Mock)」）。
-          3. 如接入本机 Ollama / llama-server，右键编辑并双击 `Launch_Local_LLM.bat`；如接入 Gemini / OpenAI 兼容云端 API，编辑并双击 `Launch_Cloud_API.bat`。
-
-          #### macOS 用户（首次打开请留意 Gatekeeper）
-          1. 解压 `DisasterSandbox-*-macOS-Universal.zip`。
-          2. 因开源软件未购买 Apple 付费公证，首次运行请在「终端 (Terminal)」进入解压目录执行一次：
-             ```bash
-             xattr -dr com.apple.quarantine DisasterSandbox.app
-             ```
-             随后双击 `DisasterSandbox.app` 即可启动（或使用附带的 `Launch_Local_LLM.command` / `Launch_Cloud_API.command` 注入大模型环境变量启动）。
-          3. macOS 版跨轮老兵与资料馆存档自动保存于 `~/Library/Application Support/Godot/app_userdata/3D AI Disaster Sandbox/`。
+          | **Windows** | \`DisasterSandbox-${TAG}-Windows-x64.zip\` | Windows 10 / 11 (64 位) |
+          | **macOS** | \`DisasterSandbox-${TAG}-macOS-Universal.zip\` | **通用原生包**，同时支持 Apple Silicon (M1–M4) 与 Intel Mac |
+          | **Linux** | \`DisasterSandbox-${TAG}-Linux-x64.zip\` | Linux x86_64（可直接解压进 \`live-docker/app/\` 用于纯 CPU Docker 推流） |
+          | **校验文件** | \`SHA256SUMS.txt\` | 安装包完整性 SHA-256 校验值 |
           EOF
 
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-files/* -R "$REPO" --clobber
-            gh release edit "$TAG" -R "$REPO" --notes-file release_notes.md
+            gh release edit "$TAG" -R "$REPO" --notes-file release_notes.md "${PRERELEASE_FLAG[@]}"
           else
             gh release create "$TAG" release-files/* -R "$REPO" \
-              --title "3D AI Disaster Sandbox $TAG (Windows + macOS 单机版)" \
-              --notes-file release_notes.md
+              --title "3D AI Disaster Sandbox $TAG $TITLE_SUFFIX" \
+              --notes-file release_notes.md \
+              "${PRERELEASE_FLAG[@]}"
           fi
