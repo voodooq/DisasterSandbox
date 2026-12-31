@@ -25,6 +25,7 @@
 | `Assets/Audio/kaiju_roar.ogg` | `https://freesound.org/people/icyjim/sounds/476083/`<br>(`https://cdn.freesound.org/previews/476/476083_5626564-hq.mp3`) | `icyjim` | CC0 1.0 | 2026-12-31 | 4.50s | 71,616 B | -14.0 LUFS | `F8A61182D2C5F3EA8236CA84BF6F4E2D66884D746BF28F0834E846643EC42514` |
 | `Assets/Audio/clue_cleared.ogg` | `https://freesound.org/people/Qvantor/sounds/878611/`<br>(`https://cdn.freesound.org/previews/878/878611_19512113-hq.mp3`) | `Qvantor` | CC0 1.0 | 2026-12-31 | 2.00s | 39,518 B | -18.0 LUFS | `81DFE1139699B073609DADEAB5921CE73B88591173D58CE3E2B03F10C1FC66F6` |
 | `Assets/Audio/victory_cheer.ogg` | `https://freesound.org/s/456966/`<br>(`https://cdn.freesound.org/previews/456/456966_6456158-hq.mp3`) | `FunWithSound` | CC0 1.0 | 2026-12-31 | 4.50s | 83,782 B | -16.0 LUFS | `CAFB2E3AF2511129F0D41B3FF9289B3CD5935CFC027F04A940C8439E2B9655D2` |
+| `Assets/Audio/bgm_calm_loop.ogg` | `https://opengameart.org/content/meadow-thoughts`<br>(`https://opengameart.org/sites/default/files/Meadow%20Thoughts.ogg`) | `Écrivain` | CC0 1.0 | 2026-12-31 | 149.80s | 1,546,648 B | -26.5 LUFS | `9A21D7637C57131ABC9B33C3D4F0A8C2B68A9852F80E68CD8200A1A47F3FDE66` |
 | `Assets/Audio/bgm_tension_loop.ogg` | `https://opengameart.org/content/insistent-background-loop`<br>(`https://opengameart.org/sites/default/files/Insistent_0.ogg`) | `yd` | CC0 1.0 | 2026-12-31 | 128.70s | 1,748,882 B | -26.0 LUFS | `96CBF8D9D385E4F62F71949DAB09B0D69FC855024C422434F0021E45FA8998BC` |
 | `Assets/Audio/bgm_calamity_loop.ogg` | `https://opengameart.org/content/determined-pursuit-epic-orchestra-loop`<br>(`https://opengameart.org/sites/default/files/determined_pursuit_loop.wav`) | `Emma_MA` | CC0 1.0 | 2026-12-31 | 108.00s | 2,201,926 B | -24.0 LUFS | `AA6EB3F4706F59D9C3E00D151CEEA666EFDB18856873B078D58514A7C7D3E29B` |
 | `Assets/Audio/heli_takeoff.ogg` | `https://freesound.org/people/peridactyloptrix/sounds/188820/`<br>(`https://cdn.freesound.org/previews/188/188820_2737063-hq.mp3`) | `peridactyloptrix` | CC0 1.0 | 2026-12-31 | 9.50s | 124,917 B | -16.0 LUFS | `413C24F80CFF2F45068B0AE46DFA425154C0832976008A0BE45C48CFDCD36057` |
@@ -34,7 +35,7 @@
 | `Assets/Audio/veh_emergency_loop.ogg` | `https://freesound.org/people/sapperlapje/sounds/819369/`<br>(`https://cdn.freesound.org/previews/819/819369_1962855-hq.mp3`) | `sapperlapje` | CC0 1.0 | 2026-12-31 | 11.00s | 176,387 B | -19.0 LUFS | `586CA6026ABFAAF9FBDCD2743CCA4215DD8CA34A609108D3AA4FDEDCD0EA24CA` |
 | `Assets/Audio/defeat_sting.ogg` | `https://freesound.org/people/HarDuKK/sounds/412053/`<br>(`https://cdn.freesound.org/previews/412/412053_3730202-hq.mp3`) | `HarDuKK` | CC0 1.0 | 2026-12-31 | 5.00s | 90,041 B | -16.0 LUFS | `413E6A4FE879D35356D812625042145BD1DE544E00D56EC58E193FD648E700EE` |
 
-> 同步状态：以上 **14 个** `.ogg` 文件已同步复制至 `DisasterSandbox_Release/Assets/Audio/` 与 `live-docker/data/audio/`；`alert_ping` 为可选独立提示音槽位，本次未下载（代码缺文件自动静默降级）。
+> 同步状态：以上 **15 个** `.ogg` 文件已同步复制至 `DisasterSandbox_Release/Assets/Audio/` 与 `live-docker/data/audio/`；`alert_ping` 为可选独立提示音槽位，本次未下载（代码缺文件自动静默降级）。
 
 ## 审查行动清单（Phase 0 退出前确认）
 - [ ] 在私有归档中留存 Kenney 与 Quaternius CC0 页面快照与下载来源链接。

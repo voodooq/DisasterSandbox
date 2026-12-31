@@ -32,9 +32,22 @@ if (-not (Test-Path $overrideCfg)) {
     $missing.Add("缺少纯 CPU 渲染覆盖配置: $overrideCfg")
 }
 
-$oggCount = (Get-ChildItem -Path $audioDir -Filter "*.ogg" -File -ErrorAction SilentlyContinue).Count
-if ($oggCount -lt 8) {
-    $missing.Add("live-docker/data/audio/ 下仅找到 $oggCount 个 .ogg（预期 8 个 CC0 音频，请先运行 scripts/process_cc0_audio.py）")
+$requiredAudioFiles = @(
+    "ambient_city.ogg",
+    "alarm.ogg",
+    "onset_impact.ogg",
+    "kaiju_roar.ogg",
+    "clue_cleared.ogg",
+    "victory_cheer.ogg",
+    "bgm_calm_loop.ogg",
+    "bgm_tension_loop.ogg",
+    "bgm_calamity_loop.ogg"
+)
+foreach ($af in $requiredAudioFiles) {
+    $afPath = Join-Path $audioDir $af
+    if (-not (Test-Path $afPath)) {
+        $missing.Add("缺少必需 CC0 音频: $afPath")
+    }
 }
 
 $rosterJson = Join-Path $modelsDir "kaiju_roster.json"

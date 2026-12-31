@@ -5,20 +5,33 @@ using Godot;
 
 namespace Engine.Presentation.Audio;
 
+public enum BgmPhase : byte
+{
+	Calm = 0,     // 前期舒缓柔和背景乐（T > 8.0h 或满破大捷）
+	Tension = 1,  // 临爆前紧迫预警乐（0 < T <= 8.0h）
+	Calamity = 2  // 灾爆高潮史诗配乐（T <= 0h）
+}
+
 /// <summary>
-/// CC0 轻量音频管理器（Phase 1 首期方案：环境底噪 + 可选循环 BGM + 关键事件音效，彻底放弃全员实时 TTS）：
+/// CC0 轻量音频管理器（Phase 1 首期方案：环境底噪 + 三段式循环 BGM + 关键事件音效，彻底放弃全员实时 TTS）：
 /// - 优先从运行目录外置 Assets/Audio/ 热加载 .ogg（推荐，Godot 4 跨平台导出最稳）并兼容 .wav 回退（免重导 .pck，严格受 docs/asset-license-ledger.md CC0 台账约束）；
-/// - 覆盖常驻底噪 ambient_city、可选双阶段循环 BGM（bgm_tension_loop / bgm_calamity_loop）与 6 个事件音效：
+/// - 覆盖常驻底噪 ambient_city、三段式循环 BGM（bgm_calm_loop / bgm_tension_loop / bgm_calamity_loop）与 6 个事件音效：
 ///   alarm / onset_impact / kaiju_roar / clue_cleared / victory_cheer / alert_ping；
 /// - 未放置音频文件时静默安全降级，绝不抛异常或阻塞纯 CPU 容器推流（PulseAudio 虚拟声卡照常工作）。
 /// </summary>
 public partial class BroadcastAudioManager : Node
 {
+	private const float CalmTargetDb = 3.5f;
+	private const float TensionTargetDb = 3.5f;
+	private const float CalamityTargetDb = 3.0f;
+	private const float SilentDb = -42.0f;
+
 	private AudioStreamPlayer? _ambientPlayer;
+	private AudioStreamPlayer? _bgmCalmPlayer;
 	private AudioStreamPlayer? _bgmTensionPlayer;
 	private AudioStreamPlayer? _bgmCalamityPlayer;
 	private AudioStreamPlayer? _heliTakeoffPlayer;
-	private bool _isCalamityPhase;
+	private BgmPhase _bgmPhase = BgmPhase.Calm;
 	private string? _activeVehicleKey;
 	private float _heliTakeoffBaseDb = 2.0f;
 	private readonly Dictionary<string, AudioStreamPlayer> _sfxPlayers = new(StringComparer.OrdinalIgnoreCase);
@@ -30,6 +43,7 @@ public partial class BroadcastAudioManager : Node
 		_sfxPlayers.Count
 		+ _vehiclePlayers.Count
 		+ (_ambientPlayer?.Stream != null ? 1 : 0)
+		+ (_bgmCalmPlayer?.Stream != null ? 1 : 0)
 		+ (_bgmTensionPlayer?.Stream != null ? 1 : 0)
 		+ (_bgmCalamityPlayer?.Stream != null ? 1 : 0)
 		+ (_heliTakeoffPlayer?.Stream != null ? 1 : 0);
@@ -53,8 +67,16 @@ public partial class BroadcastAudioManager : Node
 			_ambientPlayer = null;
 		}
 
-		// 可选 BGM（文件存在即自动无缝循环播放；缺文件静默跳过，零报错）
-		_bgmTensionPlayer = new AudioStreamPlayer { Name = "BgmTensionLoop", VolumeDb = 4.0f };
+		// 三段式循环 BGM：前期柔和舒畅（bgm_calm_loop） → 临爆紧迫预警（bgm_tension_loop） → 灾爆高潮（bgm_calamity_loop）
+		_bgmCalmPlayer = new AudioStreamPlayer { Name = "BgmCalmLoop", VolumeDb = CalmTargetDb };
+		AddChild(_bgmCalmPlayer);
+		if (!TryLoadLoopClip(audioDir, "bgm_calm_loop", _bgmCalmPlayer))
+		{
+			_bgmCalmPlayer.QueueFree();
+			_bgmCalmPlayer = null;
+		}
+
+		_bgmTensionPlayer = new AudioStreamPlayer { Name = "BgmTensionLoop", VolumeDb = _bgmCalmPlayer != null ? SilentDb : TensionTargetDb };
 		AddChild(_bgmTensionPlayer);
 		if (!TryLoadLoopClip(audioDir, "bgm_tension_loop", _bgmTensionPlayer))
 		{
@@ -62,7 +84,7 @@ public partial class BroadcastAudioManager : Node
 			_bgmTensionPlayer = null;
 		}
 
-		_bgmCalamityPlayer = new AudioStreamPlayer { Name = "BgmCalamityLoop", VolumeDb = 3.0f };
+		_bgmCalamityPlayer = new AudioStreamPlayer { Name = "BgmCalamityLoop", VolumeDb = SilentDb };
 		AddChild(_bgmCalamityPlayer);
 		if (!TryLoadLoopClip(audioDir, "bgm_calamity_loop", _bgmCalamityPlayer))
 		{
@@ -123,17 +145,36 @@ public partial class BroadcastAudioManager : Node
 		GD.Print(
 			$"[BroadcastAudioManager] 就绪: dir={audioDir} | loaded={LoadedClipCount} | " +
 			$"ambient={(_ambientPlayer != null ? $"ok({(_ambientPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
+			$"bgmCalm={(_bgmCalmPlayer != null ? $"ok({(_bgmCalmPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
 			$"bgmTension={(_bgmTensionPlayer != null ? $"ok({(_bgmTensionPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
 			$"bgmCalamity={(_bgmCalamityPlayer != null ? "ok" : "none")} | sfx={_sfxPlayers.Count} | veh={_vehiclePlayers.Count} | heli={(_heliTakeoffPlayer != null ? "ok" : "none")}");
 	}
 
-	/// <summary>
-	/// 切换灾前解谜 / 灾爆高潮循环 BGM 阶段（已处于目标阶段时幂等跳过，避免重头播放）
-	/// </summary>
-	public void SetBgmPhase(bool isCalamity)
+	public override void _Process(double delta)
 	{
-		if (_isCalamityPhase == isCalamity) return;
-		_isCalamityPhase = isCalamity;
+		if (IsMuted) return;
+		float dt = Math.Clamp((float)delta, 0.001f, 0.25f);
+		float blend = 1f - MathF.Exp(-2.2f * dt); // 约 1.8s 柔和交叉淡入淡出，彻底消除切歌咔哒声
+		AudioStreamPlayer? target = ResolveActiveBgmPlayer();
+
+		FadeBgmSlot(_bgmCalmPlayer, target == _bgmCalmPlayer, CalmTargetDb, blend);
+		FadeBgmSlot(_bgmTensionPlayer, target == _bgmTensionPlayer, TensionTargetDb, blend);
+		FadeBgmSlot(_bgmCalamityPlayer, target == _bgmCalamityPlayer, CalamityTargetDb, blend);
+	}
+
+	/// <summary>
+	/// 兼容旧双阶段开关：灾爆时切至 Calamity，其余按 Calm 柔和音乐处理
+	/// </summary>
+	public void SetBgmPhase(bool isCalamity) =>
+		SetBgmStage(isCalamity ? BgmPhase.Calamity : BgmPhase.Calm);
+
+	/// <summary>
+	/// 三段式平滑切换 BGM 阶段（Calm 舒缓破局 → Tension 临爆紧迫 → Calamity 灾爆高潮）
+	/// </summary>
+	public void SetBgmStage(BgmPhase phase)
+	{
+		if (_bgmPhase == phase) return;
+		_bgmPhase = phase;
 		SyncBgmPlayback();
 	}
 
@@ -142,6 +183,8 @@ public partial class BroadcastAudioManager : Node
 		IsMuted = muted;
 		if (_ambientPlayer != null)
 			_ambientPlayer.StreamPaused = muted;
+		if (_bgmCalmPlayer != null)
+			_bgmCalmPlayer.StreamPaused = muted;
 		if (_bgmTensionPlayer != null)
 			_bgmTensionPlayer.StreamPaused = muted;
 		if (_bgmCalamityPlayer != null)
@@ -212,18 +255,42 @@ public partial class BroadcastAudioManager : Node
 		player.Play();
 	}
 
+	private AudioStreamPlayer? ResolveActiveBgmPlayer() => _bgmPhase switch
+	{
+		BgmPhase.Calamity => _bgmCalamityPlayer ?? _bgmTensionPlayer ?? _bgmCalmPlayer,
+		BgmPhase.Tension  => _bgmTensionPlayer ?? _bgmCalmPlayer ?? _bgmCalamityPlayer,
+		_                 => _bgmCalmPlayer ?? _bgmTensionPlayer ?? _bgmCalamityPlayer
+	};
+
+	private static void FadeBgmSlot(AudioStreamPlayer? player, bool isTarget, float targetDb, float blend)
+	{
+		if (player?.Stream == null) return;
+		if (isTarget)
+		{
+			if (!player.Playing)
+			{
+				player.VolumeDb = -28.0f;
+				player.Play();
+			}
+			player.VolumeDb = Mathf.Lerp(player.VolumeDb, targetDb, blend);
+		}
+		else if (player.Playing)
+		{
+			player.VolumeDb = Mathf.Lerp(player.VolumeDb, SilentDb, blend);
+			if (player.VolumeDb <= -38.0f)
+				player.Stop();
+		}
+	}
+
 	private void SyncBgmPlayback()
 	{
 		if (IsMuted) return;
-
-		var active = _isCalamityPhase ? _bgmCalamityPlayer : _bgmTensionPlayer;
-		var inactive = _isCalamityPhase ? _bgmTensionPlayer : _bgmCalamityPlayer;
-
-		if (inactive != null && inactive.Playing)
-			inactive.Stop();
-
+		var active = ResolveActiveBgmPlayer();
 		if (active?.Stream != null && !active.Playing)
+		{
+			active.VolumeDb = -24.0f;
 			active.Play();
+		}
 	}
 
 	private static string? ResolveAudioDir(string? baseDir)
