@@ -60,6 +60,22 @@ foreach ($af in $requiredAudioFiles) {
     }
 }
 
+$requiredOpsScripts = @(
+    "entrypoint.sh",
+    "healthcheck.sh",
+    "verify_cloud.sh",
+    "update_release.sh",
+    "ops_watchdog.sh",
+    "emergency_stop.sh",
+    "telemetry_report.py"
+)
+foreach ($opsFile in $requiredOpsScripts) {
+    $opsPath = Join-Path $liveDockerDir $opsFile
+    if (-not (Test-Path $opsPath)) {
+        $missing.Add("缺少必需运维脚本: $opsPath")
+    }
+}
+
 $rosterJson = Join-Path $modelsDir "kaiju_roster.json"
 $atlasPng = Join-Path $modelsDir "Atlas_Monsters.png"
 if (-not (Test-Path $rosterJson) -or -not (Test-Path $atlasPng)) {
@@ -86,7 +102,7 @@ foreach ($placeholder in @(
 }
 
 # 强制校验 Linux 脚本为 LF 行尾
-foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh", "update_release.sh")) {
+foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh", "update_release.sh", "ops_watchdog.sh", "emergency_stop.sh")) {
     $shPath = Join-Path $liveDockerDir $shName
     if (Test-Path $shPath) {
         $raw = [System.IO.File]::ReadAllText($shPath)
