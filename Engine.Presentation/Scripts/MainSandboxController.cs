@@ -250,13 +250,15 @@ public partial class MainSandboxController : Node3D
 			_cloudCpuLiteMode);
 
 		// 跨局持久化「城市抗灾资料馆」与「幸存者代际传承仓库」：
-		// - Windows 独立发布版存放在 exe 同级目录（绿色便携）；
+		// 注意 Godot 4 导出发行版应使用 !OS.HasFeature("editor")（OS.HasFeature("standalone") 在 4.8 PCK 导出下可能返回 false 导致退回 res://..！）；
+		// - Windows/Linux 独立发布版存放在 exe 同级目录（容器内即 /app）；
 		// - macOS 独立 .app 受 App Translocation 只读沙盒保护，存入标准可写 UserDataDir；
 		// - 编辑器态存放在项目根目录旁。
-		string dataDir = OS.HasFeature("standalone")
+		string dataDir = !OS.HasFeature("editor")
 			? (OS.HasFeature("macos") ? OS.GetUserDataDir() : OS.GetExecutablePath().GetBaseDir())
 			: ProjectSettings.GlobalizePath("res://..");
 		_dataDir = dataDir;
+		GD.Print($"[MainSandboxController] 数据目录 _dataDir = {_dataDir} (isEditor={OS.HasFeature("editor")})");
 		_kaijuRenderer = new KaijuRenderer { Name = "KaijuRenderer" };
 		AddChild(_kaijuRenderer);
 		_kaijuRenderer.Initialize(_dataDir, _cloudCpuLiteMode);

@@ -35,6 +35,8 @@ CivilizationRelicBank.json
 test_logs/
 raw_audio/
 live-docker/data/
+live-docker/app/*
+!live-docker/app/override.cfg
 .env
 .env.*
 !.env.example

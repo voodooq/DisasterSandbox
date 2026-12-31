@@ -29,14 +29,16 @@ public partial class BroadcastAudioManager : Node
 
 	public void Initialize(string? baseDir)
 	{
-		string audioDir = string.IsNullOrWhiteSpace(baseDir)
-			? Path.Combine(ProjectSettings.GlobalizePath("res://"), "Assets", "Audio")
-			: Path.Combine(baseDir, "Assets", "Audio");
-
-		if (!Directory.Exists(audioDir))
+		string? audioDir = ResolveAudioDir(baseDir);
+		if (string.IsNullOrEmpty(audioDir))
+		{
+			GD.PushWarning($"[BroadcastAudioManager] 未找到音频目录 (baseDir={baseDir}, exeDir={OS.GetExecutablePath().GetBaseDir()})");
 			return;
+		}
 
-		_ambientPlayer = new AudioStreamPlayer { Name = "AmbientBed", VolumeDb = -10f };
+		// 注：Assets/Audio/*.ogg 已由 FFmpeg loudnorm 完成响度分层（ambient -28 / tension -26 / calamity -24 / sfx -14~-18 LUFS），
+		// 切勿再叠加 -10/-8 dB 大幅衰减（否则实测仅 -37 dB，普通 Windows 外放几乎听不见）；此处仅做轻度增益平衡。
+		_ambientPlayer = new AudioStreamPlayer { Name = "AmbientBed", VolumeDb = 3.0f };
 		AddChild(_ambientPlayer);
 		if (!TryLoadLoopClip(audioDir, "ambient_city", _ambientPlayer))
 		{
@@ -45,7 +47,7 @@ public partial class BroadcastAudioManager : Node
 		}
 
 		// 可选 BGM（文件存在即自动无缝循环播放；缺文件静默跳过，零报错）
-		_bgmTensionPlayer = new AudioStreamPlayer { Name = "BgmTensionLoop", VolumeDb = -8f };
+		_bgmTensionPlayer = new AudioStreamPlayer { Name = "BgmTensionLoop", VolumeDb = 4.0f };
 		AddChild(_bgmTensionPlayer);
 		if (!TryLoadLoopClip(audioDir, "bgm_tension_loop", _bgmTensionPlayer))
 		{
@@ -53,7 +55,7 @@ public partial class BroadcastAudioManager : Node
 			_bgmTensionPlayer = null;
 		}
 
-		_bgmCalamityPlayer = new AudioStreamPlayer { Name = "BgmCalamityLoop", VolumeDb = -6f };
+		_bgmCalamityPlayer = new AudioStreamPlayer { Name = "BgmCalamityLoop", VolumeDb = 3.0f };
 		AddChild(_bgmCalamityPlayer);
 		if (!TryLoadLoopClip(audioDir, "bgm_calamity_loop", _bgmCalamityPlayer))
 		{
@@ -65,7 +67,7 @@ public partial class BroadcastAudioManager : Node
 		for (int i = 0; i < sfxKeys.Length; i++)
 		{
 			string key = sfxKeys[i];
-			var player = new AudioStreamPlayer { Name = $"Sfx_{key}", VolumeDb = -2f };
+			var player = new AudioStreamPlayer { Name = $"Sfx_{key}", VolumeDb = 0.0f };
 			if (TryLoadClip(Path.Combine(audioDir, $"{key}.ogg"), player, loop: false) ||
 			    TryLoadClip(Path.Combine(audioDir, $"{key}.wav"), player, loop: false))
 			{
@@ -84,6 +86,12 @@ public partial class BroadcastAudioManager : Node
 				_ambientPlayer.Play();
 			SyncBgmPlayback();
 		}
+
+		GD.Print(
+			$"[BroadcastAudioManager] 就绪: dir={audioDir} | loaded={LoadedClipCount} | " +
+			$"ambient={(_ambientPlayer != null ? $"ok({(_ambientPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
+			$"bgmTension={(_bgmTensionPlayer != null ? $"ok({(_bgmTensionPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
+			$"bgmCalamity={(_bgmCalamityPlayer != null ? "ok" : "none")} | sfx={_sfxPlayers.Count}");
 	}
 
 	/// <summary>
@@ -126,6 +134,24 @@ public partial class BroadcastAudioManager : Node
 
 		if (active?.Stream != null && !active.Playing)
 			active.Play();
+	}
+
+	private static string? ResolveAudioDir(string? baseDir)
+	{
+		string[] candidates =
+		{
+			string.IsNullOrWhiteSpace(baseDir) ? string.Empty : Path.Combine(baseDir, "Assets", "Audio"),
+			Path.Combine(OS.GetExecutablePath().GetBaseDir(), "Assets", "Audio"),
+			Path.Combine(Directory.GetCurrentDirectory(), "Assets", "Audio"),
+			Path.Combine(ProjectSettings.GlobalizePath("res://"), "Assets", "Audio")
+		};
+		for (int i = 0; i < candidates.Length; i++)
+		{
+			string dir = candidates[i];
+			if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+				return Path.GetFullPath(dir);
+		}
+		return null;
 	}
 
 	private static bool TryLoadLoopClip(string audioDir, string stem, AudioStreamPlayer target)
