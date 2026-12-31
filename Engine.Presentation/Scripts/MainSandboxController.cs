@@ -43,6 +43,7 @@ public partial class MainSandboxController : Node3D
 	private DisasterArchiveLibrary _archiveLibrary = null!;
 	private CivilizationRelicBank _relicBank = null!;
 	private SurvivorLineageStore _lineageStore = null!;
+	private TorchLineageBank _torchBank = null!;
 	private CivilizationRelic? _inspectedRelic;
 	private AppearanceGene[] _genes = Array.Empty<AppearanceGene>();
 	private string _activeDisasterTitle = "城市特大火灾";
@@ -144,6 +145,7 @@ public partial class MainSandboxController : Node3D
 	private bool _envDisasterTypeUsed;
 	private OptionButton _optMaxKols = null!;
 	private OptionButton _optSaboteurMode = null!;
+	private OptionButton _optPovArchetype = null!;
 	private CheckBox _chkObserverRevealSaboteur = null!;
 	private VBoxContainer _saboteurRevealBox = null!;
 	private Label _lblSaboteurRevealHint = null!;
@@ -163,6 +165,8 @@ public partial class MainSandboxController : Node3D
 	private float _preloadElapsedSec;
 	private readonly List<string> _preloadRecentAwakenings = new(4);
 	private string _dataDir = string.Empty;
+	private string _saveDir = string.Empty;
+	private string _telemetryDir = string.Empty;
 	private RunTelemetryLogger? _telemetryLogger;
 	private readonly LivePkEngine _livePkEngine = new();
 	private LiveInteractionGateway? _liveGateway;
@@ -264,9 +268,16 @@ public partial class MainSandboxController : Node3D
 		_kaijuRenderer = new KaijuRenderer { Name = "KaijuRenderer" };
 		AddChild(_kaijuRenderer);
 		_kaijuRenderer.Initialize(_dataDir, _cloudCpuLiteMode);
-		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(dataDir, "DisasterArchiveLibrary.json"));
-		_relicBank = CivilizationRelicBank.LoadOrCreate(System.IO.Path.Combine(dataDir, "CivilizationRelicBank.json"));
-		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(dataDir, "SurvivorLineage.json"));
+		_archiveLibrary = DisasterArchiveLibrary.LoadOrCreate(System.IO.Path.Combine(ResolveSaveDir(dataDir), "DisasterArchiveLibrary.json"));
+		_relicBank = CivilizationRelicBank.LoadOrCreate(System.IO.Path.Combine(ResolveSaveDir(dataDir), "CivilizationRelicBank.json"));
+		_lineageStore = SurvivorLineageStore.LoadOrCreate(System.IO.Path.Combine(ResolveSaveDir(dataDir), "SurvivorLineage.json"));
+		_saveDir = ResolveSaveDir(dataDir);
+		_telemetryDir = ResolveTelemetryDir(dataDir);
+		string torchSaveDir = System.Environment.GetEnvironmentVariable("TORCH_SAVE_DIR")?.Trim() ?? string.Empty;
+		if (string.IsNullOrWhiteSpace(torchSaveDir))
+			torchSaveDir = _saveDir;
+		_torchBank = TorchLineageBank.LoadOrCreate(System.IO.Path.Combine(torchSaveDir, "TorchLineageBank.json"));
+		_livePkEngine.LoadDetectiveLeaderboard(System.IO.Path.Combine(_saveDir, "DetectiveLeaderboard.json"));
 
 		// 可配置本地并发推理（读取环境变量 LLM_MAX_PARALLEL，范围 1~4；本地 8GB 显存 Strata/Ollama 默认 1 并发 + 静态前缀缓存吞吐最优且零排队延迟）
 		int maxParallel = 1;
@@ -333,6 +344,25 @@ public partial class MainSandboxController : Node3D
 
 		StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster?.Selected ?? 0);
 	}
+
+	private static string ResolveWritableDir(string envKey, string dockerDir, string fallbackPath)
+	{
+		string? envDir = System.Environment.GetEnvironmentVariable(envKey)?.Trim();
+		if (!string.IsNullOrWhiteSpace(envDir))
+		{
+			try { System.IO.Directory.CreateDirectory(envDir); } catch { }
+			return envDir;
+		}
+		if (System.IO.Directory.Exists(dockerDir))
+			return dockerDir;
+		return fallbackPath;
+	}
+
+	private static string ResolveSaveDir(string dataDir) =>
+		ResolveWritableDir("SAVE_DIR", "/data/saves", dataDir);
+
+	private static string ResolveTelemetryDir(string dataDir) =>
+		ResolveWritableDir("TELEMETRY_DIR", "/data/telemetry", System.IO.Path.Combine(dataDir, "test_logs"));
 
 	/// <summary>
 	/// 检测启动参数是否包含 --cloud-cpu-lite（2核4G 无 GPU Linux 云端极简渲染开关）
@@ -411,6 +441,21 @@ public partial class MainSandboxController : Node3D
 			if (key.Keycode == Key.F2)
 			{
 				ToggleBroadcastMode();
+				GetViewport().SetInputAsHandled();
+				return;
+			}
+
+			// F4：POV 主角跟拍锁定 ↔ 自由自动导播 无缝切换
+			if (key.Keycode == Key.F4)
+			{
+				bool following = _autoDirector.TogglePovFollowMode();
+				_broadcastHud?.PushKillfeedEvent(new BroadcastEvent(
+					BroadcastEventTier.B_Milestone,
+					60,
+					"pov_follow_toggle",
+					following ? "已开启 POV 主角锁定跟拍 (F4 切换)" : "已切换为自由自动导播 (F4 切换)",
+					_engine?.Torch.CurrentBearerNpcId ?? -1,
+					0f, 0f, false, _broadcastClockSec));
 				GetViewport().SetInputAsHandled();
 				return;
 			}
@@ -654,6 +699,7 @@ public partial class MainSandboxController : Node3D
 		DrainKaijuBroadcastEvents();
 		ProcessDisasterOnsetCinematics(dt);
 		_broadcastHud?.TickMilestoneOverlay(dt);
+		_broadcastHud?.TickTorchRelayBanner(dt);
 
 		// 检测到终局状态：
 		// - 观演直播模式（且 AUTO_NEXT_ROUND=1，默认开启）：全结局（胜利/失败/全灭）一律走动态落幕演出，
@@ -862,7 +908,15 @@ public partial class MainSandboxController : Node3D
 			{
 				Vector3 targetPos;
 				bool isTrackingMovingNpc = false;
-				if (curShot.TargetNpcId >= 0 && curShot.TargetNpcId < _engine.Agents.Count)
+				if (curShot.Kind == DirectorShotKind.TorchRelay && _autoDirector.TorchRelayElapsedSec < 1.2f)
+				{
+					// 前 1.2s 定格前任阵亡点，随后 2.3s 自动切回跟踪目标继承者
+					var (dx, dz) = _autoDirector.TorchRelayDeathPoint;
+					float dy = _engine.Layout.SampleTerrainHeight(dx, dz);
+					_smoothedLeadOffset = _smoothedLeadOffset.Lerp(Vector3.Zero, 1f - Mathf.Exp(-4.0f * dt));
+					targetPos = new Vector3(dx, dy + 0.9f, dz);
+				}
+				else if (curShot.TargetNpcId >= 0 && curShot.TargetNpcId < _engine.Agents.Count)
 				{
 					var npc = _engine.Agents[curShot.TargetNpcId];
 					var (ix, iz, fy, inVeh) = _worldRenderer.SampleInterpolatedFocusTarget(_engine, curShot.TargetNpcId, renderAlpha);
@@ -977,6 +1031,11 @@ public partial class MainSandboxController : Node3D
 			focusTitle = kFirst != null ? kFirst.Spec.DisplayName : "巨兽入侵";
 			focusMeta = kFirst != null ? $"蓄力 {kFirst.ChargeProgress * 100f:F0}% · 威胁监控中" : "26° 巨兽专属镜头";
 		}
+		else if (curShotKind == DirectorShotKind.TorchRelay)
+		{
+			focusTitle = "🔥 薪火移交";
+			focusMeta = _autoDirector.TorchRelayElapsedSec < 1.2f ? "定格前任阵亡处..." : "推进至新代火种继承者";
+		}
 		else if (curShotKind == DirectorShotKind.OnsetCinematic)
 		{
 			focusTitle = _activeDisasterTitle;
@@ -998,6 +1057,80 @@ public partial class MainSandboxController : Node3D
 		_broadcastHud.Tick(dt, snapshot, _autoDirector.CurrentShot, _autoDirector.ShotProgressRatio, focusTitle, focusMeta, _subtitleQueue.ActiveSubtitle, _autoDirector.ManualYieldRemainingSec, liveHudSnap);
 		bool showSaboteurMaskNow = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
 		_broadcastHud.TickAvatars(_engine, _genes, _selectedNpcId, showSaboteurMaskNow, dt);
+		UpdateTorchHudCard();
+	}
+
+	private void UpdateTorchHudCard()
+	{
+		if (_broadcastHud == null || _engine == null || !_engine.Torch.IsActive)
+		{
+			_broadcastHud?.UpdateTorchProtagonistCard(false, 0, string.Empty, string.Empty, 0f, 0f, string.Empty, string.Empty);
+			return;
+		}
+		int bearerId = _engine.Torch.CurrentBearerNpcId;
+		if (bearerId < 0 || bearerId >= _engine.Agents.Count)
+		{
+			_broadcastHud.UpdateTorchProtagonistCard(false, 0, string.Empty, string.Empty, 0f, 0f, string.Empty, string.Empty);
+			return;
+		}
+		var bearer = _engine.Agents[bearerId];
+		var spec = ProtagonistArchetypeSpec.Get(bearer.PovArchetype);
+		string archTag = spec != null ? spec.ShortTag : "火种";
+		string intentChip = bearer.ActiveTaskKind switch
+		{
+			NpcTaskKind.Supply => "筹粮",
+			NpcTaskKind.Medical => "救护",
+			NpcTaskKind.Research => "排查",
+			NpcTaskKind.Repair => "修坪",
+			NpcTaskKind.Rescue => "施救",
+			NpcTaskKind.Command => "统筹",
+			_ => bearer.CurrentAction switch
+			{
+				ActionType.HoardSupplies => "筹粮",
+				ActionType.Evacuate or ActionType.FleeDanger => "撤离",
+				ActionType.FortifyShelter => "避难",
+				_ => ""
+			}
+		};
+		_broadcastHud.UpdateTorchProtagonistCard(
+			true,
+			Math.Max(1, bearer.TorchGeneration),
+			archTag,
+			_contentGuard.SanitizeBroadcastText(bearer.Name),
+			bearer.Health,
+			bearer.SuppliesDays,
+			intentChip,
+			_contentGuard.SanitizeBroadcastText(bearer.TorchInheritedFromSummary),
+			_engine.Torch.Arc.Stage,
+			string.Join("  ", _engine.Torch.Bonds.GetTopBonds(3).Select(b => $"{b.ShortPrefix}·{b.TargetName}")));
+	}
+
+	private void HandleTorchRelayed(TorchRelayRecord relay)
+	{
+		_autoDirector.TriggerTorchRelayShot(relay.DeathX, relay.DeathZ, relay.ToNpcId, relay.ToX, relay.ToZ);
+		var bio = _engine?.Torch.LastRelayBiography;
+		string bioLine = bio != null ? $"{bio.OpeningLine} | {bio.TurningLine} | {bio.EndingLine}" : string.Empty;
+		_broadcastHud?.ShowTorchRelayBanner(
+			relay.FromGeneration,
+			_contentGuard.SanitizeBroadcastText(relay.FromNpcName),
+			relay.ToGeneration,
+			_contentGuard.SanitizeBroadcastText(relay.ToNpcName),
+			_contentGuard.SanitizeBroadcastText(relay.EmberMessage),
+			bio != null ? _contentGuard.SanitizeBroadcastText(bio.ArcTitle) : string.Empty,
+			bioLine);
+		_audioManager?.PlayEventSfx("clue_cleared");
+	}
+
+	private void HandlePovArcBeat(ArcBeat beat, int bearerNpcId)
+	{
+		if (beat.EventId <= 0) return;
+		var deltas = new List<string>(3);
+		if (beat.ResolveDelta != 0) deltas.Add($"意志{(beat.ResolveDelta > 0 ? "+" : "")}{beat.ResolveDelta}");
+		if (beat.EmpathyDelta != 0) deltas.Add($"共情{(beat.EmpathyDelta > 0 ? "+" : "")}{beat.EmpathyDelta}");
+		if (beat.TrustDelta != 0) deltas.Add($"信念{(beat.TrustDelta > 0 ? "+" : "")}{beat.TrustDelta}");
+		string tag = beat.IsReversal ? "心境反转" : ProtagonistArcState.GetStageDisplayName(beat.StageAfter);
+		_broadcastHud?.ShowPovArcToast(tag, _contentGuard.SanitizeBroadcastText(beat.Summary), string.Join(" ", deltas));
+		_audioManager?.PlayEventSfx("clue_cleared");
 	}
 
 	private void ProcessLiveGatewayAndPkTick(float dt)
@@ -1247,6 +1380,17 @@ public partial class MainSandboxController : Node3D
 				_thoughtBubblePool?.ShowThought(evt.NpcId, evt.PartialMonologue, evt.NpcId == _selectedNpcId);
 		}
 
+		// 主角专属「内心 OS × 开口发言」双轨特写字幕（严格经合规清洗，非主角不占用此栏）
+		if (_isBroadcastMode && _engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId)
+		{
+			string cleanMono = evt.PartialMonologue.Contains("正在独立研判", StringComparison.Ordinal)
+				? string.Empty
+				: _contentGuard.SanitizeBroadcastText(evt.PartialMonologue);
+			string cleanSp = _contentGuard.SanitizeBroadcastText(evt.PartialSpeech);
+			if (!string.IsNullOrWhiteSpace(cleanMono) || !string.IsNullOrWhiteSpace(cleanSp))
+				_broadcastHud?.UpdatePovDualSubtitle(true, cleanMono, cleanSp);
+		}
+
 		// 2. 实时逐字更新底部广场顶部的流式思考呼吸栏
 		if (_lblStreamThinkingBar != null)
 		{
@@ -1277,6 +1421,8 @@ public partial class MainSandboxController : Node3D
 			_broadcastHud?.PushNpcSpeechBubble(evt.NpcId, evt.NpcName, evt.Occupation, evt.IsKol, _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
 			if (!string.IsNullOrWhiteSpace(evt.InnerMonologue))
 				_thoughtBubblePool?.ShowThought(evt.NpcId, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), isFocused);
+			if (_engine != null && _engine.Torch.IsActive && evt.NpcId == _engine.Torch.CurrentBearerNpcId)
+				_broadcastHud?.UpdatePovDualSubtitle(true, _contentGuard.SanitizeBroadcastText(evt.InnerMonologue), _contentGuard.SanitizeBroadcastText(evt.SpeechBubble));
 		}
 		AppendChatFeedRow(evt);
 
@@ -1350,6 +1496,31 @@ public partial class MainSandboxController : Node3D
 		2 => SaboteurMode.FixedTwo,
 		_ => SaboteurMode.Off
 	};
+
+	private ProtagonistArchetype GetSelectedPovArchetype() => _optPovArchetype?.Selected switch
+	{
+		1 => ProtagonistArchetype.Random,
+		2 => ProtagonistArchetype.SelflessMedic,
+		3 => ProtagonistArchetype.PragmaticEngineer,
+		4 => ProtagonistArchetype.ShrewdHoarder,
+		5 => ProtagonistArchetype.ParanoidWhistleblower,
+		6 => ProtagonistArchetype.VeteranElder,
+		7 => ProtagonistArchetype.RecklessYouth,
+		_ => ProtagonistArchetype.None
+	};
+
+	private static int ResolvePovArchetypeDropdownIndexFromEnv() =>
+		ProtagonistArchetypeSpec.ParseFromEnv(System.Environment.GetEnvironmentVariable("POV_ARCHETYPE")) switch
+		{
+			ProtagonistArchetype.Random => 1,
+			ProtagonistArchetype.SelflessMedic => 2,
+			ProtagonistArchetype.PragmaticEngineer => 3,
+			ProtagonistArchetype.ShrewdHoarder => 4,
+			ProtagonistArchetype.ParanoidWhistleblower => 5,
+			ProtagonistArchetype.VeteranElder => 6,
+			ProtagonistArchetype.RecklessYouth => 7,
+			_ => 0
+		};
 
 	/// <summary>
 	/// 从环境变量 SABOTEUR_MODE 解析开局默认内奸模式（off / random / fixed2），免每次启动手动下拉选择
@@ -1436,7 +1607,10 @@ public partial class MainSandboxController : Node3D
 		int maxKols = GetSelectedMaxKols();
 		var intensityPreset = GetSelectedIntensityPreset();
 		var saboteurMode = GetSelectedSaboteurMode();
+		var resolvedPovArchetype = _livePkEngine.ResolveWinningPovArchetype(GetSelectedPovArchetype());
+		_livePkEngine.ClearPovArchetypeVotes();
 		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols, intensityPreset, saboteurMode);
+		cfg.PovArchetype = resolvedPovArchetype;
 		cfg.EnableIdlePerformance = _chkIdlePerformance == null || _chkIdlePerformance.ButtonPressed;
 
 		bool useAiOriginalDisaster = disasterIdx == 0;
@@ -1483,9 +1657,13 @@ public partial class MainSandboxController : Node3D
 		_engine = new SimulationEngine(cfg, _lineageStore, modules)
 		{
 			ArchiveLibrary = _archiveLibrary,
-			RelicBank = _relicBank
+			RelicBank = _relicBank,
+			TorchBank = _torchBank
 		};
 		_engine.LoadWorldRelicsFromBank();
+		_engine.InitializePovTorch();
+		_engine.OnTorchRelayed += HandleTorchRelayed;
+		_engine.OnPovArcBeatTriggered += HandlePovArcBeat;
 		_livePkEngine.ResetForNewRun();
 		_livePkEngine.ReloadRules(System.IO.Path.Combine(_dataDir, "live_pk_rules.json"));
 		_inspectedRelic = null;
@@ -1493,7 +1671,7 @@ public partial class MainSandboxController : Node3D
 		_worldRenderer.ResetVisualInterpolation();
 		_crowdRenderer.ResetVisualInterpolation();
 		_genes = AppearanceGeneHelper.GenerateAll(seed, _engine.Agents);
-		_selectedNpcId = 0;
+		_selectedNpcId = _engine.Torch.IsActive ? _engine.Torch.CurrentBearerNpcId : 0;
 		_followSelectedNpc = false;
 		_endgameShown = false;
 		_paused = false;
@@ -1528,9 +1706,9 @@ public partial class MainSandboxController : Node3D
 		ApplySelectedLlmTrack(_optLlmTrack.Selected);
 
 		var (modelName, providerMode) = ResolveTelemetryModelIdentity();
-		string logDir = string.IsNullOrWhiteSpace(_dataDir)
-			? System.IO.Path.Combine(ProjectSettings.GlobalizePath("res://.."), "test_logs")
-			: System.IO.Path.Combine(_dataDir, "test_logs");
+		string logDir = string.IsNullOrWhiteSpace(_telemetryDir)
+			? ResolveTelemetryDir(string.IsNullOrWhiteSpace(_dataDir) ? ProjectSettings.GlobalizePath("res://..") : _dataDir)
+			: _telemetryDir;
 		_telemetryLogger = new RunTelemetryLogger(logDir, modelName, providerMode)
 		{
 			PromptSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt)))
@@ -1550,6 +1728,7 @@ public partial class MainSandboxController : Node3D
 		// 重置 P2 广播级事件总线、自动导播、大字幕与合规破案候选槽位
 		_broadcastBus.Reset();
 		_autoDirector.Reset();
+		_autoDirector.PovFollowMode = _engine.Torch.IsActive;
 		_subtitleQueue.Reset();
 		_broadcastHud?.Reset();
 		_broadcastClockSec = 0f;
@@ -1616,6 +1795,8 @@ public partial class MainSandboxController : Node3D
 		if (_engine == null || _telemetryLogger == null) return;
 		string title = string.IsNullOrWhiteSpace(_activeDisasterTitle) ? _engine.GetDisasterSummary() : _activeDisasterTitle;
 		_telemetryLogger.FinalizeRun(_engine, manualAbort, title);
+		if (!string.IsNullOrWhiteSpace(_saveDir))
+			_livePkEngine.SaveDetectiveLeaderboard(System.IO.Path.Combine(_saveDir, "DetectiveLeaderboard.json"));
 
 		// 真接线导出高光切片时间戳清单与终局人物故事卡（与 run_*.jsonl 同目录，严格基于真实事件证据）
 		try
@@ -1782,6 +1963,21 @@ public partial class MainSandboxController : Node3D
 			? $"🚀 已提前进入沙盒（首批 {awakened}/{_engine.Agents.Count} 位独立灵魂已觉醒，其余市民在后台继续高速觉醒）！"
 			: $"🚀 开局预热完成：灾难【{_activeDisasterTitle}】、{stepCount} 步危机蓝图与首批 {awakened} 位核心灵魂全部就位，T-28.0h 正式开始！";
 		_engine.PushWorldFeedEvent(WorldFeedKind.Milestone, "salute_rally", tag, -1, 0f, _engine.Layout.UrbanCenterZ);
+		if (_engine.Torch.IsActive && _engine.Torch.CurrentBearerNpcId >= 0 && _engine.Torch.CurrentBearerNpcId < _engine.Agents.Count)
+		{
+			var bearer = _engine.Agents[_engine.Torch.CurrentBearerNpcId];
+			var spec = ProtagonistArchetypeSpec.Get(bearer.PovArchetype);
+			string archName = spec?.DisplayName ?? "火种主角";
+			string traitTag = spec != null ? spec.ShortTag : "独立";
+			string goalTag = bearer.Traits.Altruism >= 0.65f ? "救助他人与协同破局" : (bearer.Traits.Altruism <= 0.30f ? "优先屯粮自保" : "审慎应变求生");
+			_broadcastHud?.ShowPovOpeningCard(
+				Math.Max(1, bearer.TorchGeneration),
+				_contentGuard.SanitizeBroadcastText(bearer.Name),
+				archName,
+				traitTag,
+				goalTag,
+				_contentGuard.SanitizeBroadcastText(bearer.TorchInheritedFromSummary));
+		}
 		RefreshHudText();
 	}
 
@@ -2185,6 +2381,19 @@ public partial class MainSandboxController : Node3D
 		_optSaboteurMode.AddItem("🕵️ 暗流破坏者: 固定 2 名");
 		_optSaboteurMode.Selected = ResolveSaboteurModeIndexFromEnv();
 		cardExperiment.AddChild(_optSaboteurMode);
+
+		_optPovArchetype = new OptionButton { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+		_optPovArchetype.AddThemeFontSizeOverride("font_size", 12);
+		_optPovArchetype.AddItem("POV 主角: 关闭（纯群像）");
+		_optPovArchetype.AddItem("POV 主角: 每局随机原型");
+		_optPovArchetype.AddItem("#角1 逆行急救员");
+		_optPovArchetype.AddItem("#角2 实用派总工");
+		_optPovArchetype.AddItem("#角3 精明囤粮客");
+		_optPovArchetype.AddItem("#角4 多疑吹哨人");
+		_optPovArchetype.AddItem("#角5 退伍老街坊");
+		_optPovArchetype.AddItem("#角6 热血愣头青");
+		_optPovArchetype.Selected = ResolvePovArchetypeDropdownIndexFromEnv();
+		cardExperiment.AddChild(_optPovArchetype);
 
 		_chkObserverRevealSaboteur = new CheckBox
 		{
@@ -4168,6 +4377,22 @@ public partial class MainSandboxController : Node3D
 				}
 			}
 			leftSb.AppendLine("");
+		}
+		if (_engine.Torch.RequestedArchetype != ProtagonistArchetype.None)
+		{
+			string chainSummary = _contentGuard.SanitizeBroadcastText(_engine.Torch.BuildCompactChainSummary(_engine.Agents));
+			if (!string.IsNullOrWhiteSpace(chainSummary))
+				leftSb.AppendLine($"【🔥 本局火种传承链】{chainSummary}");
+			if (_engine.Torch.FinalBiography is PovBiography finalBio)
+			{
+				leftSb.AppendLine($"【📜 弧光称号：{finalBio.ArcTitle}】");
+				leftSb.AppendLine($"  • {finalBio.OpeningLine}");
+				leftSb.AppendLine($"  • {finalBio.TurningLine}");
+				leftSb.AppendLine($"  • {finalBio.EndingLine}");
+			}
+			string guessResult = _livePkEngine.ResolveDestinyWinner(_engine);
+			if (!string.IsNullOrWhiteSpace(guessResult))
+				leftSb.AppendLine($"【🎲 {guessResult}】");
 		}
 		leftSb.AppendLine($"【宏观与死因归因】北山高地:{report.SafeZoneSurvivors}人 · 🚁乘机脱离:{report.EscapedRegionSurvivors}人 · 掩体生还:{report.ShelteredSurvivors}人 | 峰值死锁路:{report.PeakRoadDeadlockPercent:F1}% | 弃车:{report.AbandonedVehicles}辆");
 		string heliEnd = _engine.Helipad.Contributors.Count > 0

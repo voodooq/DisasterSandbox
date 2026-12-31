@@ -51,6 +51,17 @@ if ($missing.Count -gt 0) {
     exit 1
 }
 
+# 强制确保 /app:ro 下的嵌套挂载占位目录存在（避免 Docker 在只读根卷挂载子目录时报错）
+foreach ($placeholder in @(
+    (Join-Path $appDir "Assets\Audio"),
+    (Join-Path $appDir "Assets\Models\Kaiju")
+)) {
+    if (-not (Test-Path $placeholder)) {
+        New-Item -ItemType Directory -Force -Path $placeholder | Out-Null
+        Write-Host "[INFO] 已创建空挂载占位目录: $placeholder" -ForegroundColor Yellow
+    }
+}
+
 # 强制校验 Linux 脚本为 LF 行尾
 foreach ($shName in @("entrypoint.sh", "healthcheck.sh", "verify_cloud.sh")) {
     $shPath = Join-Path $liveDockerDir $shName

@@ -7,7 +7,8 @@ cd "${SCRIPT_DIR}"
 
 CONTAINER_NAME="disaster-sandbox-live"
 TELEMETRY_HOST_DIR="${SCRIPT_DIR}/data/telemetry"
-mkdir -p "${TELEMETRY_HOST_DIR}" "${SCRIPT_DIR}/data/saves"
+mkdir -p "${TELEMETRY_HOST_DIR}" "${SCRIPT_DIR}/data/saves" "${SCRIPT_DIR}/app/Assets/Audio" "${SCRIPT_DIR}/app/Assets/Models/Kaiju"
+chmod -R a+rwX "${TELEMETRY_HOST_DIR}" "${SCRIPT_DIR}/data/saves" || true
 
 echo "=== [1/5] 检查 BBR 与 Docker 环境 ==="
 if command -v sysctl >/dev/null 2>&1; then
@@ -58,6 +59,10 @@ fi
 echo "--- 容器 CPU / 内存占用 ---"
 docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}" "${CONTAINER_NAME}"
 
+echo "--- 验证容器内 liveuser 对 /data/telemetry 与 /data/saves 可写 ---"
+docker exec "${CONTAINER_NAME}" sh -c 'touch /data/telemetry/.wtest /data/saves/.wtest && rm -f /data/telemetry/.wtest /data/saves/.wtest'
+echo "[OK] /data/telemetry 与 /data/saves 写入权限校验通过"
+
 echo "=== [5/5] 抓取 :99.0 静帧 check.png 与 15s 带音轨 check.mp4 ==="
 STREAM_RES_VAL="$(grep -E '^STREAM_RES=' .env | tail -n 1 | cut -d '=' -f2- | tr -d '[:space:]' || true)"
 RES="${STREAM_RES_VAL:-1280x720}"
@@ -73,5 +78,7 @@ docker exec "${CONTAINER_NAME}" ffmpeg -y -hide_banner -loglevel warning \
   /data/telemetry/check.mp4
 
 echo "=== 验收完成 ==="
+[ -s "${TELEMETRY_HOST_DIR}/check.png" ] || { echo "[FAIL] check.png 缺失或为空"; exit 1; }
+[ -s "${TELEMETRY_HOST_DIR}/check.mp4" ] || { echo "[FAIL] check.mp4 缺失或为空"; exit 1; }
 ls -lh "${TELEMETRY_HOST_DIR}/check.png" "${TELEMETRY_HOST_DIR}/check.mp4"
 echo "可将上述两文件 scp 拉回本地目视检查画面、字幕、字体与背景音轨。"

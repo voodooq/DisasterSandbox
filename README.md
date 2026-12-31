@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-257%2F257_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-268%2F268_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -11,7 +11,7 @@
 >
 > **📦 独立单机版下载（免装 Godot / .NET）：[前往 GitHub Releases 最新下载页](https://github.com/voodooq/DisasterSandbox/releases/latest)**
 
-一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。24–50 位独立 AI 灵魂在 **V2-A 背山面海立体微缩沙盘** 与 **22 类动态灾难 + 5 大 Quaternius 巨兽原型** 中**零玩家干预、自由自主推理求生**：支持 **「暗流」破坏者（内奸）博弈**、**全灾种 6s 登场 / 4s 满破拦截电影级演出**、**P2/P3 16:9 纯净观演与红蓝 PK 互动**、**NVIDIA NIM 双 Key 容灾**、**无边框真全屏与 24×7 无人值守自动连播**、郊区可进入地堡、停机坪 8 座应急直升机与跨世代废墟考古。
+一款基于 **纯 C# 物理模拟内核 + 多模态异步大语言模型（LLM）大脑 + Godot 4 (.NET) 3D 表现层** 构建的 **全员独立 AI 人格社会灾难沙盒**。24–50 位独立 AI 灵魂在 **V2-A 背山面海立体微缩沙盘** 与 **22 类动态灾难 + 5 大 Quaternius 巨兽原型** 中**零玩家干预、自由自主推理求生**：支持 **可选 POV 性格主角与死亡局内/跨局薪火传承**（6 大原型、四段成长弧光、动态羁绊签、内心 OS × 开口发言双轨特写字幕、免费 L0 `#活 / #传火` 宿命竞猜与传记级高光串联）、**「暗流」破坏者（内奸）博弈**、**全灾种 6s 登场 / 4s 满破拦截电影级演出**、**P2/P3 16:9 纯净观演与红蓝 PK 互动**、**NVIDIA NIM 双 Key 容灾**、**无边框真全屏与 24×7 无人值守自动连播**、郊区可进入地堡、停机坪 8 座应急直升机与跨世代废墟考古。
 
 ### 🚀 独立单机版开箱下载（推荐普通玩家）
 
