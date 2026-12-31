@@ -24,13 +24,29 @@ public sealed class Phase1BalanceAndFairnessTests
     [Fact]
     public void AdaptiveThoughtQuotaClock_MatchesBudgetByPopulation_KeepsMovementAlive_AndSwitchesBackAfterIgnite()
     {
-        // 1. 按人口自适应配额：24 人 K=5(120 次)，50 人 K=3(150 次)，中间人口单调插值
-        Assert.Equal(120, SimulationEngine.ComputePreDisasterThoughtBudget(24));
-        Assert.Equal(150, SimulationEngine.ComputePreDisasterThoughtBudget(50));
-        int mid40 = SimulationEngine.ComputePreDisasterThoughtBudget(40);
-        Assert.InRange(mid40, 130, 145);
-        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(24), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(24));
-        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(50), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(50));
+        // 1. 方案 2 平衡档配额：24 人群像 160 / POV 195，50 人群像 220 / POV 260，中间人口单调插值且与 LlmRuntimeOptionResolver 100% 一致
+        Assert.Equal(160, SimulationEngine.ComputePreDisasterThoughtBudget(24, povEnabled: false, manualOverride: 0));
+        Assert.Equal(195, SimulationEngine.ComputePreDisasterThoughtBudget(24, povEnabled: true, manualOverride: 0));
+        Assert.Equal(220, SimulationEngine.ComputePreDisasterThoughtBudget(50, povEnabled: false, manualOverride: 0));
+        Assert.Equal(260, SimulationEngine.ComputePreDisasterThoughtBudget(50, povEnabled: true, manualOverride: 0));
+        int mid40 = SimulationEngine.ComputePreDisasterThoughtBudget(40, povEnabled: false, manualOverride: 0);
+        int mid40Pov = SimulationEngine.ComputePreDisasterThoughtBudget(40, povEnabled: true, manualOverride: 0);
+        Assert.InRange(mid40, 190, 205);
+        Assert.InRange(mid40Pov, 225, 245);
+        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(24, false, 0), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(24, false, 0));
+        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(24, true, 0), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(24, true, 0));
+        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(50, false, 0), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(50, false, 0));
+        Assert.Equal(SimulationEngine.ComputePreDisasterThoughtBudget(50, true, 0), LlmRuntimeOptionResolver.ComputePreDisasterThoughtBudget(50, true, 0));
+
+        // 1.1 PRE_DISASTER_THOUGHT_BUDGET 手动覆盖防呆钳位 [60, 400] 与非法值回退自动档
+        Assert.Equal(200, SimulationEngine.ComputePreDisasterThoughtBudget(24, false, manualOverride: 200));
+        Assert.Equal(60, SimulationEngine.ComputePreDisasterThoughtBudget(24, false, manualOverride: 10));
+        Assert.Equal(400, SimulationEngine.ComputePreDisasterThoughtBudget(24, false, manualOverride: 999));
+        Assert.Null(SimulationEngine.ParsePreDisasterThoughtBudgetOverride("0"));
+        Assert.Null(SimulationEngine.ParsePreDisasterThoughtBudgetOverride("-5"));
+        Assert.Null(SimulationEngine.ParsePreDisasterThoughtBudgetOverride("invalid"));
+        Assert.Equal(60, SimulationEngine.ParsePreDisasterThoughtBudgetOverride("15"));
+        Assert.Equal(400, SimulationEngine.ParsePreDisasterThoughtBudgetOverride("800"));
 
         // 2. 开启双轨时钟：灾前物理帧 Step() 不偷扣倒计时，但 NPC 依然平滑移动不冻帧！
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 8201, maxKols: 5);
@@ -53,12 +69,12 @@ public sealed class Phase1BalanceAndFairnessTests
         float moved = MathF.Sqrt((walker.X - startX) * (walker.X - startX) + (walker.Z - startZ) * (walker.Z - startZ));
         Assert.True(moved > 4.0f, $"等待思考期间 3D 人物仍应平滑移动绝不冻帧，实际位移={moved:F2}m");
 
-        // 3. 完成 120 次主思考（模拟线上 1.2s 或本地 18s 的等量思考预算）恰好推进满 28h 至灾爆！
-        for (int t = 0; t < 120; t++)
+        // 3. 完成 160 次主思考恰好动态推进满 28h 至灾爆！（步长 = 28 / 160 = 0.175h）
+        for (int t = 0; t < 160; t++)
             engine.AdvancePreDisasterThoughtClock();
 
         Assert.Equal(0f, engine.RemainingCountdownHours, precision: 2);
-        Assert.Equal(120, engine.PreDisasterThoughtsCompleted);
+        Assert.Equal(160, engine.PreDisasterThoughtsCompleted);
 
         // 4. 灾爆后（T <= 0）自动切回真实物理时钟：Step() 继续正常扣除 RemainingCountdownHours（进入灾后负值）
         engine.Step(1.0f, simHoursPerSec: 0.5f);
@@ -68,13 +84,13 @@ public sealed class Phase1BalanceAndFairnessTests
         engine.CrisisEvalCallsCount = 7;
         engine.CrisisEvalSkippedCount = 4;
         var report = engine.GenerateReport();
-        Assert.Equal(120, report.TotalAiDecisions);
-        Assert.Equal(5.0f, report.AvgDecisionsPerAgent, precision: 2);
-        Assert.Equal(120, report.PreDisasterThoughtBudget);
-        Assert.Equal(120, report.PreDisasterThoughtsCompleted);
+        Assert.Equal(160, report.TotalAiDecisions);
+        Assert.Equal(160f / 24f, report.AvgDecisionsPerAgent, precision: 2);
+        Assert.Equal(160, report.PreDisasterThoughtBudget);
+        Assert.Equal(160, report.PreDisasterThoughtsCompleted);
         Assert.Equal(7, report.CrisisEvalCalls);
         Assert.Equal(4, report.CrisisEvalSkipped);
-        Assert.Contains("灾前思考配额 120/120", report.FormatConsoleSummary());
+        Assert.Contains("灾前思考配额 160/160", report.FormatConsoleSummary());
 
         // 6. 本地等待期 3D 视觉移动速率不冻死且有上限保护
         Assert.InRange(LlmRuntimeOptionResolver.ComputePreDisasterVisualMoveScale(LLMRunMode.LocalOllama, 18.0), 0.35f, 0.50f);

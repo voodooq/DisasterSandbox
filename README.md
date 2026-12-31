@@ -3,7 +3,7 @@
 [![在线官网](https://img.shields.io/badge/在线官网-disaster--sandbox.pisa.world-38BDF8?style=flat-square)](https://disaster-sandbox.pisa.world)
 [![单机版下载](https://img.shields.io/github/v/release/voodooq/DisasterSandbox?label=%E5%8D%95%E6%9C%BA%E7%89%88%E4%B8%8B%E8%BD%BD&color=F59E0B&style=flat-square)](https://github.com/voodooq/DisasterSandbox/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/xUnit-284%2F284_passing-10B981?style=flat-square)](#三-快速运行指南)
+[![Tests](https://img.shields.io/badge/xUnit-285%2F285_passing-10B981?style=flat-square)](#三-快速运行指南)
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Godot](https://img.shields.io/badge/Godot-4.x_.NET-478CBF?style=flat-square)](https://godotengine.org/)
 
@@ -17,11 +17,11 @@
 
 不想配置开发环境？直接前往 **[GitHub Releases 最新版本页](https://github.com/voodooq/DisasterSandbox/releases/latest)** 下载绿色免安装单机包（已内置全套精简 Kenney & Quaternius CC0 3D 皮肤资产，开箱即享微缩战场与 5 大真实怪兽模型；附 `SHA256SUMS.txt` 校验）：
 
-| 平台 | 架构支持 | 当前预发布直链（v1.4.0-rc7） | 开箱说明 |
+| 平台 | 架构支持 | 当前预发布直链（v1.4.0-rc8） | 开箱说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.4.0-rc7-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc7/DisasterSandbox-v1.4.0-rc7-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（默认无边框真全屏，`F11` 切换窗口，`F2` 切换科研 UI） |
-| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.4.0-rc7-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc7/DisasterSandbox-v1.4.0-rc7-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
-| **Linux** | Ubuntu 22.04+ (x64, 自包含 .NET 10) | [DisasterSandbox-v1.4.0-rc7-Linux-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc7/DisasterSandbox-v1.4.0-rc7-Linux-x64.zip) | 专为 4核8G 纯 CPU 云端 24×7 推流打造，配合 `live-docker/` 一键启动 |
+| **Windows** | Windows 10 / 11 (x64) | [DisasterSandbox-v1.4.0-rc8-Windows-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc8/DisasterSandbox-v1.4.0-rc8-Windows-x64.zip) | 解压双击 `DisasterSandbox.exe` 或内置 `.bat`（默认无边框真全屏，`F11` 切换窗口，`F2` 切换科研 UI） |
+| **macOS** | Apple Silicon M1–M4 + Intel | [DisasterSandbox-v1.4.0-rc8-macOS-Universal.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc8/DisasterSandbox-v1.4.0-rc8-macOS-Universal.zip) | 解压后首次运行在终端执行 `xattr -dr com.apple.quarantine DisasterSandbox.app` 即可启动 |
+| **Linux** | Ubuntu 22.04+ (x64, 自包含 .NET 10) | [DisasterSandbox-v1.4.0-rc8-Linux-x64.zip](https://github.com/voodooq/DisasterSandbox/releases/download/v1.4.0-rc8/DisasterSandbox-v1.4.0-rc8-Linux-x64.zip) | 专为 4核8G 纯 CPU 云端 24×7 推流打造，配合 `live-docker/` 一键启动 |
 
 > **开源仓库精简与皮肤声明**：本仓库包含完整源码、Shader、单文件官网、实机截图、**精简内置的 Kenney CC0 3D 皮肤资产（~7.1 MB）**以及 **7 个核心 Quaternius Ultimate Monsters CC0 怪兽资产（~5.8 MB）**，不包含任何 API Key、测试日志 `test_logs/` 或运行期演化存档。无论是克隆源码还是下载单机 Release 包，开箱即可直接体验完整微缩战场与怪兽入侵！
 >

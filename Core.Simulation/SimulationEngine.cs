@@ -245,13 +245,52 @@ public sealed class SimulationEngine
     /// - 50 人局：K = 3（共 150 次主思考）；
     /// - 24~50 人间线性平滑插值，确保本地灾前控制在 25~30 分钟区间。
     /// </summary>
-    public static int ComputePreDisasterThoughtBudget(int populationCount)
+    public const int MinManualPreDisasterThoughtBudget = 60;
+    public const int MaxManualPreDisasterThoughtBudget = 400;
+
+    /// <summary>
+    /// 解析 PRE_DISASTER_THOUGHT_BUDGET 环境变量（>0 时钳位 [60,400] 手动覆盖；<=0 或非法字符串回退自动档）
+    /// </summary>
+    public static int? ParsePreDisasterThoughtBudgetOverride(string? raw = null)
     {
+        string? text = raw ?? Environment.GetEnvironmentVariable("PRE_DISASTER_THOUGHT_BUDGET");
+        if (string.IsNullOrWhiteSpace(text) || !int.TryParse(text.Trim(), out int parsed) || parsed <= 0)
+            return null;
+        return Math.Clamp(parsed, MinManualPreDisasterThoughtBudget, MaxManualPreDisasterThoughtBudget);
+    }
+
+    /// <summary>
+    /// 方案 2 平衡档灾前统一认知配额总思考次数：
+    /// - 24 人纯群像 = 160（开启 POV 主角模式 +35 -> 195）；
+    /// - 50 人纯群像 = 220（开启 POV 主角模式 +40 -> 260）；
+    /// - 其他自定义人口按分段线性插值平滑衔接（无断崖）；
+    /// - 若 PRE_DISASTER_THOUGHT_BUDGET > 0 则安全钳位 [60, 400] 覆盖自动预算。
+    /// </summary>
+    public static int ComputePreDisasterThoughtBudget(int populationCount, bool povEnabled = false, int? manualOverride = null)
+    {
+        int? ov = manualOverride.HasValue
+            ? (manualOverride.Value > 0 ? Math.Clamp(manualOverride.Value, MinManualPreDisasterThoughtBudget, MaxManualPreDisasterThoughtBudget) : null)
+            : ParsePreDisasterThoughtBudgetOverride();
+        if (ov.HasValue) return ov.Value;
+
         int pop = Math.Max(1, populationCount);
-        if (pop <= 24) return Math.Max(24, pop * 5);
-        if (pop >= 50) return pop * 3;
-        double ratio = (pop - 24) / 26.0;
-        return (int)Math.Round(120.0 + ratio * 30.0);
+        double baseBudget;
+        if (pop <= 24)
+            baseBudget = Math.Max(60.0, pop * (160.0 / 24.0));
+        else if (pop >= 50)
+            baseBudget = 220.0 + (pop - 50) * 3.0;
+        else
+            baseBudget = 160.0 + ((pop - 24) / 26.0) * 60.0;
+
+        double povBonus = 0.0;
+        if (povEnabled)
+        {
+            if (pop <= 24) povBonus = 35.0;
+            else if (pop >= 50) povBonus = 40.0;
+            else povBonus = 35.0 + ((pop - 24) / 26.0) * 5.0;
+        }
+
+        return (int)Math.Round(baseBudget + povBonus);
     }
 
     /// <summary>
@@ -268,6 +307,9 @@ public sealed class SimulationEngine
         PreDisasterThoughtsCompleted++;
         ElapsedSimHours += dtHours;
         RemainingCountdownHours = MathF.Max(0f, RemainingCountdownHours - dtHours);
+        // 消除任意自定义预算下（如 160/195/220/260 或 [60,400]）IEEE-754 float 连减残留尾数导致不触发灾爆切时钟
+        if (PreDisasterThoughtsCompleted >= PreDisasterThoughtBudget || RemainingCountdownHours <= 0.0005f)
+            RemainingCountdownHours = 0f;
 
         // 触发前兆事件（若刚跨越前兆节点）
         foreach (var d in Disasters)
@@ -362,7 +404,9 @@ public sealed class SimulationEngine
             _edgeVehicles[i] = new List<int>(8);
 
         RemainingCountdownHours = config.CountdownHours;
-        PreDisasterThoughtBudget = ComputePreDisasterThoughtBudget(config.PopulationCount);
+        PreDisasterThoughtBudget = ComputePreDisasterThoughtBudget(
+            config.PopulationCount,
+            povEnabled: config.PovArchetype != Narrative.ProtagonistArchetype.None);
         SupermarketInitialStockDays = MathF.Round(config.PopulationCount * 2.8f, 1);
         SupermarketStockDays = SupermarketInitialStockDays;
         StoryBuildings.Initialize(config.PopulationCount);

@@ -22,7 +22,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. 核心单元测试门禁（284 项 xUnit 全部通过后才进入三平台打包）
+  # 1. 核心单元测试门禁（285 项 xUnit 全部通过后才进入三平台打包）
   # =========================================================================
   test:
     name: Core Simulation & LLMBridge Tests
@@ -69,7 +69,7 @@ jobs:
           dotnet test DisasterSandbox.sln -c Release | tee "$LOG_FILE"
           PASSED="$(grep -oE 'Passed:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || true)"
           if [ -z "$PASSED" ]; then
-            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '284')"
+            PASSED="$(grep -oE 'Total:[[:space:]]*[0-9]+' "$LOG_FILE" | tail -n 1 | grep -oE '[0-9]+' || echo '285')"
           fi
           echo "test_summary=${PASSED} / ${PASSED}" >> "$GITHUB_OUTPUT"
 
@@ -617,7 +617,7 @@ jobs:
               ;;
           esac
 
-          TEST_TEXT="${TEST_SUMMARY:-284 / 284}"
+          TEST_TEXT="${TEST_SUMMARY:-285 / 285}"
           cat > release_notes.md <<EOF
           ## 3D AI Disaster Sandbox ${TAG}（Windows + macOS + Linux · 全皮肤内置）
 
@@ -626,6 +626,8 @@ jobs:
           本版本开箱即用，**无需安装 Godot 引擎或 .NET 运行时**，已内置 Kenney CC0 城市/人物/载具皮肤、Quaternius CC0 怪兽入侵资产、**全城 8 大剧情地标零汉字 3D 纯图标门头** 与 **19 个 CC0 标准化 Ogg Vorbis 音频**。
 
           ### ✨ 核心亮点（${TAG} · ${TEST_TEXT} 项单测全量通过）
+          - **方案 2 平衡档灾前思考配额**：\`24\` 人群像 \`160\` / POV \`195\`、\`50\` 人群像 \`220\` / POV \`260\`，支持 \`PRE_DISASTER_THOUGHT_BUDGET\`（\`60~400\`）覆盖，并根治浮点连减尾数不触发灾爆的隐患。
+          - **云端运维三件套**：新增零依赖 \`telemetry_report.py\`（成本/缓存/红绿灯门禁）、\`ops_watchdog.sh\`（宿主机健康告警看门狗）与 \`emergency_stop.sh\`（先采证后优雅停播留证）。
           - **方案 B 剧情建筑矩阵 × 纯图标 3D 门头**：新增 \`pharmacy\`（社区药店）、\`power_station\`（东北变电预警塔）、\`workshop\`（五金工坊）与 \`radar_station\`（海岸观潮雷达哨），与超市/医院/图书馆/广场物理职能彻底分离；全城 3D 门头与条件式 \`96x96\` 状态微标 **零汉字、零 Emoji**（纯 CPU \`Xvfb + llvmpipe\` 零豆腐块）。
           - **口粮饱和防扎堆 & 4 类剧情演出**：满粮不再拥堵超市门口分粮；支持断电跳闸（熄暖光留底光）、工坊锻造推近、雷达锁定 T-12h 前兆切镜与药荒/断粮短标题带联动。
           - **POV 主角主线节拍 × 防乒乓对手戏**：现役 POV 主角动态比例基准（目标 \`22%~28%\`、前 10 轮 \`2~3\` 次、全员正常觉醒）、真实互动搭档 \`+35\` 一次性连携唤醒（6 轮/1.5h 冷却防死循环）、火种接棒无损切换；底部三行特写字幕（\`[内心]\` 14s + \`[开口]\` 6.5s + \`对手戏\` 18s）、3D 淡金头顶独白（11s）与右侧暖橙对手戏边框。

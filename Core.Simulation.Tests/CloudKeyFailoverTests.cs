@@ -295,7 +295,8 @@ public sealed class CloudKeyFailoverTests
         double mins24 = LlmRuntimeOptionResolver.ComputeEstimatedPreDisasterMinutes(24, interval);
         double mins50 = LlmRuntimeOptionResolver.ComputeEstimatedPreDisasterMinutes(50, interval);
         Assert.InRange(mins24, 10.0, 16.0);
-        Assert.InRange(mins50, 10.0, 16.0);
+        // 方案 2 平衡档将 50 人群像预算由 150 提升至 220，5.0s 默认节拍下灾前约 18.3 分钟
+        Assert.InRange(mins50, 12.0, 20.0);
 
         Assert.Equal(0.0, LlmRuntimeOptionResolver.ResolveLiveThoughtIntervalSeconds(isLiveMode: false, isCloudMode: false));
         Assert.Equal(7.5, LlmRuntimeOptionResolver.ResolveLiveThoughtIntervalSeconds(isLiveMode: true, isCloudMode: true, envOverride: "7.5"));

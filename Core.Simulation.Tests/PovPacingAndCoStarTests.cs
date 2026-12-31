@@ -176,6 +176,45 @@ public sealed class PovPacingAndCoStarTests
     }
 
     [Fact]
+    public void PovScheduler_195Rounds24Agents_Maintains22To28PercentShareAndSideCastAverageAbove5_5()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(24, seed: 6102, maxKols: 4, saboteurMode: SaboteurMode.Off);
+        cfg.PovArchetype = ProtagonistArchetype.ShrewdHoarder;
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+        Assert.Equal(195, engine.PreDisasterThoughtBudget);
+        int bearerId = engine.Torch.CurrentBearerNpcId;
+
+        var scheduler = new LLMScheduler();
+        scheduler.ResetForNewSimulation(engine);
+
+        int totalBearerDispatches = 0;
+        for (int round = 0; round < 195; round++)
+        {
+            int bestNpcId = -1;
+            double bestScore = double.NegativeInfinity;
+            for (int i = 0; i < engine.Agents.Count; i++)
+            {
+                double score = scheduler.ComputeFairDispatchScore(engine, new TriggerRequest(i, TriggerPriority.P1_KeyRole, "模拟195轮平衡档", round));
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestNpcId = i;
+                }
+            }
+            scheduler.RecordDispatchedNpc(bestNpcId);
+            engine.Agents[bestNpcId].AiDecisionCount++;
+            if (bestNpcId == bearerId) totalBearerDispatches++;
+        }
+
+        double share = totalBearerDispatches / 195.0;
+        Assert.InRange(share, 0.22, 0.28);
+        Assert.Equal(0, engine.Agents.Count(a => a.AiDecisionCount == 0));
+
+        double sideCastAvg = engine.Agents.Where(a => a.Id != bearerId).Average(a => a.AiDecisionCount);
+        Assert.True(sideCastAvg >= 5.5, $"23 位配角平均思考次数应 >= 5.5，实际: {sideCastAvg:F2}");
+    }
+
+    [Fact]
     public void StaticPromptSha256_AndSummaryCsv41Columns_RemainLocked()
     {
         byte[] bytes = Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt);

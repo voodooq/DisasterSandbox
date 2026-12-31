@@ -145,20 +145,17 @@ public static class LlmRuntimeOptionResolver
     }
 
     /// <summary>
-    /// 按人口自适应计算灾前统一认知配额总思考次数（拉平线上高速 API 与本地慢速大模型的思考权）：
-    /// - 24 人局：K = 5（共 120 次主思考）；
-    /// - 50 人局：K = 3（共 150 次主思考）；
-    /// - 24~50 人之间平滑线性插值，确保本地灾前控制在 25~30 分钟区间，线上与本地总思考次数严格相等！
+    /// 方案 2 平衡档灾前统一认知配额总思考次数（与 SimulationEngine 共用同一套公式与 PRE_DISASTER_THOUGHT_BUDGET 覆盖规则，零漂移）
     /// </summary>
-    public static int ComputePreDisasterThoughtBudget(int populationCount) =>
-        Core.Simulation.SimulationEngine.ComputePreDisasterThoughtBudget(populationCount);
+    public static int ComputePreDisasterThoughtBudget(int populationCount, bool povEnabled = false, int? manualOverride = null) =>
+        Core.Simulation.SimulationEngine.ComputePreDisasterThoughtBudget(populationCount, povEnabled, manualOverride);
 
     /// <summary>
     /// 计算在认知配额双轨时钟下，灾前每完成 1 次主思考应推进的固定逻辑小时增量（Δh）
     /// </summary>
-    public static float ComputeThoughtDeltaHours(float countdownHours, int populationCount)
+    public static float ComputeThoughtDeltaHours(float countdownHours, int populationCount, bool povEnabled = false, int? manualOverride = null)
     {
-        int budget = ComputePreDisasterThoughtBudget(populationCount);
+        int budget = ComputePreDisasterThoughtBudget(populationCount, povEnabled, manualOverride);
         return MathF.Max(0.01f, countdownHours / budget);
     }
 
