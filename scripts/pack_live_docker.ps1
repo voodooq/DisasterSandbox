@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     将 live-docker/ 校验并打包为 4核8G 纯 CPU Linux 云端部署包 live-docker-deploy.tar.gz。
 .DESCRIPTION
