@@ -943,13 +943,20 @@ public sealed class BroadcastHudController
 
 	public void ShowOnsetBanner(Core.Simulation.Disasters.DisasterOnsetPlan plan)
 	{
-		_onsetBannerRemainSec = 3.2f;
-		bool mitigated = plan.IsMitigated;
-		_onsetBannerStyle.BgColor = mitigated ? new Color(0.04f, 0.14f, 0.28f, 0.78f) : new Color(0.28f, 0.04f, 0.04f, 0.78f);
-		_onsetBannerStyle.BorderColor = mitigated ? new Color(0.42f, 0.86f, 1.0f, 0.92f) : new Color(1.0f, 0.76f, 0.28f, 0.92f);
-		_lblOnsetBannerTitle.AddThemeColorOverride("font_color", mitigated ? new Color(0.68f, 0.94f, 1.0f) : new Color(1.0f, 0.86f, 0.36f));
-		_lblOnsetBannerTitle.Text = plan.TitleText;
-		_lblOnsetBannerSub.Text = plan.SubtitleText;
+		ShowStoryAlertBanner(plan.TitleText, plan.SubtitleText, isPositive: plan.IsMitigated, durationSec: 3.2f);
+	}
+
+	/// <summary>
+	/// 复用既有中上告警标题带槽位展示方案 B 剧情建筑短标题带（确保 720p/1080p 严格 0 像素重叠）
+	/// </summary>
+	public void ShowStoryAlertBanner(string title, string subtitle, bool isPositive = false, float durationSec = 2.6f)
+	{
+		_onsetBannerRemainSec = MathF.Max(1.6f, durationSec);
+		_onsetBannerStyle.BgColor = isPositive ? new Color(0.04f, 0.14f, 0.28f, 0.80f) : new Color(0.28f, 0.04f, 0.04f, 0.80f);
+		_onsetBannerStyle.BorderColor = isPositive ? new Color(0.42f, 0.86f, 1.0f, 0.92f) : new Color(1.0f, 0.76f, 0.28f, 0.92f);
+		_lblOnsetBannerTitle.AddThemeColorOverride("font_color", isPositive ? new Color(0.68f, 0.94f, 1.0f) : new Color(1.0f, 0.86f, 0.36f));
+		_lblOnsetBannerTitle.Text = CleanUnsupportedGlyphs(title);
+		_lblOnsetBannerSub.Text = CleanUnsupportedGlyphs(subtitle);
 		_onsetBannerPanel.Visible = true;
 	}
 

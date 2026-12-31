@@ -92,6 +92,20 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private readonly List<MultiMeshInstance3D> _weatherTargetPools = new(48);
 	private readonly List<GeometryInstance3D> _weatherStaticMeshes = new(16);
 	private readonly List<OmniLight3D> _warmMicroLights = new(10);
+	private readonly List<float> _warmMicroLightBaseEnergies = new(10);
+
+	// 方案 B 零汉字纯图标 3D 门头与条件式纯图形微标引用
+	private Node3D? _radarDishPivot;
+	private StandardMaterial3D? _radarRingMat;
+	private StandardMaterial3D? _powerLightningMat;
+	private Sprite3D? _storyIconPower;
+	private Sprite3D? _storyIconPharmacy;
+	private Sprite3D? _storyIconSupermarket;
+	private Sprite3D? _storyIconWorkshop;
+	private Sprite3D? _storyIconRadar;
+	private bool _powerOutageActive;
+	private float _powerOutageElapsedSec;
+	private float _storyAnimClockSec;
 
 	// V1 长焦防雾洗白 3D Diegetic 浮牌（SubViewport Once 按需重绘，仅 4 块零常驻开销）
 	private DiegeticWorldBadge? _helipadBadge;
@@ -506,6 +520,18 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_weatherStaticMeshes.Clear();
 		_weatherTargetPools.RemoveAll(p => !GodotObject.IsInstanceValid(p));
 		_warmMicroLights.Clear();
+		_warmMicroLightBaseEnergies.Clear();
+		_radarDishPivot = null;
+		_radarRingMat = null;
+		_powerLightningMat = null;
+		_storyIconPower = null;
+		_storyIconPharmacy = null;
+		_storyIconSupermarket = null;
+		_storyIconWorkshop = null;
+		_storyIconRadar = null;
+		_powerOutageActive = false;
+		_powerOutageElapsedSec = 0f;
+		_storyAnimClockSec = 0f;
 		_waterSurfaceNode = null;
 		_waterSlicesNode = null;
 		_studioFloorNode = null;
@@ -1007,6 +1033,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			};
 			_staticWorldRoot.AddChild(omni);
 			_warmMicroLights.Add(omni);
+			_warmMicroLightBaseEnergies.Add(ml.Energy);
 		}
 	}
 
@@ -1305,70 +1332,247 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 	private void BuildLandmarkMarkers(CityLayout layout)
 	{
-		// 仅保留中央圆广场「📚 城市抗灾资料馆」地标本体，并为超市/医院挂载不穿楼的实体门头招牌（雨篷 + 红十字/超市顶牌）
+		// 全城 7 大地标统一采用零汉字/零 Emoji 的 C# 程序化 3D 纯图标门头与 96×96 纯图形条件微标（Ubuntu 纯 CPU 零豆腐块）
 		BuildArchiveLibraryLandmark(layout);
-		BuildSupermarketAndHospitalSigns(layout);
+		BuildAllPureIconSignsAndStoryStations(layout);
 	}
 
-	private void BuildSupermarketAndHospitalSigns(CityLayout layout)
+	private Sprite3D CreatePureIconBadge(Node3D parent, string name, Vector3 localPos, ImageTexture tex, float pixelSize = 0.085f)
 	{
-		var font = ThemeDB.FallbackFont;
-		// 1. 东区超市实体门头：暖黄雨篷 + 立柱式「超市」标志牌（严格落于南侧正门前缘外）
-		var (sEntryX, sEntryZ, _, _) = layout.ComputeBuildingSidewalkEntry(layout.SupermarketPoint.X, layout.SupermarketPoint.Z, minClearance: 0.4f);
-		float sY = layout.SampleTerrainHeight(sEntryX, sEntryZ);
-		var marketSign = new Node3D { Name = "SupermarketEntranceSign", Position = new Vector3(sEntryX, sY, sEntryZ) };
-		_staticWorldRoot.AddChild(marketSign);
-		marketSign.AddChild(new MeshInstance3D
+		var sp = new Sprite3D
 		{
-			Position = new Vector3(0f, 3.8f, 0.35f),
-			Mesh = new BoxMesh { Size = new Vector3(7.4f, 0.55f, 2.2f) },
-			MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.96f, 0.72f, 0.14f), Roughness = 0.72f },
-			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
-		});
-		marketSign.AddChild(new Label3D
-		{
-			Position = new Vector3(0f, 5.2f, 1.3f),
-			Text = "超市",
-			Font = font,
-			FontSize = 72,
-			OutlineSize = 14,
-			PixelSize = 0.06f,
-			Modulate = new Color(1.0f, 0.94f, 0.62f),
-			OutlineModulate = new Color(0.24f, 0.14f, 0.02f),
+			Name = name,
+			Position = localPos,
+			Texture = tex,
+			PixelSize = pixelSize,
 			Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
 			Shaded = false,
-			DoubleSided = true
-		});
+			NoDepthTest = true,
+			RenderPriority = 10,
+			Visible = false
+		};
+		parent.AddChild(sp);
+		return sp;
+	}
 
-		// 2. 西区医院实体门头：洁白门楣 + 立体红十字 + 「医院」标志牌
-		var (hEntryX, hEntryZ, _, _) = layout.ComputeBuildingSidewalkEntry(layout.HospitalPoint.X, layout.HospitalPoint.Z, minClearance: 0.4f);
+	private static void AddSignIconPart(Node3D parent, Vector3 pos, Vector3 rotDeg, Mesh mesh, Material mat)
+	{
+		parent.AddChild(new MeshInstance3D
+		{
+			Position = pos,
+			RotationDegrees = rotDeg,
+			Mesh = mesh,
+			MaterialOverride = mat,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		});
+	}
+
+	private void BuildAllPureIconSignsAndStoryStations(CityLayout layout)
+	{
+		// 1. 东区超市（零汉字）：暖黄雨篷 + 3D 立体购物袋图标
+		var (sEntryX, sEntryZ, sOutX, sOutZ) = layout.ComputeBuildingSidewalkEntry(layout.SupermarketPoint.X, layout.SupermarketPoint.Z, minClearance: 0.4f);
+		float sY = layout.SampleTerrainHeight(sEntryX, sEntryZ);
+		var marketSign = new Node3D
+		{
+			Name = "SupermarketPureIconSign",
+			Position = new Vector3(sEntryX, sY, sEntryZ),
+			Rotation = new Vector3(0f, MathF.Atan2(sOutX, sOutZ), 0f)
+		};
+		_staticWorldRoot.AddChild(marketSign);
+		var yellowMat = new StandardMaterial3D { AlbedoColor = new Color(0.96f, 0.72f, 0.14f), Roughness = 0.72f };
+		var bagBodyMat = new StandardMaterial3D { AlbedoColor = new Color(1.0f, 0.86f, 0.24f), Roughness = 0.60f };
+		var bagHandleMat = new StandardMaterial3D { AlbedoColor = new Color(0.98f, 0.96f, 0.90f), Roughness = 0.68f };
+		AddSignIconPart(marketSign, new Vector3(0f, 3.8f, 0.35f), Vector3.Zero, new BoxMesh { Size = new Vector3(7.4f, 0.55f, 2.2f) }, yellowMat);
+		AddSignIconPart(marketSign, new Vector3(0f, 5.45f, 0.9f), Vector3.Zero, new BoxMesh { Size = new Vector3(1.85f, 1.85f, 0.55f) }, bagBodyMat);
+		AddSignIconPart(marketSign, new Vector3(0f, 6.55f, 0.9f), new Vector3(90f, 0f, 0f), new TorusMesh { InnerRadius = 0.42f, OuterRadius = 0.60f, Rings = 14, RingSegments = 6 }, bagHandleMat);
+		_storyIconSupermarket = CreatePureIconBadge(marketSign, "SupermarketDepletedIcon", new Vector3(0f, 13.5f, -3.5f), StoryBuildingIcons.CreateSupermarketDepletedIcon());
+
+		// 2. 西区医院（零汉字）：洁白门楣 + 3D 立体红十字
+		var (hEntryX, hEntryZ, hOutX, hOutZ) = layout.ComputeBuildingSidewalkEntry(layout.HospitalPoint.X, layout.HospitalPoint.Z, minClearance: 0.4f);
 		float hY = layout.SampleTerrainHeight(hEntryX, hEntryZ);
-		var hospSign = new Node3D { Name = "HospitalEntranceSign", Position = new Vector3(hEntryX, hY, hEntryZ) };
+		var hospSign = new Node3D
+		{
+			Name = "HospitalPureIconSign",
+			Position = new Vector3(hEntryX, hY, hEntryZ),
+			Rotation = new Vector3(0f, MathF.Atan2(hOutX, hOutZ), 0f)
+		};
 		_staticWorldRoot.AddChild(hospSign);
 		var whiteMat = new StandardMaterial3D { AlbedoColor = new Color(0.94f, 0.96f, 0.98f), Roughness = 0.72f };
 		var redMat = new StandardMaterial3D { AlbedoColor = new Color(0.90f, 0.18f, 0.22f), Roughness = 0.55f };
-		hospSign.AddChild(new MeshInstance3D
+		AddSignIconPart(hospSign, new Vector3(0f, 4.1f, 0.35f), Vector3.Zero, new BoxMesh { Size = new Vector3(7.0f, 0.6f, 2.0f) }, whiteMat);
+		AddSignIconPart(hospSign, new Vector3(0f, 5.8f, 1.0f), Vector3.Zero, new BoxMesh { Size = new Vector3(0.65f, 2.1f, 0.28f) }, redMat);
+		AddSignIconPart(hospSign, new Vector3(0f, 5.8f, 1.0f), Vector3.Zero, new BoxMesh { Size = new Vector3(2.1f, 0.65f, 0.28f) }, redMat);
+
+		// 3. 图书馆/抗灾资料馆（零汉字）：深蓝/米白 3D 展开书本图标
+		float libY = layout.SampleTerrainHeight(layout.LibraryPoint.X, layout.LibraryPoint.Z);
+		var libBook = new Node3D { Name = "LibraryOpenBookIcon", Position = new Vector3(layout.LibraryPoint.X, libY + 13.8f, layout.LibraryPoint.Z + 1.2f) };
+		_staticWorldRoot.AddChild(libBook);
+		var bookSpineMat = new StandardMaterial3D { AlbedoColor = new Color(0.14f, 0.36f, 0.68f), Roughness = 0.65f };
+		var bookPageMat = new StandardMaterial3D { AlbedoColor = new Color(0.98f, 0.96f, 0.88f), Roughness = 0.75f };
+		AddSignIconPart(libBook, new Vector3(0f, 0f, 0f), Vector3.Zero, new BoxMesh { Size = new Vector3(0.45f, 0.35f, 2.4f) }, bookSpineMat);
+		AddSignIconPart(libBook, new Vector3(-1.05f, 0.32f, 0f), new Vector3(0f, 0f, -20f), new BoxMesh { Size = new Vector3(2.1f, 0.22f, 2.3f) }, bookPageMat);
+		AddSignIconPart(libBook, new Vector3(1.05f, 0.32f, 0f), new Vector3(0f, 0f, 20f), new BoxMesh { Size = new Vector3(2.1f, 0.22f, 2.3f) }, bookPageMat);
+
+		// 4. 社区药店（零汉字）：浅青雨篷 + 3D 绿十字 + 红白双色胶囊
+		var (pEntryX, pEntryZ, pOutX, pOutZ) = layout.ComputeBuildingSidewalkEntry(layout.PharmacyPoint.X, layout.PharmacyPoint.Z, minClearance: 0.4f);
+		float pY = layout.SampleTerrainHeight(pEntryX, pEntryZ);
+		var pharmSign = new Node3D
 		{
-			Position = new Vector3(0f, 4.1f, 0.35f),
-			Mesh = new BoxMesh { Size = new Vector3(7.0f, 0.6f, 2.0f) },
-			MaterialOverride = whiteMat,
-			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
-		});
-		// 立体红十字
-		hospSign.AddChild(new MeshInstance3D
+			Name = "PharmacyPureIconSign",
+			Position = new Vector3(pEntryX, pY, pEntryZ),
+			Rotation = new Vector3(0f, MathF.Atan2(pOutX, pOutZ), 0f)
+		};
+		_staticWorldRoot.AddChild(pharmSign);
+		var mintMat = new StandardMaterial3D { AlbedoColor = new Color(0.32f, 0.78f, 0.68f), Roughness = 0.72f };
+		var greenCrossMat = new StandardMaterial3D { AlbedoColor = new Color(0.14f, 0.76f, 0.42f), Roughness = 0.56f };
+		AddSignIconPart(pharmSign, new Vector3(0f, 3.85f, 0.35f), Vector3.Zero, new BoxMesh { Size = new Vector3(6.8f, 0.55f, 2.0f) }, mintMat);
+		AddSignIconPart(pharmSign, new Vector3(-0.9f, 5.55f, 0.9f), Vector3.Zero, new BoxMesh { Size = new Vector3(0.55f, 1.75f, 0.25f) }, greenCrossMat);
+		AddSignIconPart(pharmSign, new Vector3(-0.9f, 5.55f, 0.9f), Vector3.Zero, new BoxMesh { Size = new Vector3(1.75f, 0.55f, 0.25f) }, greenCrossMat);
+		AddSignIconPart(pharmSign, new Vector3(1.05f, 5.55f, 0.9f), new Vector3(0f, 0f, 45f), new CapsuleMesh { Radius = 0.38f, Height = 1.65f }, redMat);
+		AddSignIconPart(pharmSign, new Vector3(1.38f, 5.88f, 0.92f), new Vector3(0f, 0f, 45f), new CylinderMesh { TopRadius = 0.39f, BottomRadius = 0.39f, Height = 0.65f }, whiteMat);
+		_storyIconPharmacy = CreatePureIconBadge(pharmSign, "PharmacyDepletedIcon", new Vector3(0f, 13.5f, -3.5f), StoryBuildingIcons.CreatePharmacyDepletedIcon());
+
+		// 5. 五金工坊/车库（零汉字）：橙灰门头 + 3D 交叉扳手与齿轮图标
+		var (wEntryX, wEntryZ, wOutX, wOutZ) = layout.ComputeBuildingSidewalkEntry(layout.WorkshopPoint.X, layout.WorkshopPoint.Z, minClearance: 0.4f);
+		float wY = layout.SampleTerrainHeight(wEntryX, wEntryZ);
+		var workSign = new Node3D
 		{
-			Position = new Vector3(0f, 5.8f, 1.0f),
-			Mesh = new BoxMesh { Size = new Vector3(0.65f, 2.1f, 0.25f) },
-			MaterialOverride = redMat,
-			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
-		});
-		hospSign.AddChild(new MeshInstance3D
+			Name = "WorkshopPureIconSign",
+			Position = new Vector3(wEntryX, wY, wEntryZ),
+			Rotation = new Vector3(0f, MathF.Atan2(wOutX, wOutZ), 0f)
+		};
+		_staticWorldRoot.AddChild(workSign);
+		var orangeMat = new StandardMaterial3D { AlbedoColor = new Color(0.90f, 0.48f, 0.14f), Roughness = 0.72f };
+		var steelMat = new StandardMaterial3D { AlbedoColor = new Color(0.76f, 0.80f, 0.84f), Roughness = 0.42f, Metallic = 0.55f };
+		AddSignIconPart(workSign, new Vector3(0f, 3.85f, 0.35f), Vector3.Zero, new BoxMesh { Size = new Vector3(7.0f, 0.55f, 2.0f) }, orangeMat);
+		AddSignIconPart(workSign, new Vector3(0f, 5.65f, 0.9f), new Vector3(90f, 0f, 0f), new TorusMesh { InnerRadius = 0.65f, OuterRadius = 1.05f, Rings = 8, RingSegments = 6 }, orangeMat);
+		AddSignIconPart(workSign, new Vector3(0f, 5.65f, 1.05f), new Vector3(0f, 0f, 45f), new BoxMesh { Size = new Vector3(0.32f, 2.35f, 0.24f) }, steelMat);
+		AddSignIconPart(workSign, new Vector3(0f, 5.65f, 1.05f), new Vector3(0f, 0f, -45f), new BoxMesh { Size = new Vector3(0.32f, 2.35f, 0.24f) }, steelMat);
+		_storyIconWorkshop = CreatePureIconBadge(workSign, "WorkshopCraftIcon", new Vector3(0f, 13.5f, -3.5f), StoryBuildingIcons.CreateWorkshopCraftIcon());
+
+		// 6. 变电预警塔（零汉字）：东北红白铁塔旁挂 3D 亮黄闪电徽标（断电切红闪）
+		var pwrPos = layout.PowerStationPoint;
+		var pwrRoot = new Node3D { Name = "PowerStationPureIcon", Position = new Vector3(pwrPos.X, layout.HelipadBaseY, pwrPos.Z) };
+		_staticWorldRoot.AddChild(pwrRoot);
+		_powerLightningMat = new StandardMaterial3D
 		{
-			Position = new Vector3(0f, 5.8f, 1.0f),
-			Mesh = new BoxMesh { Size = new Vector3(2.1f, 0.65f, 0.25f) },
-			MaterialOverride = redMat,
-			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
-		});
+			AlbedoColor = new Color(1.0f, 0.86f, 0.18f),
+			Roughness = 0.40f,
+			EmissionEnabled = !_cloudCpuLite,
+			Emission = new Color(1.0f, 0.78f, 0.12f),
+			EmissionEnergyMultiplier = 1.6f
+		};
+		AddSignIconPart(pwrRoot, new Vector3(0.4f, 13.8f, 2.8f), new Vector3(0f, 0f, -26f), new BoxMesh { Size = new Vector3(0.75f, 2.8f, 0.45f) }, _powerLightningMat);
+		AddSignIconPart(pwrRoot, new Vector3(0.0f, 12.1f, 2.8f), new Vector3(0f, 0f, 65f), new BoxMesh { Size = new Vector3(0.65f, 2.1f, 0.45f) }, _powerLightningMat);
+		AddSignIconPart(pwrRoot, new Vector3(-0.35f, 10.6f, 2.8f), new Vector3(0f, 0f, -26f), new BoxMesh { Size = new Vector3(0.70f, 2.6f, 0.45f) }, _powerLightningMat);
+		_storyIconPower = CreatePureIconBadge(pwrRoot, "PowerOutageIcon", new Vector3(0f, 26.5f, 0f), StoryBuildingIcons.CreatePowerOutageIcon(), pixelSize: 0.11f);
+
+		// 7. 海岸观潮雷达哨（零汉字）：小型白蓝哨亭 + 旋转白色雷达碟盘 + 信号环
+		float radX = layout.RadarStationPoint.X;
+		float radZ = layout.RadarStationPoint.Z;
+		float radY = layout.SampleTerrainHeight(radX, radZ);
+		var radRoot = new Node3D { Name = "CoastRadarStation", Position = new Vector3(radX, radY, radZ) };
+		_staticWorldRoot.AddChild(radRoot);
+		var boothBlueMat = new StandardMaterial3D { AlbedoColor = new Color(0.18f, 0.48f, 0.68f), Roughness = 0.75f };
+		AddSignIconPart(radRoot, new Vector3(0f, 2.0f, 0f), Vector3.Zero, new CylinderMesh { TopRadius = 2.6f, BottomRadius = 3.0f, Height = 4.0f, RadialSegments = 8 }, whiteMat);
+		AddSignIconPart(radRoot, new Vector3(0f, 4.15f, 0f), Vector3.Zero, new CylinderMesh { TopRadius = 2.8f, BottomRadius = 2.8f, Height = 0.45f, RadialSegments = 8 }, boothBlueMat);
+		_radarRingMat = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(0.24f, 0.88f, 1.0f, 0.35f),
+			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+		};
+		AddSignIconPart(radRoot, new Vector3(0f, 0.25f, 0f), Vector3.Zero, new TorusMesh { InnerRadius = 3.6f, OuterRadius = 4.1f, Rings = 20, RingSegments = 6 }, _radarRingMat);
+
+		_radarDishPivot = new Node3D { Name = "RadarDishPivot", Position = new Vector3(0f, 5.2f, 0f) };
+		radRoot.AddChild(_radarDishPivot);
+		AddSignIconPart(_radarDishPivot, new Vector3(0f, 0f, 0f), Vector3.Zero, new CylinderMesh { TopRadius = 0.35f, BottomRadius = 0.48f, Height = 1.6f, RadialSegments = 6 }, boothBlueMat);
+		AddSignIconPart(_radarDishPivot, new Vector3(0f, 1.0f, 0.55f), new Vector3(65f, 0f, 0f), new CylinderMesh { TopRadius = 2.2f, BottomRadius = 0.65f, Height = 0.9f, RadialSegments = 12 }, whiteMat);
+		AddSignIconPart(_radarDishPivot, new Vector3(0f, 1.5f, 1.6f), new Vector3(65f, 0f, 0f), new SphereMesh { Radius = 0.28f, Height = 0.56f, RadialSegments = 8, Rings = 6 }, redMat);
+		_storyIconRadar = CreatePureIconBadge(radRoot, "RadarLockedIcon", new Vector3(0f, 11.2f, 0f), StoryBuildingIcons.CreateRadarLockedIcon());
+	}
+
+	/// <summary>
+	/// 透传方案 B 剧情建筑高光 VFX（电弧 / 焊花冲击环），不暴露内部管理器实例
+	/// </summary>
+	public void SpawnStoryVfx(DisasterVfxType type, float worldX, float worldZ, float groundY, float radius) =>
+		_vfxManager.SpawnVisualEvent(type, worldX, worldZ, groundY, radius);
+
+	/// <summary>
+	/// 切换变电预警塔断电视觉（仅熄灭暖光 OmniLight3D + 红闪闪电，强制保留 >= 50% 环境底光，绝不黑屏！）
+	/// </summary>
+	public void SetPowerOutageVisual(bool isOutage)
+	{
+		if (_powerOutageActive == isOutage) return;
+		_powerOutageActive = isOutage;
+		_powerOutageElapsedSec = 0f;
+		if (!isOutage)
+		{
+			for (int i = 0; i < _warmMicroLights.Count && i < _warmMicroLightBaseEnergies.Count; i++)
+				if (GodotObject.IsInstanceValid(_warmMicroLights[i]))
+					_warmMicroLights[i].LightEnergy = _warmMicroLightBaseEnergies[i];
+		}
+	}
+
+	/// <summary>
+	/// 同步方案 B 全部剧情建筑的动态 3D 表现与条件式纯图形微标（严格控制全城同屏可见 <= 3 个！）
+	/// </summary>
+	public void SyncStoryBuildingsVisual(SimulationEngine engine, float deltaSec)
+	{
+		_storyAnimClockSec += deltaSec;
+		var sb = engine.StoryBuildings;
+		SetPowerOutageVisual(!sb.PowerOnline);
+
+		if (_powerOutageActive)
+		{
+			_powerOutageElapsedSec += deltaSec;
+			bool flickerOn = _powerOutageElapsedSec < 1.1f && ((int)(_powerOutageElapsedSec * 14f) % 2 == 0);
+			for (int i = 0; i < _warmMicroLights.Count && i < _warmMicroLightBaseEnergies.Count; i++)
+				if (GodotObject.IsInstanceValid(_warmMicroLights[i]))
+					_warmMicroLights[i].LightEnergy = flickerOn ? _warmMicroLightBaseEnergies[i] * 0.7f : 0f;
+		}
+
+		if (_powerLightningMat != null && GodotObject.IsInstanceValid(_powerLightningMat))
+		{
+			bool redFlash = _powerOutageActive && ((int)(_storyAnimClockSec * 4.5f) % 2 == 0);
+			_powerLightningMat.AlbedoColor = _powerOutageActive
+				? (redFlash ? new Color(1.0f, 0.20f, 0.18f) : new Color(0.55f, 0.12f, 0.12f))
+				: new Color(1.0f, 0.86f, 0.18f);
+			if (!_cloudCpuLite)
+			{
+				_powerLightningMat.EmissionEnabled = true;
+				_powerLightningMat.Emission = _powerLightningMat.AlbedoColor;
+				_powerLightningMat.EmissionEnergyMultiplier = _powerOutageActive ? (redFlash ? 2.6f : 0.4f) : 1.4f;
+			}
+		}
+
+		if (_radarDishPivot != null && GodotObject.IsInstanceValid(_radarDishPivot))
+		{
+			float rotSpeed = sb.RadarOmenLocked ? 2.6f : (sb.PowerOnline ? 0.65f : 0.08f);
+			_radarDishPivot.RotateY(rotSpeed * deltaSec);
+		}
+		if (_radarRingMat != null && GodotObject.IsInstanceValid(_radarRingMat))
+		{
+			float pulse = sb.RadarOmenLocked ? (0.45f + 0.45f * MathF.Abs(MathF.Sin(_storyAnimClockSec * 3.8f))) : 0.28f;
+			_radarRingMat.AlbedoColor = sb.RadarOmenLocked
+				? new Color(0.18f, 0.96f, 1.0f, pulse)
+				: (sb.PowerOnline ? new Color(0.24f, 0.88f, 1.0f, 0.28f) : new Color(0.55f, 0.55f, 0.58f, 0.20f));
+		}
+
+		// 条件式 96×96 纯图形微标按优先级最多同屏显示 3 个（正常运营全隐藏，保持画面极简清爽）
+		int shown = 0;
+		void ApplyBadge(Sprite3D? sp, bool want)
+		{
+			if (sp == null || !GodotObject.IsInstanceValid(sp)) return;
+			bool show = want && shown < 3;
+			sp.Visible = show;
+			if (show) shown++;
+		}
+		ApplyBadge(_storyIconPower, !sb.PowerOnline);
+		ApplyBadge(_storyIconWorkshop, sb.WorkshopCraftPulseSec > 0.05f);
+		ApplyBadge(_storyIconRadar, sb.RadarOmenLocked && sb.RadarPulseSec > 0.05f);
+		ApplyBadge(_storyIconPharmacy, sb.PharmacyDepleted);
+		ApplyBadge(_storyIconSupermarket, engine.SupermarketStockDays <= 0.01f && engine.SupermarketInitialStockDays > 0f);
 	}
 
 	private void BuildArchiveLibraryLandmark(CityLayout layout)
@@ -1711,6 +1915,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 		SyncDiegeticBadges(engine, selectedNpcId, alpha, showFocusNpcBadge);
 		SyncWaterLevelForDisaster(engine, deltaSec);
 		_vfxManager.Sync(engine, deltaSec);
+		SyncStoryBuildingsVisual(engine, deltaSec);
 
 		if (selectedNpcId >= 0 && selectedNpcId < engine.Agents.Count)
 		{

@@ -41,7 +41,9 @@ public readonly record struct BuildingFootprint(
     float Scale,
     float RotationY,
     bool IsSupermarket,
-    bool IsHospital
+    bool IsHospital,
+    bool IsPharmacy = false,
+    bool IsWorkshop = false
 );
 
 /// <summary>
@@ -126,9 +128,13 @@ public sealed class CityLayout
     public (float X, float Z) LibraryPoint { get; private set; }
     public (float X, float Z) SupermarketPoint { get; private set; }
     public (float X, float Z) HospitalPoint { get; private set; }
+    public (float X, float Z) PharmacyPoint { get; private set; }
+    public (float X, float Z) WorkshopPoint { get; private set; }
+    public (float X, float Z) PowerStationPoint => (HelipadPoint.X + 15.5f, HelipadPoint.Z - 11.5f);
+    public (float X, float Z) RadarStationPoint { get; private set; }
 
     /// <summary>
-    /// 全系统统一地标坐标解析器（将 center 广场集散点与 library 资料馆物理分离 22m，避免全城挤在同一坐标上）
+    /// 全系统统一地标坐标解析器（将 center 广场集散点与 library 资料馆物理分离 22m，并支持方案 B 全部 8 大地标）
     /// </summary>
     public bool TryResolveLandmarkPoint(string landmark, out float x, out float z, float helipadX = 0f, float helipadZ = 0f, bool hasHelipad = false)
     {
@@ -142,6 +148,20 @@ public sealed class CityLayout
                 x = cp.X; z = cp.Z; return true;
             case "hospital":
                 x = HospitalPoint.X; z = HospitalPoint.Z; return true;
+            case "pharmacy":
+            case "drugstore":
+                x = PharmacyPoint.X; z = PharmacyPoint.Z; return true;
+            case "workshop":
+            case "garage":
+                x = WorkshopPoint.X; z = WorkshopPoint.Z; return true;
+            case "power_station":
+            case "power":
+            case "tower":
+                x = PowerStationPoint.X; z = PowerStationPoint.Z; return true;
+            case "radar_station":
+            case "radar":
+            case "coast_station":
+                x = RadarStationPoint.X; z = RadarStationPoint.Z; return true;
             case "supermarket":
                 x = SupermarketPoint.X; z = SupermarketPoint.Z; return true;
             case "helipad":
@@ -240,6 +260,7 @@ public sealed class CityLayout
         BuildOrthogonalRoadNetwork(config, helipadGx, helipadGz);
         BuildRectangularBlockBuildings(config, rng);
         IndexBuildingsIntoBuckets();
+        SelectSafeRadarStationPoint();
         BuildTrees(config, rng);
         Roads.RebuildEvacuationRouting();
     }
@@ -657,8 +678,11 @@ public sealed class CityLayout
         // (原有逻辑已通过 IsNearAnyRoad 与城区外环约束自动满足)
         int landmarkGx = Math.Min(outerE - 2, parkE + 2); // 位于内环与外环之间的宽敞首排街区（小镇 ±4 → ±80m）
         int landmarkGz = CenterGridZ - 1;                 // 紧邻东西主轴北侧首排街区（面向南侧东西主干道）
+        int southLandmarkGz = CenterGridZ + 1;            // 紧邻东西主轴南侧首排街区（与医院/超市隔主干道对称）
         HospitalPoint    = (GridToWorld(-landmarkGx), GridToWorld(landmarkGz));
         SupermarketPoint = (GridToWorld(landmarkGx),  GridToWorld(landmarkGz));
+        PharmacyPoint    = (GridToWorld(-landmarkGx), GridToWorld(southLandmarkGz));
+        WorkshopPoint    = (GridToWorld(landmarkGx),  GridToWorld(southLandmarkGz));
 
         // ============================================================
         // 8. 生成全部唯一正交路块 OrthogonalRoadTile（计算精确 4-bit 邻接掩码 + 克制斑马线标记）
@@ -840,16 +864,21 @@ public sealed class CityLayout
         int hospGz = WorldToGrid(HospitalPoint.Z);
         int supGx  = WorldToGrid(SupermarketPoint.X);
         int supGz  = WorldToGrid(SupermarketPoint.Z);
+        int pharmGx = WorldToGrid(PharmacyPoint.X);
+        int pharmGz = WorldToGrid(PharmacyPoint.Z);
+        int workGx  = WorldToGrid(WorkshopPoint.X);
+        int workGz  = WorldToGrid(WorkshopPoint.Z);
 
-        // 1. 优先安放医院与超市两座地标商业楼（正门严格朝南 0° 面向东西主干道斑马线，碰撞箱严格对齐 GLB 真实外墙！）
-        void PlaceLandmarkBuilding(int gx, int gz, bool isHospital, bool isSupermarket)
+        // 1. 优先安放医院、超市、社区药店与五金工坊四座地标商业楼（碰撞箱严格对齐 GLB 真实外墙！）
+        void PlaceLandmarkBuilding(int gx, int gz, bool isHospital, bool isSupermarket, bool isPharmacy = false, bool isWorkshop = false)
         {
             float bx = GridToWorld(gx);
             float bz = GridToWorld(gz);
             if (_roadTileLookup.ContainsKey((gx, gz))) return;
             float baseY = SampleRawTerrainHeight(bx, bz);
-            int variant = isHospital ? 0 : 1;
-            var (scale, halfW, halfD) = ComputeRealBuildingBounds(BuildingKind.Commercial, variant, 11.2f, 0f, maxHalfExtent: 5.8f);
+            int variant = isHospital ? 0 : (isSupermarket ? 1 : (isPharmacy ? 2 : 3));
+            float rotY = (isPharmacy || isWorkshop) ? MathF.PI : 0f; // 北侧楼朝南(+Z)，南侧楼朝北(-Z)对望东西主干道
+            var (scale, halfW, halfD) = ComputeRealBuildingBounds(BuildingKind.Commercial, variant, 11.2f, rotY, maxHalfExtent: 5.8f);
             Buildings.Add(new BuildingFootprint(
                 Id: buildingId++,
                 Kind: BuildingKind.Commercial,
@@ -860,13 +889,28 @@ public sealed class CityLayout
                 HalfWidth: halfW,
                 HalfDepth: halfD,
                 Scale: scale,
-                RotationY: 0f, // 正面朝南(+Z)正对东西主轴
+                RotationY: rotY,
                 IsSupermarket: isSupermarket,
-                IsHospital: isHospital));
+                IsHospital: isHospital,
+                IsPharmacy: isPharmacy,
+                IsWorkshop: isWorkshop));
         }
 
         PlaceLandmarkBuilding(hospGx, hospGz, isHospital: true, isSupermarket: false);
         PlaceLandmarkBuilding(supGx, supGz, isHospital: false, isSupermarket: true);
+        // 若西南/东南首排格因海湾靠近水面或已成路，自动沿同排向内回退找安全陆地格
+        if (_roadTileLookup.ContainsKey((pharmGx, pharmGz)) || SampleSignedCoastDistance(PharmacyPoint.X, PharmacyPoint.Z) > -14f)
+        {
+            pharmGx = Math.Max(-OuterRingHalfXGrid + 1, pharmGx + 1);
+            PharmacyPoint = (GridToWorld(pharmGx), GridToWorld(pharmGz));
+        }
+        if (_roadTileLookup.ContainsKey((workGx, workGz)) || SampleSignedCoastDistance(WorkshopPoint.X, WorkshopPoint.Z) > -14f)
+        {
+            workGx = Math.Min(OuterRingHalfXGrid - 1, workGx - 1);
+            WorkshopPoint = (GridToWorld(workGx), GridToWorld(workGz));
+        }
+        PlaceLandmarkBuilding(pharmGx, pharmGz, isHospital: false, isSupermarket: false, isPharmacy: true);
+        PlaceLandmarkBuilding(workGx, workGz, isHospital: false, isSupermarket: false, isWorkshop: true);
 
         // 2. 遍历正交网格街区：在所有合法非道路临街格中规律排布建筑，保留适当街区口袋公园与呼吸感
         for (int gz = northBuildLimitGz; gz <= southBuildLimitGz; gz++)
@@ -874,7 +918,8 @@ public sealed class CityLayout
             for (int gx = westBuildLimitGx; gx <= eastBuildLimitGx; gx++)
             {
                 if (_roadTileLookup.ContainsKey((gx, gz))) continue;
-                if ((gx == hospGx && gz == hospGz) || (gx == supGx && gz == supGz)) continue;
+                if ((gx == hospGx && gz == hospGz) || (gx == supGx && gz == supGz)
+                    || (gx == pharmGx && gz == pharmGz) || (gx == workGx && gz == workGz)) continue;
 
                 // 绝不盖进中央 3×3 矩形公园广场（留给抗灾资料馆与大片公园绿地）
                 if (Math.Abs(gx) <= ParkHalfExtentGrid && Math.Abs(gz - CenterGridZ) <= ParkHalfExtentGrid)
@@ -1045,6 +1090,7 @@ public sealed class CityLayout
             if (IsNearAnyRoad(tx, tz, extraPadding: 5.5f)) continue;
             if (IsInsideAnyBuilding(tx, tz, padding: 4.5f)) continue;
             if ((tx - HelipadPoint.X) * (tx - HelipadPoint.X) + (tz - HelipadPoint.Z) * (tz - HelipadPoint.Z) < 34f * 34f) continue;
+            if ((tx - RadarStationPoint.X) * (tx - RadarStationPoint.X) + (tz - RadarStationPoint.Z) * (tz - RadarStationPoint.Z) < 16f * 16f) continue;
             if (SampleSignedCoastDistance(tx, tz) > -18f) continue;
 
             float ty = SampleTerrainHeight(tx, tz);
@@ -1067,6 +1113,47 @@ public sealed class CityLayout
             if (ty < -0.1f) continue;
             Trees.Add(new TreePlacement(tx, ty, tz, 9.0f + (float)rng.NextDouble() * 5.2f, (float)(rng.NextDouble() * Math.PI * 2), rng.NextDouble() < 0.55));
         }
+        // 4.5 选定东南海湾前沿观潮雷达哨可达安全坐标（已在 IndexBuildingsIntoBuckets 后调用）
+    }
+
+    private void SelectSafeRadarStationPoint()
+    {
+        float bestX = BeltwayRadiusX - 8f;
+        float bestZ = UrbanCenterZ + 44f;
+        float bestScore = float.MaxValue;
+        float bound = HalfSize * 0.88f;
+
+        for (float wz = UrbanCenterZ + 20f; wz <= bound; wz += 8f)
+        {
+            for (float wx = 12f; wx <= bound; wx += 8f)
+            {
+                float cd = SampleSignedCoastDistance(wx, wz);
+                // 严格落在岸线陆地内侧 6m~18m 平坦观潮带，绝不落水或上陡崖
+                if (cd < -20f || cd > -6f) continue;
+                if (MathF.Abs(SampleRawTerrainHeight(wx, wz)) > 2.2f) continue;
+                if (IsNearAnyRoad(wx, wz, extraPadding: 5.5f)) continue;
+                if (IsInsideAnyBuilding(wx, wz, padding: 6.5f)) continue;
+                float hpDx = wx - HelipadPoint.X;
+                float hpDz = wz - HelipadPoint.Z;
+                if (hpDx * hpDx + hpDz * hpDz < 34f * 34f) continue;
+                float score = MathF.Abs(cd + 11f) + MathF.Abs(wx - (BeltwayRadiusX + 18f)) * 0.25f;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestX = wx;
+                    bestZ = wz;
+                }
+            }
+        }
+
+        // 若某小地图极狭无海岸带，回退至城区东南侧平地并退让出建筑
+        if (IsInDeepWater(bestX, bestZ) || IsInsideAnyBuilding(bestX, bestZ, padding: 3.0f))
+        {
+            var (fx, fz) = PushOutOfBuildings(BeltwayRadiusX - 10f, UrbanCenterZ + 44f, radius: 5.0f);
+            bestX = Math.Clamp(fx, 10f, bound);
+            bestZ = Math.Clamp(fz, UrbanCenterZ + 20f, bound);
+        }
+        RadarStationPoint = (bestX, bestZ);
     }
 
     private void IndexBuildingsIntoBuckets()

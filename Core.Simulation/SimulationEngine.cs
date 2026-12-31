@@ -201,7 +201,41 @@ public sealed class SimulationEngine
     /// <summary>
     /// 有限库存城市超市物资池（天粮）：按人口初始化，市民必须实地抵达超市 24m 内领取，抢空即止，杜绝凭空无限印粮！
     /// </summary>
+    /// <summary>单人随身口粮硬上限（天）与“已充足无需再挤超市”基础阈值（天）</summary>
+    public const float MaxCarryFoodDays = 5.0f;
+    public const float AbundantFoodDaysThreshold = 3.5f;
+
+    /// <summary>
+    /// 判定市民当前随身口粮是否已远超近期/灾前时间范围，避免满粮市民继续拥堵超市门口领粮分粮。
+    /// </summary>
+    public bool HasAbundantFood(NPCAgent npc)
+    {
+        if (npc.SuppliesDays >= AbundantFoodDaysThreshold) return true;
+        if (RemainingCountdownHours > 0f)
+        {
+            float remainDays = RemainingCountdownHours / 24.0f;
+            return npc.SuppliesDays >= MathF.Max(2.5f, remainDays * 2.0f);
+        }
+        return false;
+    }
+
     public float SupermarketInitialStockDays { get; private set; }
+    /// <summary>方案 B 四大剧情建筑有限守恒状态机（药店/变电预警塔/五金工坊/海岸观潮雷达哨）</summary>
+    public StoryBuildingsState StoryBuildings { get; } = new();
+    public event Action<StoryBuildingEvent>? OnStoryBuildingEvent;
+    private readonly Dictionary<int, float> _lastLibraryBriefSimHour = new();
+
+    private void EmitStoryBuildingEvent(StoryBuildingEvent ev)
+    {
+        TelemetryLogger?.LogStoryBuildingEvent(
+            ElapsedSimHours, RemainingCountdownHours, ev.EventName, ev.BuildingId, ev.Headline, ev.WorldX, ev.WorldZ, ev.PrimaryNpcId);
+        PushWorldFeedEvent(
+            ev.Kind == StoryBuildingEventKind.PowerOutage ? WorldFeedKind.Conflict : WorldFeedKind.Milestone,
+            ev.Kind == StoryBuildingEventKind.PowerOutage ? "skull_danger" : "craft_idea",
+            ev.Headline,
+            ev.PrimaryNpcId, ev.WorldX, ev.WorldZ);
+        OnStoryBuildingEvent?.Invoke(ev);
+    }
     public float SupermarketStockDays { get; private set; }
     public bool SupermarketEmptyAnnounced { get; private set; }
 
@@ -331,6 +365,7 @@ public sealed class SimulationEngine
         PreDisasterThoughtBudget = ComputePreDisasterThoughtBudget(config.PopulationCount);
         SupermarketInitialStockDays = MathF.Round(config.PopulationCount * 2.8f, 1);
         SupermarketStockDays = SupermarketInitialStockDays;
+        StoryBuildings.Initialize(config.PopulationCount);
 
         Disasters.AddRange(disasters);
         BindKaijuWorldContext();
@@ -1223,7 +1258,7 @@ public sealed class SimulationEngine
             float manpowerScore = responders / (float)(minReq * 2)
                                 + MathF.Min(0.35f, toolHelpers * 0.08f)
                                 + MathF.Min(0.35f, orgMembers * 0.05f);
-            float eff = Math.Clamp(0.48f + 0.45f * manpowerScore, 0.48f, 1.25f);
+            float eff = Math.Clamp(0.48f + 0.45f * manpowerScore, 0.48f, 1.25f) * StoryBuildings.DeploymentPowerMultiplier;
             CrisisPlan.FinalDeploymentElapsedHours += dtHours * eff;
 
             if (CrisisPlan.FinalDeploymentElapsedHours >= CrisisPlan.FinalDeploymentRequiredHours)
@@ -1312,6 +1347,7 @@ public sealed class SimulationEngine
         else if (inventor.SuppliesDays >= 0.65f)
             inventor.SuppliesDays -= 0.35f;
 
+        tool = StoryBuildings.TryApplyWorkshopCraftBonus(inventor, tool, Layout, ElapsedSimHours, EmitStoryBuildingEvent);
         inventor.EquippedTool = tool;
         inventor.ToolsCraftedCount++;
         Kols.RecordInvention(tool);
@@ -1549,7 +1585,8 @@ public sealed class SimulationEngine
                 WalkLateralOffset = lateral,
                 // 经历过前世灾难的老兵天生警觉度略高于毫无防备的新人，但仍由其 AI 自主判断
                 DisasterConfidence = vet != null ? 0.34f : (role is AgentRole.Police or AgentRole.Engineer ? 0.22f : 0.08f),
-                SuppliesDays = 1.5f + (float)_rng.NextDouble() * 4.5f,
+                // 开局口粮控制在 1.5~3.6 天合理区间：避免开局半城爆满 5 天仍挤超市，也保留灾前 24h 合理缓冲不致开局即抢粮
+                SuppliesDays = 1.5f + (float)_rng.NextDouble() * 2.1f,
                 Traits = traits
             };
 
@@ -1903,8 +1940,26 @@ public sealed class SimulationEngine
         // 5. 行人默认沿人行道顺滑行进，近身遇火/遇尸灵活跨路切线逃生
         StepAgents(dtSec);
 
-        // 5.2 结算全城自建防空洞/庇护所防护、有限库存超市真实发粮，以及城郊固定停机坪应急直升机整备/登机/起飞脱离
+        // 5.2 结算全城自建防空洞/庇护所防护、有限库存超市真实发粮、其他建筑专属职能（资料馆/广场/药店/变电塔/工坊/雷达哨），以及停机坪应急直升机
         StepSupermarketSupplies();
+        StepBuildingRoleFunctions(dtSec);
+        if (RemainingCountdownHours <= 0f)
+        {
+            float pwrHaz = Grid.SampleHazardAt(Layout.PowerStationPoint.X, Layout.PowerStationPoint.Z);
+            if (pwrHaz > 0.35f)
+                StoryBuildings.DamagePowerStation(Layout, pwrHaz * 8.0f * dtSec, "受灾害波及", ElapsedSimHours, EmitStoryBuildingEvent);
+        }
+        bool hasActiveOmen = RemainingCountdownHours > 0f && RemainingCountdownHours <= 12.0f;
+        string omenSummary = hasActiveOmen
+            ? (ActiveKaijuModule != null ? "外围水域/岩山出现巨兽阴影前兆" : "外围监测到灾害临界前兆")
+            : string.Empty;
+        float omenFx = ActiveKaijuModule != null && ActiveKaijuModule.Kaijus.Count > 0 ? ActiveKaijuModule.Kaijus[0].X : (Config.MapSizeMeters * 0.34f);
+        float omenFz = ActiveKaijuModule != null && ActiveKaijuModule.Kaijus.Count > 0 ? ActiveKaijuModule.Kaijus[0].Z : (Config.MapSizeMeters * 0.30f);
+        StoryBuildings.Step(
+            Layout, Agents, Vehicles, CrisisPlan,
+            RemainingCountdownHours, ElapsedSimHours, dtSec,
+            hasActiveOmen, omenSummary, omenFx, omenFz,
+            EmitStoryBuildingEvent);
         StepSheltersAndRegionalEscape(dtSec, dtHours);
 
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
@@ -2724,6 +2779,8 @@ public sealed class SimulationEngine
 
             if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
             {
+                if (plan.Landmark.Equals("supermarket", StringComparison.OrdinalIgnoreCase) && HasAbundantFood(npc))
+                    return false;
                 (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, lx, lz, plan.Landmark);
                 label = AutonomousMovePlan.FormatLandmarkName(plan.Landmark);
                 isNorthCampEvac = plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
@@ -2764,6 +2821,8 @@ public sealed class SimulationEngine
 
             if (TryResolveLandmarkPoint(npc.AiTargetIntent, out float ix, out float iz))
             {
+                if (npc.AiTargetIntent.Equals("supermarket", StringComparison.OrdinalIgnoreCase) && HasAbundantFood(npc))
+                    return false;
                 (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, ix, iz, npc.AiTargetIntent);
                 label = AutonomousMovePlan.FormatLandmarkName(npc.AiTargetIntent);
                 isNorthCampEvac = npc.AiTargetIntent.Equals("north_camp", StringComparison.OrdinalIgnoreCase);
@@ -2773,6 +2832,8 @@ public sealed class SimulationEngine
 
         if (npc.CurrentAction == ActionType.HoardSupplies)
         {
+            // 口粮已远超当前时间范围时不再把满粮市民强拽回超市门口
+            if (HasAbundantFood(npc)) return false;
             (tx, tz) = ComputeDispersedLandmarkPoint(npc.Id, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, "supermarket");
             label = "东区超市";
             return true;
@@ -3673,7 +3734,8 @@ public sealed class SimulationEngine
             if (dynEdge >= 0) return dynEdge;
         }
 
-        if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
+        if ((npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
+            && !HasAbundantFood(npc))
         {
             var (entryX, entryZ, _, _) = Layout.ComputeBuildingSidewalkEntry(Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, minClearance: 4.2f);
             int supEdge = PickEdgeTowardPoint(currentNode, prevNode, entryX, entryZ);
@@ -3722,6 +3784,10 @@ public sealed class SimulationEngine
         bool isBuildingPoi = !isPad && !isLibraryOrCenter && (
             string.Equals(landmark, "supermarket", StringComparison.OrdinalIgnoreCase)
             || string.Equals(landmark, "hospital", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "pharmacy", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "drugstore", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "workshop", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(landmark, "garage", StringComparison.OrdinalIgnoreCase)
             || Layout.IsInsideAnyBuilding(baseX, baseZ, padding: 1.5f));
 
         float half = Config.MapSizeMeters * 0.48f;
@@ -4102,8 +4168,8 @@ public sealed class SimulationEngine
             var a = Agents[i];
             if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft || a.ShelteredInId.HasValue || a.VehicleId != null)
                 continue;
-            // 已有 >= 4.8 天口粮视为补足，防止人群反复原地每隔 0.6h 微吸 0.05 天碎粮死守超市门口
-            if (a.SuppliesDays >= 4.8f) continue;
+            // 已有 >= 3.5 天（或已远超灾前剩余倒计时需求）口粮即视为充足，不再在超市门口反复领粮/扎堆分粮
+            if (HasAbundantFood(a)) continue;
 
             float dx = a.X - sx;
             float dz = a.Z - sz;
@@ -4117,20 +4183,21 @@ public sealed class SimulationEngine
             // 单人冷却 0.6h 防瞬间搬空
             if (ElapsedSimHours - a.LastSupermarketRestockSimHour < 0.60f) continue;
 
-            float take = MathF.Min(1.2f, MathF.Min(SupermarketStockDays, 5.5f - a.SuppliesDays));
+            float targetCap = MathF.Min(MaxCarryFoodDays, AbundantFoodDaysThreshold + 0.3f);
+            float take = MathF.Min(1.2f, MathF.Min(SupermarketStockDays, targetCap - a.SuppliesDays));
             if (take < 0.25f) continue;
 
             SupermarketStockDays = MathF.Max(0f, SupermarketStockDays - take);
             a.TriggerTaskPerformance(NpcTaskKind.Supply, 18.0f);
-            a.SuppliesDays += take;
+            a.SuppliesDays = MathF.Min(MaxCarryFoodDays, a.SuppliesDays + take);
             a.LastSupermarketRestockSimHour = ElapsedSimHours;
             a.PushMemory(ElapsedSimHours, $"在东区超市领到 {take:F1} 天口粮（超市余货 {SupermarketStockDays:F0} 天）", 0.78f);
             TelemetryLogger?.LogSupermarket(
                 ElapsedSimHours, RemainingCountdownHours, a.Id, $"{a.Occupation}{a.Name}",
                 take, SupermarketStockDays, SupermarketInitialStockDays);
 
-            // 若属于 KOL 阵营且已囤足 4.5 天以上，自动上缴少量余粮给公粮仓（仍受超市总量守恒约束）
-            if (a.SuppliesDays >= 4.5f)
+            // 若属于 KOL 阵营且已囤足 3.2 天以上，顺手转交少量余粮给公粮仓（仍受超市总量守恒约束，且不会令满粮者长期赖在门口）
+            if (a.SuppliesDays >= 3.2f)
             {
                 float donate = MathF.Min(0.4f, SupermarketStockDays);
                 if (donate >= 0.1f)
@@ -4157,6 +4224,86 @@ public sealed class SimulationEngine
                 RecordTimelineStep("超市搬空", emptyMsg);
                 PushWorldFeedEvent(WorldFeedKind.Milestone, "hungry_cry", emptyMsg, -1, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z);
                 Grid.PendingNewsAlerts.Add(new NewsAlertEvent(NewsAlertSeverity.Warning, emptyMsg, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z));
+                EmitStoryBuildingEvent(new StoryBuildingEvent(
+                    StoryBuildingEventKind.SupermarketDepleted,
+                    "supermarket",
+                    "supermarket_depleted",
+                    "东区超市物资已抢空，后续请靠共享或地堡公粮",
+                    -1, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z,
+                    Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, IsHighPriority: false));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 建筑职能物理分离：
+    /// - 东区超市（StepSupermarketSupplies）：仅负责限量口粮补给（充足即停）；
+    /// - 市中心医院（StepAfflictionsAndAccidents）：仅负责止血、疗伤回血与心理安抚；
+    /// - 抗灾资料馆（library）：实地翻阅公开线索简报（每 1.2h 冷却，仅读已公开 DiscoveredClues，绝不泄密隐藏答案）与借阅传世卷宗；
+    /// - 中央广场（center）：多人公共集结安抚惊恐情绪（附近有存活同伴时生效，不发粮不回血）。
+    /// </summary>
+    private void StepBuildingRoleFunctions(float dtSec)
+    {
+        float libX = Layout.LibraryPoint.X;
+        float libZ = Layout.LibraryPoint.Z;
+        float sqX = Layout.CenterSquarePoint.X;
+        float sqZ = Layout.CenterSquarePoint.Z;
+        const float libR2 = 18f * 18f;
+        const float sqR2 = 18f * 18f;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var a = Agents[i];
+            if (!a.IsAlive || a.HasEscapedRegion || a.IsBoardedEvacAircraft || a.ShelteredInId.HasValue || a.VehicleId != null)
+                continue;
+
+            // 1) 抗灾资料馆/图书馆专属职能：灾前查阅已公开简报（严守 16 条线索上限与 1.2h 冷却）
+            float ldx = a.X - libX;
+            float ldz = a.Z - libZ;
+            if (ldx * ldx + ldz * ldz <= libR2)
+            {
+                if (RemainingCountdownHours > 0f && CrisisPlan != null && CrisisPlan.DiscoveredClues.Count > 0 && a.KnownClues.Count < 16)
+                {
+                    if (!_lastLibraryBriefSimHour.TryGetValue(a.Id, out float lastHr) || (ElapsedSimHours - lastHr) >= 1.2f)
+                    {
+                        string? unread = null;
+                        for (int c = 0; c < CrisisPlan.DiscoveredClues.Count; c++)
+                        {
+                            string cand = CrisisPlan.DiscoveredClues[c];
+                            if (!cand.StartsWith("[已证伪]", StringComparison.Ordinal) && !a.KnownClues.Contains(cand))
+                            {
+                                unread = cand;
+                                break;
+                            }
+                        }
+                        if (unread != null)
+                        {
+                            a.KnownClues.Add(unread);
+                            _lastLibraryBriefSimHour[a.Id] = ElapsedSimHours;
+                            a.TriggerTaskPerformance(NpcTaskKind.Research, 10.0f);
+                            a.PushMemory(ElapsedSimHours, $"在抗灾资料馆核对公开简报：{unread}", 0.80f);
+                        }
+                    }
+                }
+            }
+
+            // 2) 中央广场专属职能：多人公共集结互助降低恐慌（需身旁 24m 内有至少 1 位存活同伴，不发粮不回血）
+            float sdx = a.X - sqX;
+            float sdz = a.Z - sqZ;
+            if (sdx * sdx + sdz * sdz <= sqR2 && a.Panic > 0.05f)
+            {
+                bool hasCompanion = false;
+                for (int j = 0; j < Agents.Count; j++)
+                {
+                    if (j == i) continue;
+                    var peer = Agents[j];
+                    if (!peer.IsAlive || peer.HasEscapedRegion || peer.ShelteredInId.HasValue) continue;
+                    float pdx = peer.X - a.X;
+                    float pdz = peer.Z - a.Z;
+                    if (pdx * pdx + pdz * pdz <= 24f * 24f) { hasCompanion = true; break; }
+                }
+                if (hasCompanion)
+                    a.Panic = MathF.Max(0f, a.Panic - 0.008f * dtSec);
             }
         }
     }
@@ -5033,6 +5180,20 @@ public sealed class SimulationEngine
             var a = Agents[i];
             if (!a.IsAlive) continue;
 
+            // 0. 医院/急救药房专属职能：身处 22m 内（非乘车/非掩体）负责药品止血、温和疗伤回血与心理安抚，绝不发口粮
+            if (!a.HasEscapedRegion && !a.IsBoardedEvacAircraft && !a.ShelteredInId.HasValue && a.VehicleId == null)
+            {
+                float hDistX = a.X - hospX;
+                float hDistZ = a.Z - hospZ;
+                if (hDistX * hDistX + hDistZ * hDistZ <= 22f * 22f)
+                {
+                    if (a.Health < 0.90f)
+                        a.Health = MathF.Min(0.90f, a.Health + 0.012f * dtSec);
+                    if (a.Panic > 0.02f)
+                        a.Panic = MathF.Max(0f, a.Panic - 0.020f * dtSec);
+                }
+            }
+
             // 1. 持续流血失血结算（未及时止血将流血致死！）
             if (a.IsBleeding)
             {
@@ -5374,7 +5535,7 @@ public sealed class SimulationEngine
                 }
             }
         }
-        else if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+        else if (npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies && !HasAbundantFood(npc))
         {
             (npc.TargetX, npc.TargetZ) = ComputeDispersedLandmarkPoint(npc.Id, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, "supermarket");
         }

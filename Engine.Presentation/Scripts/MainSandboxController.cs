@@ -13,6 +13,7 @@ using Core.Simulation.Crises;
 using Core.Simulation.Disasters;
 using Core.Simulation.Live;
 using Core.Simulation.Narrative;
+using Core.Simulation.World;
 using Engine.Presentation.Audio;
 using Engine.Presentation.Camera;
 using Engine.Presentation.Crowd;
@@ -1222,6 +1223,61 @@ public partial class MainSandboxController : Node3D
 		}
 	}
 
+	/// <summary>
+	/// 方案 B 四类剧情建筑高光演出联动（全文本经 BroadcastContentGuard 清洗，断电严禁压暗全局底光）
+	/// </summary>
+	private void HandleStoryBuildingEvent(StoryBuildingEvent ev)
+	{
+		if (_engine == null) return;
+		string safeLine = _contentGuard.SanitizeBroadcastText(ev.Headline);
+		float groundY = _engine.Layout.SampleTerrainHeight(ev.WorldX, ev.WorldZ);
+
+		switch (ev.Kind)
+		{
+			case StoryBuildingEventKind.PowerOutage:
+				_worldRenderer.SetPowerOutageVisual(true);
+				_audioManager?.PlayEventSfx("alarm");
+				_worldRenderer.SpawnStoryVfx(DisasterVfxType.LightningArc, ev.WorldX, ev.WorldZ, groundY, _cloudCpuLiteMode ? 12f : 24f);
+				_broadcastHud?.ShowStoryAlertBanner("全城供电中断", safeLine, isPositive: false, durationSec: 3.0f);
+				if (_isBroadcastMode && !_autoDirector.IsYieldedToManual)
+					_autoDirector.TriggerStoryCueShot(ev.WorldX, ev.WorldZ, 290f, 2.5f, "变电塔断电抢修");
+				break;
+
+			case StoryBuildingEventKind.PowerRestored:
+				_worldRenderer.SetPowerOutageVisual(false);
+				_audioManager?.PlayEventSfx("clue_cleared");
+				_broadcastHud?.ShowStoryAlertBanner("供电已恢复", safeLine, isPositive: true, durationSec: 2.5f);
+				break;
+
+			case StoryBuildingEventKind.WorkshopCrafted:
+				_audioManager?.PlayEventSfx("clue_cleared");
+				_worldRenderer.SpawnStoryVfx(DisasterVfxType.ShockRing, ev.WorldX, ev.WorldZ, groundY, _cloudCpuLiteMode ? 8f : 16f);
+				_broadcastHud?.ShowStoryAlertBanner("工坊装备出炉", safeLine, isPositive: true, durationSec: 2.6f);
+				if (_isBroadcastMode && !_autoDirector.IsYieldedToManual)
+					_autoDirector.TriggerStoryCueShot(ev.WorldX, ev.WorldZ, 138f, 2.5f, "五金工坊强化出炉");
+				break;
+
+			case StoryBuildingEventKind.RadarOmenLocked:
+				_audioManager?.PlayEventSfx("alarm");
+				_broadcastHud?.ShowStoryAlertBanner("海岸雷达锁定前兆", safeLine, isPositive: false, durationSec: 3.0f);
+				if (_isBroadcastMode && !_autoDirector.IsYieldedToManual)
+					_autoDirector.TriggerStoryCueShot(ev.FocusX, ev.FocusZ, 210f, 3.0f, "雷达锁定外围前兆");
+				break;
+
+			case StoryBuildingEventKind.PharmacyDepleted:
+				_broadcastHud?.ShowStoryAlertBanner("社区药店告急", safeLine, isPositive: false, durationSec: 2.5f);
+				break;
+
+			case StoryBuildingEventKind.SupermarketDepleted:
+				_broadcastHud?.ShowStoryAlertBanner("东区超市断粮", safeLine, isPositive: false, durationSec: 2.5f);
+				break;
+
+			case StoryBuildingEventKind.WorkshopDepleted:
+				_broadcastHud?.ShowStoryAlertBanner("五金工坊耗尽", safeLine, isPositive: false, durationSec: 2.5f);
+				break;
+		}
+	}
+
 	private void ProcessLiveGatewayAndPkTick(float dt)
 	{
 		if (_engine == null) return;
@@ -1776,6 +1832,7 @@ public partial class MainSandboxController : Node3D
 		_engine.InitializePovTorch();
 		_engine.OnTorchRelayed += HandleTorchRelayed;
 		_engine.OnPovArcBeatTriggered += HandlePovArcBeat;
+		_engine.OnStoryBuildingEvent += HandleStoryBuildingEvent;
 		_livePkEngine.ResetForNewRun();
 		_livePkEngine.ReloadRules(System.IO.Path.Combine(_dataDir, "live_pk_rules.json"));
 		_inspectedRelic = null;

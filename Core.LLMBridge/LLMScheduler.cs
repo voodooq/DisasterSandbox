@@ -1662,14 +1662,16 @@ public sealed class LLMScheduler : IDisposable
         // 36m 内可用车辆（空车或成年人驾驶且有空座的同向车，最多 3 辆，严格单行紧凑）
         string[]? nearbyCars = BuildNearbyCarsForNpc(engine, me);
 
-        // 仅在库存紧张/搬空或本人打算囤粮时注入超市库存单行摘要，严控 Prompt 长度
+        // 仅在库存紧张/搬空或本人确实口粮不足且打算囤粮时注入超市库存，严控 Prompt 长度并避免诱导满粮者再挤超市
+        bool meFoodAbundant = engine.HasAbundantFood(me);
         string? supermarketStock = (engine.SupermarketStockDays <= 0.1f
-            || engine.SupermarketStockDays < engine.SupermarketInitialStockDays * 0.35f
-            || me.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)
+            || (!meFoodAbundant && (engine.SupermarketStockDays < engine.SupermarketInitialStockDays * 0.35f
+                || me.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies)))
             ? (engine.SupermarketStockDays <= 0.1f ? "已搬空" : $"余{engine.SupermarketStockDays:F0}天")
             : null;
 
         string? kaijuThreat = engine.ActiveKaijuModule?.BuildCompactThreatBriefForAi(me);
+        string? cityInfra = engine.StoryBuildings.BuildCompactInfraHint(me);
 
         return new
         {
@@ -1678,11 +1680,12 @@ public sealed class LLMScheduler : IDisposable
             myShelter = myShelterInfo,
             evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, me, crisisStillActive, crisisProgress) : null,
             supermarketStock,
+            cityInfra,
             kaijuThreat,
             nearbyCars,
             coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
             sectorHazard = engine.BuildSectorHazardBrief(),
-            landmarks = $"城内:资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 广场center({layout.CenterSquarePoint.X:F0},{layout.CenterSquarePoint.Z:F0}) 医院hospital({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0}) 超市supermarket({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) | 监测站:南门south_gate(0,{exitHalf * 0.85f:F0}) 西郊west_suburb({-exitHalf * 0.85f:F0},{layout.UrbanCenterZ:F0}) 东郊east_suburb({exitHalf * 0.85f:F0},{layout.UrbanCenterZ:F0}) | 北山north_camp(0,{layout.SafeZoneZ - 24f:F0}) 停机坪helipad({engine.Helipad.X:F0},{engine.Helipad.Z:F0})",
+            landmarks = $"城内:图书馆library[前代知识/线索]({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0}) 广场center[集结]({layout.CenterSquarePoint.X:F0},{layout.CenterSquarePoint.Z:F0}) 医院hospital[重症/疗伤]({layout.HospitalPoint.X:F0},{layout.HospitalPoint.Z:F0}) 药店pharmacy[急救药]({layout.PharmacyPoint.X:F0},{layout.PharmacyPoint.Z:F0}) 工坊workshop[造装/修车]({layout.WorkshopPoint.X:F0},{layout.WorkshopPoint.Z:F0}) 超市supermarket[仅限日用品/粮]({layout.SupermarketPoint.X:F0},{layout.SupermarketPoint.Z:F0}) | 变电塔power_station({layout.PowerStationPoint.X:F0},{layout.PowerStationPoint.Z:F0}) 雷达哨radar_station[前兆/验真]({layout.RadarStationPoint.X:F0},{layout.RadarStationPoint.Z:F0}) 北山north_camp(0,{layout.SafeZoneZ - 24f:F0}) 停机坪helipad({engine.Helipad.X:F0},{engine.Helipad.Z:F0})",
             shelters = shelterList.Count > 0 ? shelterList : null,
             knownPeers = peers,
             nearbyDistress = distressPeers.Count > 0 ? distressPeers : null
@@ -1904,16 +1907,35 @@ public sealed class LLMScheduler : IDisposable
             if (!string.IsNullOrWhiteSpace(item.Directive.VisualObservation))
                 npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
 
-            // 0. 纯 AI 直接行动执行：完全由该 NPC 自己的大模型亲口拍板动作、自由路线规划与去向（零数学公式干涉！）
+            // 0. 纯 AI 直接行动执行：完全由该 NPC 自己的大模型亲口拍板动作、自由路线规划与去向；
+            //    仅当随身口粮已远超近期/灾前时间范围时，拦截惯性“再跑超市囤粮”的物理扎堆指令（不篡改真实台词）
+            bool hasAbundantFood = engine.HasAbundantFood(npc);
+            AutonomousMovePlan? effectiveMovePlan = item.Directive.MovePlan;
+            string effectiveIntent = item.Directive.TargetIntent;
+            if (hasAbundantFood)
+            {
+                if (effectiveMovePlan is { Mode: MoveMode.GotoLandmark } mp
+                    && mp.Landmark.Equals("supermarket", StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveMovePlan = null;
+                }
+                if (string.Equals(effectiveIntent, "supermarket", StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveIntent = string.Empty;
+                }
+            }
             ActionType prevAction = npc.CurrentAction;
             if (item.Directive.ChosenAction is ActionType aiChosen)
             {
-                engine.ApplyAiActionDecision(npc, aiChosen, item.Directive.TargetIntent, item.Directive.MovePlan);
+                ActionType effectiveAction = (hasAbundantFood && aiChosen == ActionType.HoardSupplies && string.IsNullOrEmpty(effectiveIntent))
+                    ? ActionType.LiveNormally
+                    : aiChosen;
+                engine.ApplyAiActionDecision(npc, effectiveAction, effectiveIntent, effectiveMovePlan);
             }
             else if (engine.Config.PureAiMode)
             {
-                if (item.Directive.MovePlan != null)
-                    engine.ApplyAiActionDecision(npc, npc.CurrentAction, item.Directive.TargetIntent, item.Directive.MovePlan);
+                if (effectiveMovePlan != null)
+                    engine.ApplyAiActionDecision(npc, npc.CurrentAction, effectiveIntent, effectiveMovePlan);
                 else
                     npc.AiDecisionCount++;
             }
@@ -3366,7 +3388,7 @@ public sealed class LLMScheduler : IDisposable
             biases[ActionType.LiveNormally] = 0.28f;
             broadcastConf = 0.15f;
         }
-        else if (npc.Traits.Altruism < 0.28f && npc.Panic > 0.45f)
+        else if (npc.Traits.Altruism < 0.28f && npc.Panic > 0.45f && npc.SuppliesDays < 3.0f)
         {
             speech = npc.Occupation switch
             {
@@ -3397,7 +3419,7 @@ public sealed class LLMScheduler : IDisposable
             biases[ActionType.Evacuate] = 0.40f;
             broadcastConf = 0.78f;
         }
-        else
+        else if (npc.SuppliesDays < 3.0f)
         {
             speech = npc.Occupation switch
             {
@@ -3411,6 +3433,15 @@ public sealed class LLMScheduler : IDisposable
             goal = "谨慎囤货";
             biases[ActionType.HoardSupplies] = 0.30f;
             broadcastConf = 0.52f;
+        }
+        else
+        {
+            speech = "身上口粮已经够撑好几天了，别全挤超市门口，我去广场和资料馆看看能不能查出解法！";
+            monologue = $"包里已有 {npc.SuppliesDays:F1} 天口粮，再去超市纯属浪费时间，不如查线索或找掩体退路。";
+            goal = "排查线索与自救";
+            biases[ActionType.HelpOthers] = 0.22f;
+            biases[ActionType.LiveNormally] = 0.20f;
+            broadcastConf = 0.45f;
         }
 
         // 离线演示模式下同样支持按职业与灾情自发发明贴合身份的防灾工具（零 API 时也可体验）

@@ -228,6 +228,27 @@ public sealed class AutoDirector
     }
 
     /// <summary>
+    /// 响应方案 B 剧情建筑临时高光镜头（断电全景 / 工坊锻造推近 / 雷达锁定前兆方向），结束后自动平滑回归
+    /// </summary>
+    public bool TriggerStoryCueShot(float x, float z, float zoomMeters, float holdDurationSec, string reasonLabel)
+    {
+        if (IsYieldedToManual) return false;
+        var cmd = new DirectorShotCommand(
+            DirectorShotKind.OverviewBreath,
+            -1,
+            x,
+            z,
+            Math.Clamp(zoomMeters, 110f, 360f),
+            0.56f,
+            HoldDurationSec: Math.Clamp(holdDurationSec, 2.0f, 4.0f),
+            ReasonLabel: reasonLabel,
+            OrbitSpeedRadPerSec: 0f,
+            EndZoomDistanceMeters: Math.Clamp(zoomMeters * 0.94f, 105f, 340f));
+        ApplyShot(cmd);
+        return true;
+    }
+
+    /// <summary>
     /// 响应直升机满员/启航起飞（S 级强锁 9.5s 跟踪飞越城市上空并由近及远拉升广角）
     /// </summary>
     public bool TriggerHeliTakeoffShot(float padX, float padZ)

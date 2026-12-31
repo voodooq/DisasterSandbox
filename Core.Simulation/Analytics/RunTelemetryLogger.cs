@@ -400,6 +400,35 @@ public sealed class RunTelemetryLogger
         }
     }
 
+    public void LogStoryBuildingEvent(
+        float simHour,
+        float countdownHour,
+        string eventName,
+        string buildingId,
+        string detail,
+        float x,
+        float z,
+        int npcId = -1)
+    {
+        lock (_ioLock)
+        {
+            if (_finalized) return;
+            UpdateTimeAnchor(simHour, countdownHour);
+            AppendJsonlUnlocked(new Dictionary<string, object?>
+            {
+                ["ts"] = NowIso(),
+                ["simHour"] = Round2(simHour),
+                ["countdownHour"] = Round2(countdownHour),
+                ["event"] = eventName,
+                ["buildingId"] = buildingId,
+                ["npcId"] = npcId,
+                ["x"] = Round1(x),
+                ["z"] = Round1(z),
+                ["detail"] = detail
+            });
+        }
+    }
+
     public void LogSupermarketEmpty(float simHour, float countdownHour)
     {
         lock (_ioLock)
