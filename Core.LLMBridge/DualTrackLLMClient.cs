@@ -905,6 +905,9 @@ public sealed class DualTrackLLMClient : IDisposable
                     ? npc.KnownClues.ToArray()
                     : null,
                 foodDays = MathF.Round(npc.SuppliesDays, 1),
+                foodStatus = npc.SuppliesDays >= 3.5f || (remainingCountdownHours > 0f && npc.SuppliesDays >= MathF.Max(2.5f, (remainingCountdownHours / 24.0f) * 2.0f))
+                    ? $"已充足(远超当前{(remainingCountdownHours > 0f ? $"T-{remainingCountdownHours:F1}h" : "近期")}需求,勿再挤超市)"
+                    : (npc.SuppliesDays < 1.0f ? "紧缺(急需补粮)" : null),
                 hp = MathF.Round(npc.Health, 2),
                 inShelterId = npc.ShelteredInId,
                 myAfflictions = npc.HasAnyDistress ? npc.GetCompactDistressTag() : null,
@@ -957,7 +960,11 @@ public sealed class DualTrackLLMClient : IDisposable
             bool hasCrisisCtx = crisisBoard != null;
             bool hasDiplomacyCtx = npc.IsKol && activeKolCount >= 2;
 
+            bool foodAbundant = npc.SuppliesDays >= 3.5f
+                || (remainingCountdownHours > 0f && npc.SuppliesDays >= MathF.Max(2.5f, (remainingCountdownHours / 24.0f) * 2.0f));
             var hintsSb = new StringBuilder(256);
+            if (foodAbundant)
+                hintsSb.Append($"【口粮已足】已带{npc.SuppliesDays:F1}天口粮(远超当前{(remainingCountdownHours > 0f ? $"剩余{remainingCountdownHours:F1}h" : "近期")}需求),别再去超市；分流:医院hospital重症疗伤,药店pharmacy领急救药,图书馆library查前代知识/线索,工坊workshop造装/修车,雷达哨radar_station测前兆;");
             if (hasDistressCtx)
                 hintsSb.Append("遇险可aidAction(beg_help/heal/share_food/rescue/calm);");
             if (hasCrisisCtx)
@@ -987,7 +994,9 @@ public sealed class DualTrackLLMClient : IDisposable
                     if (isSpecialist && !hasTool)
                         hintsSb.Append("专业分工提示:当前危机阶段急需对症实体工具/专业实操，请先用craftTool研制对症检测/阻断工具、或与同伴协作并推举KOL统筹社区(becomeKol/endorseNpcId)，具备装备与同伴配合后立即推进;");
                     else
-                        hintsSb.Append("社会分工提示:当前危机阶段正等待专业能力者备齐实体装备或达标KOL带队协作，请勿单人盲目碰壁！请把精力放在同等重要的协作与生存事务：推举或加入KOL凝聚团队(becomeKol/endorseNpcId/followKolId)、找专业同伴@互通线索、囤粮自保或修建郊区地堡;");
+                        hintsSb.Append(foodAbundant
+                            ? "社会分工提示:当前危机阶段正等待专业能力者备齐实体装备或达标KOL带队协作，请勿单人盲目碰壁！请把精力放在同等重要的协作与生存事务：推举或加入KOL凝聚团队(becomeKol/endorseNpcId/followKolId)、找专业同伴@互通线索、勘查停机坪/北山或修建郊区地堡;"
+                            : "社会分工提示:当前危机阶段正等待专业能力者备齐实体装备或达标KOL带队协作，请勿单人盲目碰壁！请把精力放在同等重要的协作与生存事务：推举或加入KOL凝聚团队(becomeKol/endorseNpcId/followKolId)、找专业同伴@互通线索、囤粮自保或修建郊区地堡;");
                 }
                 else if (ShouldReceiveCrisisActionHint(
                     npc,
@@ -1000,7 +1009,9 @@ public sealed class DualTrackLLMClient : IDisposable
                 }
                 else
                 {
-                    hintsSb.Append("灾前态度完全随你性格：可以观望吐槽、怀疑谣言、先囤粮修地堡或找人拌嘴，不必强求合作;");
+                    hintsSb.Append(foodAbundant
+                        ? "灾前态度完全随你性格：可以观望吐槽、怀疑谣言、去资料馆/广场排查、修地堡探路或找人拌嘴，不必强求合作，也别再去超市囤粮;"
+                        : "灾前态度完全随你性格：可以观望吐槽、怀疑谣言、先囤粮修地堡或找人拌嘴，不必强求合作;");
                 }
             }
             if (hasArchiveCtx)
