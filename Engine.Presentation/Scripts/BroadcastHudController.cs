@@ -204,11 +204,11 @@ public sealed class BroadcastHudController
 		_pkTugBar.AddThemeStyleboxOverride("fill", MakeSolidBar(new Color(0.18f, 0.68f, 1.0f, 0.92f), 3));
 		scoreVBox.AddChild(_pkTugBar);
 
-		// ==================== 2. 左中电竞级 Killfeed（上限 2 条，4.5s 自动淡出，完整显示不截断） ====================
+		// ==================== 2. 左中电竞级 Killfeed（上限 2 条，4.5s 自动淡出，长句自动换行完整显示不截断） ====================
 		var feedVBox = new VBoxContainer
 		{
 			AnchorLeft = 0f, AnchorTop = 0f,
-			OffsetLeft = 14f, OffsetTop = 94f, OffsetRight = 620f, OffsetBottom = 210f,
+			OffsetLeft = 14f, OffsetTop = 94f, OffsetRight = 660f, OffsetBottom = 300f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		feedVBox.AddThemeConstantOverride("separation", 6);
@@ -231,11 +231,11 @@ public sealed class BroadcastHudController
 			_killfeed[i] = new KillfeedSlot { Panel = panel, Label = lbl };
 		}
 
-		// ==================== 3. 左上极简迷你导播胶囊 + F2 科研UI 按钮（彻底腾空整个右侧边栏给 24 人头像一屏全显！） ====================
+		// ==================== 3. 左上极简迷你导播胶囊 + F2 科研UI 按钮（放宽外框避免长人名/任务/接管倒计时被裁切） ====================
 		var leftTopAnchor = new VBoxContainer
 		{
 			AnchorLeft = 0f, AnchorRight = 0f, AnchorTop = 0f,
-			OffsetLeft = 14f, OffsetRight = 270f, OffsetTop = 10f, OffsetBottom = 88f,
+			OffsetLeft = 14f, OffsetRight = 560f, OffsetTop = 10f, OffsetBottom = 92f,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_leftTopSideGroup = leftTopAnchor;
@@ -334,11 +334,12 @@ public sealed class BroadcastHudController
 		_lblOutageBanner = MakeHudLabel("", 11, new Color(1.0f, 0.84f, 0.46f));
 		_lblOutageBanner.Visible = false;
 		_lblOutageBanner.HorizontalAlignment = HorizontalAlignment.Center;
+		_lblOutageBanner.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 		_lblOutageBanner.AnchorLeft = 0.25f;
 		_lblOutageBanner.AnchorRight = 0.75f;
 		_lblOutageBanner.AnchorTop = 0f;
 		_lblOutageBanner.OffsetTop = 80f;
-		_lblOutageBanner.OffsetBottom = 98f;
+		_lblOutageBanner.OffsetBottom = 108f;
 		_root.AddChild(_lblOutageBanner);
 
 		// 右侧 NPC 圆形头像状态栏 + 三环(血/粮/恐) + 皇冠(KOL)/笑面虎面具(内奸) + 左侧弹出不重复对话气泡
@@ -963,6 +964,10 @@ public sealed class BroadcastHudController
 			slot.Panel.Visible = show;
 			if (!show) continue;
 			slot.Label.Text = slot.Text;
+			// 短消息紧凑单行；长消息（>28字）固定最大宽度自动换行，避免截断或被 ShrinkBegin 挤成竖条
+			bool wrapLong = slot.Text.Length > 28;
+			slot.Label.AutowrapMode = wrapLong ? TextServer.AutowrapMode.WordSmart : TextServer.AutowrapMode.Off;
+			slot.Label.CustomMinimumSize = wrapLong ? new Vector2(560f, 0f) : Vector2.Zero;
 			float alpha = slot.RemainingSec < 0.8f ? Mathf.Clamp(slot.RemainingSec / 0.8f, 0f, 1f) : 1f;
 			slot.Panel.Modulate = new Color(1f, 1f, 1f, alpha);
 			if (slot.Panel.GetThemeStylebox("panel") is StyleBoxFlat sb)

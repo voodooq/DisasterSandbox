@@ -172,15 +172,12 @@ public sealed class BroadcastEventBus
     }
 
     /// <summary>
-    /// 压缩事件文案为 <= 18 字电竞快讯短句，去除多余表情与冗长括注
+    /// 规整左侧提示消息（完整保留关键信息与括注，不再 22 字截断为“…”；仅对极端超长串做宽裕安全上限保护）
     /// </summary>
     public static string ToCompactKillfeedLine(string raw)
     {
         string s = raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        int parenIdx = s.IndexOf('（');
-        if (parenIdx >= 8)
-            s = s[..parenIdx].Trim();
-        return s.Length > 22 ? s[..21] + "…" : s;
+        return s.Length > 96 ? s[..95] + "…" : s;
     }
 
     private static bool ContainsAny(string text, params string[] tokens)

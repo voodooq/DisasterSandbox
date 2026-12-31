@@ -1094,6 +1094,7 @@ public sealed class KaijuInvasionModule : IDisasterModule
             n.Health = 0f;
             n.CurrentAction = ActionType.Dead;
             n.CauseOfDeath = DeathCause.DynamicAnomaly;
+            n.CustomDeathCauseLabel = cause;
             n.PushMemory(simHour, $"遭遇{cause}不幸遇难", 1.0f);
         }
         else

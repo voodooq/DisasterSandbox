@@ -1893,10 +1893,21 @@ public sealed class SimulationEngine
         EnforceZombieBuildingCollision();
         Roads.SampleMetrics();
 
-        // 7. 双终局实时判定：全员死亡 -> 灾难一方立刻获胜；倒计时与灾后周期结束仍有活口 -> 人类幸存
+        // 7. 终局实时判定：
+        // - 全员死亡 -> 灾难一方立刻获胜；
+        // - 城内已无任何留守存活者且存在乘机脱离幸存者 -> 立刻结算人类幸存胜利（绝不空城傻等倒计时！）；
+        // - 倒计时与灾后周期结束仍有活口 -> 人类幸存。
         int aliveNow = 0;
+        int activeInCityAlive = 0;
+        int escapedAlive = 0;
         for (int i = 0; i < Agents.Count; i++)
-            if (Agents[i].IsAlive) aliveNow++;
+        {
+            var agent = Agents[i];
+            if (!agent.IsAlive) continue;
+            aliveNow++;
+            if (agent.HasEscapedRegion) escapedAlive++;
+            else activeInCityAlive++;
+        }
         AliveCount = aliveNow;
 
         if (aliveNow == 0)
@@ -1908,6 +1919,17 @@ public sealed class SimulationEngine
                 NewsAlertSeverity.Critical,
                 "☠️ 终局判定：全城幸存者归零，灾难一方获得最终胜利！",
                 0f, 0f));
+        }
+        else if (activeInCityAlive == 0 && escapedAlive > 0)
+        {
+            EndState = SimulationEndState.SurvivorsVictory;
+            RecordTimelineStep("终局", $"城内已无留守市民，{escapedAlive}/{Agents.Count} 名幸存者乘机脱离受灾城");
+            TryFinalizeArchive();
+            string archiveTag = LastArchiveOutcome is { Archived: true } ? "（高存活流程已收入抗灾资料馆！）" : "";
+            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+                NewsAlertSeverity.Info,
+                $"🏆 终局判定：全城留守市民已清空，仅余 {escapedAlive} 名幸存者乘直升机成功脱离！{archiveTag}",
+                Helipad.X, Helipad.Z));
         }
         else if (RemainingCountdownHours <= -Config.PostDisasterHours)
         {
@@ -1924,6 +1946,56 @@ public sealed class SimulationEngine
         _tickSw.Stop();
         _totalTickMs += _tickSw.Elapsed.TotalMilliseconds;
         _tickCount++;
+    }
+
+    private bool TryGetNearestKaijuEscape(float x, float z, out float escX, out float escZ)
+    {
+        escX = 0f;
+        escZ = 0f;
+        var km = ActiveKaijuModule;
+        if (km == null || !km.IsActive) return false;
+
+        float bestWeight = 0f;
+        float sumX = 0f, sumZ = 0f;
+        for (int i = 0; i < km.Kaijus.Count; i++)
+        {
+            var k = km.Kaijus[i];
+            if (k.HasCompletedRetreat || k.State == KaijuBehaviorState.Burrowing) continue;
+            float dx = x - k.X;
+            float dz = z - k.Z;
+            float dist = MathF.Sqrt(dx * dx + dz * dz);
+            const float fleeRadius = 78.0f;
+            if (dist < fleeRadius)
+            {
+                float w = 1.0f - (dist / fleeRadius);
+                float inv = dist > 0.1f ? (1.0f / dist) : 1.0f;
+                sumX += (dist > 0.1f ? dx * inv : 0f) * (1.0f + w * 1.5f);
+                sumZ += (dist > 0.1f ? dz * inv : -1f) * (1.0f + w * 1.5f);
+                if (w > bestWeight) bestWeight = w;
+            }
+        }
+        for (int i = 0; i < km.Minions.Count; i++)
+        {
+            var m = km.Minions[i];
+            float dx = x - m.X;
+            float dz = z - m.Z;
+            float dist = MathF.Sqrt(dx * dx + dz * dz);
+            const float mFleeRadius = 28.0f;
+            if (dist < mFleeRadius)
+            {
+                float w = 0.85f * (1.0f - (dist / mFleeRadius));
+                float inv = dist > 0.1f ? (1.0f / dist) : 1.0f;
+                sumX += (dist > 0.1f ? dx * inv : 0f) * (0.8f + w);
+                sumZ += (dist > 0.1f ? dz * inv : -1f) * (0.8f + w);
+                if (w > bestWeight) bestWeight = w;
+            }
+        }
+        if (bestWeight <= 0.001f) return false;
+        float len = MathF.Sqrt(sumX * sumX + sumZ * sumZ);
+        if (len < 0.01f) { escX = 0f; escZ = -1f; return true; }
+        escX = sumX / len;
+        escZ = sumZ / len;
+        return true;
     }
 
     private int CountActiveHazardCells()
@@ -2908,7 +2980,10 @@ public sealed class SimulationEngine
                 float localHazard = Grid.SampleHazardAt(npc.X, npc.Z);
                 float aheadHazard = Grid.SampleHazardAt(npc.X + npc.HeadingX * 10f, npc.Z + npc.HeadingZ * 10f);
                 bool zombieClose = TryGetNearestZombieEscape(npc.X, npc.Z, out float zEscX, out float zEscZ);
-                bool immediateDanger = localHazard > 0.20f || aheadHazard > 0.28f || zombieClose;
+                bool kaijuClose = TryGetNearestKaijuEscape(npc.X, npc.Z, out float kEscX, out float kEscZ);
+                if (kaijuClose)
+                    npc.Panic = MathF.Min(1.0f, npc.Panic + dtSec * 0.32f);
+                bool immediateDanger = localHazard > 0.20f || aheadHazard > 0.28f || zombieClose || kaijuClose;
 
                 bool holdByPlan = npc.MovePlan is { Mode: MoveMode.Hold };
                 // P1 A 层步行无进展三级看门狗（6s 切向直步 / 12s 强推离建筑+±45°绕障 / 22s 标记 0 扣时认知重决策）与抵达检测
@@ -2972,8 +3047,8 @@ public sealed class SimulationEngine
                         npc.WalkEdgeId = -1;
                     }
                 }
-                else if (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz)
-                         || (forceWatchdogDirect && hasWalkGoal && TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out autoVx, out autoVz)))
+                else if (!kaijuClose && (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz)
+                         || (forceWatchdogDirect && hasWalkGoal && TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out autoVx, out autoVz))))
                 {
                     // AI 自主选择抄近道（shortcut_offroad）或抵达自由坐标/目标人物 28m 内精准走位（或 L1 看门狗切向脱困直步）！
                     desiredVx = autoVx;
@@ -3000,6 +3075,7 @@ public sealed class SimulationEngine
                         float fx = ed > 1f ? edx / ed : 0f;
                         float fz = ed > 1f ? edz / ed : 0f;
                         if (zombieClose) { fx += zEscX * 1.4f; fz += zEscZ * 1.4f; }
+                        if (kaijuClose) { fx += kEscX * 1.8f; fz += kEscZ * 1.8f; }
                         float fl = MathF.Sqrt(fx * fx + fz * fz);
                         if (fl > 0.01f)
                         {
@@ -3014,6 +3090,7 @@ public sealed class SimulationEngine
                     {
                         var (fx, fz) = _evacFlowField.SampleDirection(npc.X, npc.Z);
                         if (zombieClose) { fx = fx * 0.45f + zEscX * 1.1f; fz = fz * 0.45f + zEscZ * 1.1f; }
+                        if (kaijuClose) { fx = fx * 0.30f + kEscX * 1.45f; fz = fz * 0.30f + kEscZ * 1.45f; }
                         float fl = MathF.Sqrt(fx * fx + fz * fz);
                         if (fl > 0.01f)
                         {

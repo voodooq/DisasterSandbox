@@ -9,7 +9,8 @@ public enum DirectorShotKind : byte
     NpcFollowMid = 2,   // 活跃人物中景跟拍（115m~145m，默认 122m）
     NpcCloseup = 3,     // 高光事件/破坏/质询/发言特写（95m~105m，默认 100m）
     KaijuFocus = 4,     // 怪兽专属镜头（165m~190m，26° FOV 下 50m 巨兽占屏 57%~66%）
-    OnsetCinematic = 5  // 全灾种统一登场/满破拦截强锁运镜（S 级优先级）
+    OnsetCinematic = 5, // 全灾种统一登场/满破拦截强锁运镜（S 级优先级）
+    HeliTakeoff = 6     // 直升机起飞离场追踪镜头（城市上空从近到远宏景拉升）
 }
 
 public enum ViewerCameraVoteTopic : byte
@@ -42,6 +43,7 @@ public sealed class AutoDirector
 {
     public const float MinNonUrgentHoldSec = 10.0f;
     public const float SameNpcCooldownSec = 45.0f;
+    public const float HelipadCooldownSec = 42.0f;
     public const float ManualYieldDurationSec = 25.0f;
     public const float OverviewIntervalSec = 60.0f;
     public const float VoteWindowSec = 30.0f;
@@ -54,6 +56,8 @@ public sealed class AutoDirector
     private float _clockSec;
     private float _manualYieldUntilSec = -99f;
     private float _lastOverviewSec = -20f;
+    private float _lastHelipadFocusSec = -99f;
+    private bool _pendingPostOnsetNpcFocus;
     private float _shotElapsedSec;
     private float _shotPlannedHoldSec = 12f;
     private DirectorShotCommand? _currentShot;
@@ -74,6 +78,8 @@ public sealed class AutoDirector
         _clockSec = 0f;
         _manualYieldUntilSec = -99f;
         _lastOverviewSec = -20f;
+        _lastHelipadFocusSec = -99f;
+        _pendingPostOnsetNpcFocus = false;
         _shotElapsedSec = 0f;
         _shotPlannedHoldSec = 12f;
         _currentShot = null;
@@ -177,31 +183,60 @@ public sealed class AutoDirector
     }
 
     /// <summary>
-    /// 响应全灾种统一登场/满破拦截演出管线（S 级强锁运镜，严格兼容怪兽 175m~190m 标尺）
+    /// 响应直升机满员/启航起飞（S 级强锁 9.5s 跟踪飞越城市上空并由近及远拉升广角）
+    /// </summary>
+    public bool TriggerHeliTakeoffShot(float padX, float padZ)
+    {
+        var cmd = new DirectorShotCommand(
+            DirectorShotKind.HeliTakeoff,
+            -1,
+            padX,
+            padZ,
+            ZoomDistanceMeters: 118.0f,
+            PitchRad: 0.64f,
+            HoldDurationSec: 9.5f,
+            ReasonLabel: "直升机升空离城",
+            OrbitSpeedRadPerSec: 0f,
+            EndZoomDistanceMeters: 228.0f,
+            EndPitchRad: 0.48f);
+        ApplyShot(cmd);
+        return true;
+    }
+
+    /// <summary>
+    /// 响应全灾种统一登场/满破拦截演出管线（S 级强锁运镜）：
+    /// - 怪兽入侵维持 165m~190m 专属标尺（确保 50m 巨兽完整入画不切头切脚）；
+    /// - 其余自然/科技/复合灾难先切超广角全城全景（345m~395m）看清整体态势，
+    ///   并在演出结束瞬间无缝切入撞击帧目击/受灾 NPC 特写！
     /// </summary>
     public bool TriggerOnsetCinematicShot(Disasters.DisasterOnsetPlan plan)
     {
         if (plan == null) return false;
-        // 即使主播先前在平移，也仅在 S 级演出期间短暂强锁（结束后自动恢复）
-        float zoom = plan.Family == Disasters.DisasterOnsetFamily.KaijuInvasion
+        bool isKaiju = plan.Family == Disasters.DisasterOnsetFamily.KaijuInvasion;
+        float zoom = isKaiju
             ? Math.Clamp(plan.ZoomMeters, MiniatureBattlefieldConfig.KaijuZoomMinMeters, MiniatureBattlefieldConfig.KaijuZoomMaxMeters)
-            : plan.ZoomMeters;
-        float endZoom = MathF.Max(140f, zoom * 0.90f);
-        if (plan.Family == Disasters.DisasterOnsetFamily.KaijuInvasion)
-            endZoom = Math.Clamp(endZoom, MiniatureBattlefieldConfig.KaijuZoomMinMeters, MiniatureBattlefieldConfig.KaijuZoomMaxMeters);
+            : Math.Clamp(MathF.Max(plan.ZoomMeters + 100f, 360.0f), 345.0f, 395.0f);
+        float endZoom = isKaiju
+            ? Math.Clamp(MathF.Max(140f, zoom * 0.90f), MiniatureBattlefieldConfig.KaijuZoomMinMeters, MiniatureBattlefieldConfig.KaijuZoomMaxMeters)
+            : Math.Clamp(MathF.Max(plan.ZoomMeters, 245.0f), 220.0f, 310.0f);
+        float fx = isKaiju ? plan.FocusX : plan.FocusX * 0.42f;
+        float fz = isKaiju ? plan.FocusZ : plan.FocusZ * 0.42f;
+        float pitch = isKaiju ? plan.PitchRad : MathF.Min(plan.PitchRad, 0.52f);
+        float holdSec = isKaiju ? plan.DurationSec + 0.5f : MathF.Max(plan.DurationSec + 1.0f, 6.2f);
 
+        _pendingPostOnsetNpcFocus = true;
         var cmd = new DirectorShotCommand(
             DirectorShotKind.OnsetCinematic,
             -1,
-            plan.FocusX,
-            plan.FocusZ,
+            fx,
+            fz,
             zoom,
-            plan.PitchRad,
-            HoldDurationSec: plan.DurationSec + 0.5f,
-            ReasonLabel: plan.IsMitigated ? "拦截逆转" : "灾变登场",
+            pitch,
+            HoldDurationSec: holdSec,
+            ReasonLabel: plan.IsMitigated ? "拦截逆转·全景" : "灾变全局·广角",
             OrbitSpeedRadPerSec: 0f,
             EndZoomDistanceMeters: endZoom,
-            EndPitchRad: MathF.Max(0.38f, plan.PitchRad - 0.06f));
+            EndPitchRad: MathF.Max(0.40f, pitch - 0.05f));
         ApplyShot(cmd);
         return true;
     }
@@ -231,8 +266,16 @@ public sealed class AutoDirector
             return true;
         }
 
+        // 1.5 刚看完灾难广角全局演出 -> 立即直切目击/受灾 NPC 特写（跳过全景/停机坪抢镜！）
+        bool forcePostOnsetNpc = _pendingPostOnsetNpcFocus;
+        if (forcePostOnsetNpc)
+        {
+            _pendingPostOnsetNpcFocus = false;
+            _lastOverviewSec = _clockSec; // 刚看过全局广角，重置 60s 全景间隔防连播两次全景
+        }
+
         // 2. 每隔 60s 插入 1 次 26° 长焦全景呼吸镜（305m~338m 俯瞰全城火海/雪原与车流）
-        if ((_clockSec - _lastOverviewSec) >= OverviewIntervalSec)
+        if (!forcePostOnsetNpc && (_clockSec - _lastOverviewSec) >= OverviewIntervalSec)
         {
             _lastOverviewSec = _clockSec;
             var ov = new DirectorShotCommand(
@@ -251,9 +294,12 @@ public sealed class AutoDirector
             return true;
         }
 
-        // 3. 若停机坪已开放且正在登机/预热，切至停机坪中景（115m~145m）
+        // 3. 若停机坪已开放且正在登机/预热，受冷却节流（42s）切至停机坪中景（防止可登机期死锁在停机坪切不走！）
         float crisisProg = engine.CrisisPlan?.ComputeOverallProgressRatio() ?? 0f;
-        if (engine.Helipad.IsOperational
+        if (!forcePostOnsetNpc
+            && _currentShot?.Kind != DirectorShotKind.HelipadFocus
+            && (_clockSec - _lastHelipadFocusSec) >= HelipadCooldownSec
+            && engine.Helipad.IsOperational
             && (engine.Helipad.State is Core.Simulation.World.EvacAircraftState.WarmingUp or Core.Simulation.World.EvacAircraftState.ReadyBoarding
                 || (Core.Simulation.World.EvacuationHelipad.IsWindowOpen(engine.RemainingCountdownHours, crisisProg) && engine.Helipad.BoardedNpcIds.Count > 0)))
         {
@@ -275,7 +321,7 @@ public sealed class AutoDirector
 
         // 3.5 怪兽入侵活跃期：定期切入 165m~190m 怪兽专属长焦广角（完整框住 50m 巨兽头脚！）
         var km = engine.ActiveKaijuModule;
-        if (km != null && km.IsActive && _currentShot?.Kind != DirectorShotKind.KaijuFocus)
+        if (!forcePostOnsetNpc && km != null && km.IsActive && _currentShot?.Kind != DirectorShotKind.KaijuFocus)
         {
             var activeKaiju = km.Kaijus.FirstOrDefault(k => !k.HasCompletedRetreat);
             if (activeKaiju != null)
@@ -365,6 +411,8 @@ public sealed class AutoDirector
         _shotPlannedHoldSec = cmd.HoldDurationSec;
         if (cmd.TargetNpcId >= 0)
             _npcLastFocusedSec[cmd.TargetNpcId] = _clockSec;
+        if (cmd.Kind == DirectorShotKind.HelipadFocus)
+            _lastHelipadFocusSec = _clockSec;
     }
 
     private void PruneExpiredVotes()

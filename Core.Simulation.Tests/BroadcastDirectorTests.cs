@@ -120,6 +120,10 @@ public sealed class BroadcastDirectorTests
         Assert.Equal(5, bus.PendingCount);
         Assert.True(bus.TryDequeueNext(nowSec: 6.5f, out var top));
         Assert.Equal(BroadcastEventTier.S_Cataclysm, top.Tier);
+
+        // 长快讯与中文括注必须完整保留（不再 22 字砍成 …）
+        string fullLine = "线索突破(1/6)：建筑设计师朱忠厚 攻克【地质与水文异常溯源】（双人现场协同完成）";
+        Assert.Equal(fullLine, BroadcastEventBus.ToCompactKillfeedLine(fullLine));
     }
 
     [Fact]

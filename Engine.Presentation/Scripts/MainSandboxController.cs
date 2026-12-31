@@ -98,6 +98,7 @@ public partial class MainSandboxController : Node3D
 	private float _occlusionRecheckAccum;
 	private float _celebrationOutroRemainSec;
 	private bool _victoryFinalized;
+	private bool _finaleSfxPlayed;
 	private bool _autoNextRoundEnabled = true;
 	private bool _autoNextOutroActive;
 	private float _autoNextRemainSec;
@@ -111,6 +112,7 @@ public partial class MainSandboxController : Node3D
 	private int _lastHealthSucceededCount;
 	private int _lastHealthFailedCount;
 	private float _checkpointSaveAccumSec;
+	private Core.Simulation.World.EvacAircraftState _lastHelipadState = Core.Simulation.World.EvacAircraftState.StandbyRefueling;
 	private BroadcastAudioManager? _audioManager;
 	private VBoxContainer? _advancedExperimentBox;
 
@@ -660,6 +662,12 @@ public partial class MainSandboxController : Node3D
 		if (_engine.IsCompleted && !_endgameShown)
 		{
 			bool isVictory = _engine.EndState == SimulationEndState.DisasterAvertedVictory;
+			bool hasSurvivors = _engine.AliveCount > 0 && _engine.EndState != SimulationEndState.DisasterVictory;
+			if (!_finaleSfxPlayed)
+			{
+				_finaleSfxPlayed = true;
+				_audioManager?.PlayEventSfx(hasSurvivors ? "victory_cheer" : "defeat_sting");
+			}
 			if (_isBroadcastMode && _autoNextRoundEnabled)
 			{
 				if (!_autoNextOutroActive)
@@ -874,6 +882,11 @@ public partial class MainSandboxController : Node3D
 					targetPos = new Vector3(ix + ox, fy + 1.0f, iz + oz) + _smoothedLeadOffset;
 					isTrackingMovingNpc = true;
 				}
+				else if (curShot.Kind == DirectorShotKind.HeliTakeoff && _worldRenderer.ActiveHeliTakeoffWorldPos is Vector3 heliPos)
+				{
+					_smoothedLeadOffset = _smoothedLeadOffset.Lerp(Vector3.Zero, 1f - Mathf.Exp(-4.0f * dt));
+					targetPos = heliPos + new Vector3(0f, 2.5f, 0f);
+				}
 				else
 				{
 					_smoothedLeadOffset = _smoothedLeadOffset.Lerp(Vector3.Zero, 1f - Mathf.Exp(-4.0f * dt));
@@ -947,12 +960,29 @@ public partial class MainSandboxController : Node3D
 
 		string focusTitle = "全城沙盘巡游";
 		string focusMeta = "26° 长焦观演 · 实时演算";
-		if (_autoDirector.CurrentShot?.Kind == DirectorShotKind.HelipadFocus)
+		var curShotKind = _autoDirector.CurrentShot?.Kind;
+		if (curShotKind == DirectorShotKind.HelipadFocus)
 		{
 			focusTitle = "城郊应急停机坪";
 			focusMeta = $"登机 {_engine.Helipad.BoardedNpcIds.Count}/{_engine.Helipad.Capacity} · 油量 {_engine.Helipad.FuelPercent:F0}%";
 		}
-		else if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count && _autoDirector.CurrentShot?.Kind != DirectorShotKind.OverviewBreath)
+		else if (curShotKind == DirectorShotKind.HeliTakeoff)
+		{
+			focusTitle = "应急直升机 · 升空撤离";
+			focusMeta = $"已载 {_engine.Helipad.DepartedNpcIds.Count} 人脱离受灾城市";
+		}
+		else if (curShotKind == DirectorShotKind.KaijuFocus)
+		{
+			var kFirst = _engine.ActiveKaijuModule?.Kaijus.FirstOrDefault(k => !k.HasCompletedRetreat);
+			focusTitle = kFirst != null ? kFirst.Spec.DisplayName : "巨兽入侵";
+			focusMeta = kFirst != null ? $"蓄力 {kFirst.ChargeProgress * 100f:F0}% · 威胁监控中" : "26° 巨兽专属镜头";
+		}
+		else if (curShotKind == DirectorShotKind.OnsetCinematic)
+		{
+			focusTitle = _activeDisasterTitle;
+			focusMeta = "灾变全局态势";
+		}
+		else if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count && curShotKind != DirectorShotKind.OverviewBreath)
 		{
 			var sel = _engine.Agents[_selectedNpcId];
 			focusTitle = sel.IsKol ? $"★ {sel.Name} · 领袖" : $"{sel.Name} · {sel.Occupation}";
@@ -1510,6 +1540,8 @@ public partial class MainSandboxController : Node3D
 		_healthMonitor.Reset(_broadcastClockSec);
 		_lastHealthSucceededCount = _llmScheduler.Client.SucceededRequests;
 		_lastHealthFailedCount = _llmScheduler.Client.FailedRequests + _llmScheduler.Client.TimedOutRequests;
+		_lastHelipadState = Core.Simulation.World.EvacAircraftState.StandbyRefueling;
+		_finaleSfxPlayed = false;
 
 		_worldRenderer.RebuildStaticWorld(_engine);
 		_kaijuRenderer?.Reset();
@@ -2932,6 +2964,44 @@ public partial class MainSandboxController : Node3D
 	private void ProcessDisasterOnsetCinematics(float dt)
 	{
 		if (_engine == null) return;
+		// 监听直升机起飞瞬间：强切至城市上空直升机追踪视角 + 播放由近及远螺旋桨音效
+		var curPadState = _engine.Helipad.State;
+		if (_lastHelipadState != Core.Simulation.World.EvacAircraftState.Departed && curPadState == Core.Simulation.World.EvacAircraftState.Departed)
+		{
+			_autoDirector.TriggerHeliTakeoffShot(_engine.Helipad.X, _engine.Helipad.Z);
+			_audioManager?.PlayHeliTakeoff();
+			_broadcastBus.Publish(new BroadcastEvent(
+				BroadcastEventTier.S_Cataclysm, 99, "heli_takeoff",
+				$"应急直升机已载 {_engine.Helipad.DepartedNpcIds.Count} 人升空脱离受灾城市！",
+				-1, _engine.Helipad.X, _engine.Helipad.Z, ForceCameraCut: false, _broadcastClockSec));
+		}
+		_lastHelipadState = curPadState;
+		if (_worldRenderer.IsHeliTakeoffActive)
+			_audioManager?.UpdateHeliTakeoffDistance(_worldRenderer.ActiveHeliTakeoffElapsedSec / 9.0f);
+
+		// 载具聚焦分车型引擎/警笛音效（仅在聚焦乘车 NPC 且非全景/起飞镜头时播放，切换离开自动淡出）
+		string? focusedVehAudioKey = null;
+		float focusedVehSpeedRatio = 0f;
+		var shotKindNow = _autoDirector.CurrentShot?.Kind;
+		bool allowVehAudio = !_isBroadcastMode || shotKindNow is DirectorShotKind.NpcCloseup or DirectorShotKind.NpcFollowMid;
+		if (allowVehAudio && _selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count && !_engine.IsCompleted)
+		{
+			var focusNpc = _engine.Agents[_selectedNpcId];
+			if (focusNpc.IsAlive && focusNpc.VehicleId is int vid && vid >= 0 && vid < _engine.Vehicles.Count)
+			{
+				var veh = _engine.Vehicles[vid];
+				focusedVehAudioKey = veh.Type switch
+				{
+					VehicleType.EmergencyRescue => "veh_emergency_loop",
+					VehicleType.EvacuationBus => "veh_van_loop",
+					VehicleType.OffRoad => "veh_suv_loop",
+					_ => "veh_car_loop"
+				};
+				focusedVehSpeedRatio = Math.Clamp(veh.CurrentSpeedMps / 16.0f, 0f, 1.2f);
+			}
+		}
+		_audioManager?.SetFocusedVehicleAudio(focusedVehAudioKey, focusedVehSpeedRatio, dt);
+
 		var onset = _engine.OnsetDirector;
 		_audioManager?.SetBgmPhase(_engine.RemainingCountdownHours <= 0f && _engine.EndState != SimulationEndState.DisasterAvertedVictory);
 		var startPlan = onset.ConsumePresentationStartPlan();
@@ -2967,6 +3037,7 @@ public partial class MainSandboxController : Node3D
 			if (w.WitnessNpcId >= 0 && w.WitnessNpcId < _engine.Agents.Count)
 			{
 				var npc = _engine.Agents[w.WitnessNpcId];
+				_lastFocalSpeakerId = npc.Id; // 灾变广角全景结束后立刻无缝切向这位目击市民特写
 				string reaction = $"天啊！{w.Plan.TitleText}！快撤！";
 				_broadcastHud?.ShowImpactWitnessSubtitle34(npc.Name, _contentGuard.SanitizeBroadcastText(reaction));
 				_audioManager?.PlayEventSfx("onset_impact");
@@ -3029,7 +3100,8 @@ public partial class MainSandboxController : Node3D
 					_engine.Helipad.IsInspected);
 				LiveHealthMonitor.SaveCheckpoint(ckptPath, snap);
 			}
-			if (_selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
+			bool isNpcShot = _autoDirector.CurrentShot?.Kind is DirectorShotKind.NpcCloseup or DirectorShotKind.NpcFollowMid;
+			if (isNpcShot && _selectedNpcId >= 0 && _selectedNpcId < _engine.Agents.Count)
 			{
 				var fa = _engine.Agents[_selectedNpcId];
 				string intentChip = fa.IsBoardedEvacAircraft ? "登机"
@@ -3051,6 +3123,10 @@ public partial class MainSandboxController : Node3D
 						}
 					};
 				_broadcastHud.UpdateFocusIntentBadge(intentChip);
+			}
+			else
+			{
+				_broadcastHud.UpdateFocusIntentBadge(string.Empty);
 			}
 		}
 

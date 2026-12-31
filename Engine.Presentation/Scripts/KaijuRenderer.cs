@@ -225,20 +225,21 @@ public partial class KaijuRenderer : Node3D
 				PlayFuzzyAnimation(rig.AnimPlayer, k.DesiredAnimSlot);
 			}
 
-			// 蓄力 / 咆哮时动态提升自发光激发 ACES Bloom（--cloud-cpu-lite 自动关闭发光）
+			// 蓄力 / 咆哮时施加克制的呼吸微光（避免整只巨兽过曝炸白丢失皮肤纹理与立体阴影；--cloud-cpu-lite 自动关闭）
 			float emitPower = 0f;
 			if (!_cloudCpuLite)
 			{
-				if (k.BreathBeamActive || k.RoarFlashTimerSec > 0f) emitPower = 3.2f;
-				else if (k.ChargeProgress > 0.05f) emitPower = 0.6f + k.ChargeProgress * 2.8f;
+				float pulse = 0.78f + 0.22f * MathF.Sin(_clock * (6.0f + k.ChargeProgress * 8.0f));
+				if (k.BreathBeamActive || k.RoarFlashTimerSec > 0f) emitPower = 0.52f + 0.14f * pulse;
+				else if (k.ChargeProgress > 0.05f) emitPower = 0.04f + k.ChargeProgress * 0.36f * pulse;
 			}
 			for (int m = 0; m < rig.TunableMats.Count; m++)
 			{
 				var mat = rig.TunableMats[m];
-				if (!_cloudCpuLite && emitPower > 0.05f)
+				if (!_cloudCpuLite && emitPower > 0.03f)
 				{
 					mat.EmissionEnabled = true;
-					mat.Emission = rig.AccentEmission;
+					mat.Emission = rig.AccentEmission.Darkened(0.24f);
 					mat.EmissionEnergyMultiplier = emitPower;
 				}
 				else
@@ -439,8 +440,8 @@ public partial class KaijuRenderer : Node3D
 					Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
 					EmissionEnabled = true,
-					Emission = new Color(0.18f, 0.90f, 1.0f),
-					EmissionEnergyMultiplier = 3.8f,
+					Emission = new Color(0.16f, 0.84f, 0.96f),
+					EmissionEnergyMultiplier = 2.4f,
 					DisableFog = true
 				}
 			};

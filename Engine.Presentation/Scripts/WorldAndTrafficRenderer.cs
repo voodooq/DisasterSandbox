@@ -58,6 +58,12 @@ public partial class WorldAndTrafficRenderer : Node3D
 	private StandardMaterial3D? _heliBodyMat;
 	private readonly List<StandardMaterial3D> _helipadLightMats = new(4);
 	private float _heliDepartAnimSec;
+	public bool IsHeliTakeoffActive { get; private set; }
+	public float ActiveHeliTakeoffElapsedSec => _heliDepartAnimSec;
+	public Vector3? ActiveHeliTakeoffWorldPos =>
+		IsHeliTakeoffActive && _heliRoot != null && _heliRoot.Visible
+			? _heliRoot.GlobalPosition
+			: null;
 	private float _heliRotorAngle;
 	private DisasterVfxManager _vfxManager = null!;
 	private MeshInstance3D _selectionRing = null!;
@@ -1849,12 +1855,12 @@ public partial class WorldAndTrafficRenderer : Node3D
 		if (_helipadBadge != null)
 		{
 			var pad = engine.Helipad;
-			string stateTxt = pad.State switch
+			string badgeText = pad.State switch
 			{
-				EvacAircraftState.Departed => "已起飞",
-				EvacAircraftState.Destroyed => "已损毁",
-				EvacAircraftState.WarmingUp => "预热中",
-				_ => $"{pad.FuelPercent:F0}%"
+				EvacAircraftState.Departed => $"机坪 已起飞({pad.DepartedNpcIds.Count}人)",
+				EvacAircraftState.Destroyed => "机坪 已损毁",
+				EvacAircraftState.WarmingUp => $"机坪 {pad.BoardedNpcIds.Count}/{pad.Capacity} · 预热中",
+				_ => $"机坪 {pad.BoardedNpcIds.Count}/{pad.Capacity} · 油{pad.FuelPercent:F0}%"
 			};
 			Color padBorder = pad.State switch
 			{
@@ -1866,7 +1872,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 			_helipadBadge.Update(
 				visible: true,
 				worldPos: new Vector3(pad.X, pad.BaseY + 13.5f, pad.Z),
-				text: $"机坪 {pad.BoardedNpcIds.Count}/{pad.Capacity} · 油{stateTxt}",
+				text: badgeText,
 				accentColor: padBorder);
 		}
 
@@ -2384,6 +2390,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 		_heliBodyMat = null;
 		_helipadLightMats.Clear();
 		_heliDepartAnimSec = 0f;
+		IsHeliTakeoffActive = false;
 		_heliRotorAngle = 0f;
 
 		var pad = engine.Helipad;
@@ -2523,6 +2530,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 			case EvacAircraftState.WarmingUp:
 				_heliRoot.Visible = true;
+				IsHeliTakeoffActive = false;
 				float jitter = Mathf.Sin(_clock * 38f) * 0.06f;
 				_heliRoot.Position = new Vector3(0f, 0.42f + MathF.Abs(jitter), 0f);
 				_heliRoot.Rotation = new Vector3(0f, 0f, jitter * 0.3f);
@@ -2536,17 +2544,23 @@ public partial class WorldAndTrafficRenderer : Node3D
 				if (_heliDepartAnimSec >= 9.0f)
 				{
 					// 已飞离天际，停机坪永久清空
+					IsHeliTakeoffActive = false;
 					_heliRoot.Visible = false;
 				}
 				else
 				{
+					IsHeliTakeoffActive = true;
 					_heliRoot.Visible = true;
 					float t = _heliDepartAnimSec;
-					float climbY = 0.45f + t * t * 1.9f;
-					float forwardZ = -(MathF.Max(0f, t - 1.5f) * MathF.Max(0f, t - 1.5f) * 2.8f);
-					float pitchForward = Math.Clamp((t - 1.2f) * 0.08f, 0f, 0.24f);
-					_heliRoot.Position = new Vector3(0f, climbY, forwardZ);
-					_heliRoot.Rotation = new Vector3(-pitchForward, 0f, 0f);
+					float climbY = 0.45f + t * t * 2.15f;
+					// 先垂直拔起，随后朝西南城市上空对角线飞掠拉远，形成震撼的城市全景航拍感
+					float moveDist = MathF.Max(0f, t - 1.2f) * MathF.Max(0f, t - 1.2f) * 3.1f;
+					float moveX = -moveDist * 0.72f;
+					float moveZ = moveDist * 0.69f;
+					float pitchForward = Math.Clamp((t - 1.0f) * 0.08f, 0f, 0.24f);
+					float yawToCity = MathF.Atan2(-0.72f, 0.69f) + MathF.PI;
+					_heliRoot.Position = new Vector3(moveX, climbY, moveZ);
+					_heliRoot.Rotation = new Vector3(-pitchForward, yawToCity, 0f);
 					_heliRotorAngle += deltaSec * 32.0f;
 					if (_heliMainRotor != null) _heliMainRotor.Rotation = new Vector3(0f, _heliRotorAngle, 0f);
 					if (_heliTailRotor != null) _heliTailRotor.Rotation = new Vector3(_heliRotorAngle * 2.8f, 0f, 0f);
@@ -2555,6 +2569,7 @@ public partial class WorldAndTrafficRenderer : Node3D
 
 			case EvacAircraftState.Destroyed:
 				_heliRoot.Visible = true;
+				IsHeliTakeoffActive = false;
 				_heliRoot.Position = new Vector3(1.5f, 0.28f, 0.8f);
 				_heliRoot.Rotation = new Vector3(0.18f, 0.55f, 0.36f);
 				if (_heliBodyMat != null)

@@ -319,6 +319,100 @@ public sealed class LiveBroadcastAndV14ToV16Tests
     }
 
     [Fact]
+    public void AutoDirector_DoesNotGetStuckOnHelipadDuringReadyBoarding()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 5404, maxKols: 5);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+        engine.Helipad.State = Core.Simulation.World.EvacAircraftState.ReadyBoarding;
+        engine.Helipad.FuelPercent = 100f;
+        engine.Helipad.IsInspected = true;
+        engine.Helipad.BoardedNpcIds.Add(engine.Agents[0].Id);
+
+        var director = new Core.Simulation.Broadcast.AutoDirector();
+        Assert.True(director.Tick(engine, 1f, preferredSpeakerNpcId: -1, out var firstShot));
+        Assert.Equal(Core.Simulation.Broadcast.DirectorShotKind.HelipadFocus, firstShot!.Kind);
+
+        // 驻留 12s 到期后必须离开停机坪切给城里其他市民，严禁死锁！
+        Assert.True(director.Tick(engine, 13f, preferredSpeakerNpcId: -1, out var secondShot));
+        Assert.NotEqual(Core.Simulation.Broadcast.DirectorShotKind.HelipadFocus, secondShot!.Kind);
+    }
+
+    [Fact]
+    public void SimulationEngine_EndsImmediatelyWhenOnlyEscapedSurvivorsRemain()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 5505, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+
+        engine.Agents[0].HasEscapedRegion = true;
+        for (int i = 1; i < engine.Agents.Count; i++)
+            engine.Agents[i].Health = 0f;
+
+        engine.Step(dtSec: 0.05f, simHoursPerSec: 0f);
+        Assert.True(engine.IsCompleted);
+        Assert.Equal(SimulationEndState.SurvivorsVictory, engine.EndState);
+        Assert.Equal(1, engine.AliveCount);
+    }
+
+    [Fact]
+    public void AutoDirector_TriggerHeliTakeoffShot_SetsHeliTakeoffKindAndPullbackZoom()
+    {
+        var director = new Core.Simulation.Broadcast.AutoDirector();
+        Assert.True(director.TriggerHeliTakeoffShot(90f, -90f));
+        Assert.NotNull(director.CurrentShot);
+        Assert.Equal(Core.Simulation.Broadcast.DirectorShotKind.HeliTakeoff, director.CurrentShot!.Kind);
+        Assert.True(director.CurrentShot.EndZoomDistanceMeters > director.CurrentShot.ZoomDistanceMeters);
+        Assert.True(director.CurrentShot.HoldDurationSec >= 9.0f);
+    }
+
+    [Fact]
+    public void AutoDirector_OnsetOpensWideThenCutsToNpcCloseup()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 16, seed: 5606, maxKols: 3);
+        var engine = new SimulationEngine(cfg, new FireDisasterModule());
+        var director = new Core.Simulation.Broadcast.AutoDirector();
+        var plan = DisasterOnsetRouter.BuildPlan(DisasterOnsetCinematicState.OnsetStrike, engine.Disasters, engine.Layout);
+
+        Assert.True(director.TriggerOnsetCinematicShot(plan));
+        Assert.Equal(Core.Simulation.Broadcast.DirectorShotKind.OnsetCinematic, director.CurrentShot!.Kind);
+        Assert.True(director.CurrentShot.ZoomDistanceMeters >= 345f);
+        Assert.True(director.CurrentShot.EndZoomDistanceMeters < director.CurrentShot.ZoomDistanceMeters);
+
+        // 广角演出结束必须跳过全景/停机坪，立即切向目击 NPC 特写
+        Assert.True(director.Tick(engine, 12f, preferredSpeakerNpcId: engine.Agents[3].Id, out var followShot));
+        Assert.NotNull(followShot);
+        Assert.Equal(Core.Simulation.Broadcast.DirectorShotKind.NpcCloseup, followShot!.Kind);
+    }
+
+    [Fact]
+    public void CitizensFleeInstinctivelyWhenKaijuIsClose_EvenIfHoldingAtSupermarket()
+    {
+        var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 12, seed: 5707, maxKols: 3);
+        var km = new KaijuInvasionModule(seed: 5707, forcedArchetype: KaijuArchetypeId.BreathTitan);
+        var engine = new SimulationEngine(cfg, km);
+
+        // 触发灾爆使巨兽登场，并把 0 号市民与巨蜥摆到 35m 贴脸距离
+        engine.Step(dtSec: 0.1f, simHoursPerSec: 300f);
+        Assert.True(km.IsActive);
+        var k = km.Kaijus[0];
+        var npc = engine.Agents[0];
+        npc.X = k.X + 32f;
+        npc.Z = k.Z;
+        npc.CurrentAction = Core.Simulation.Agents.ActionType.HoardSupplies;
+        npc.MovePlan = new Core.Simulation.Crises.AutonomousMovePlan
+        {
+            Mode = Core.Simulation.Crises.MoveMode.Hold,
+            Reason = "原计划留守"
+        };
+        float startDist = MathF.Sqrt((npc.X - k.X) * (npc.X - k.X) + (npc.Z - k.Z) * (npc.Z - k.Z));
+
+        for (int i = 0; i < 15; i++)
+            engine.Step(dtSec: 0.1f, simHoursPerSec: 0f);
+
+        float endDist = MathF.Sqrt((npc.X - k.X) * (npc.X - k.X) + (npc.Z - k.Z) * (npc.Z - k.Z));
+        Assert.True(endDist > startDist + 1.5f, $"贴脸巨兽后市民应本能远离逃跑 (start={startDist:F1}m, end={endDist:F1}m)");
+    }
+
+    [Fact]
     public void StaticSingleStreamingSystemPrompt_Sha256StillLocked()
     {
         string sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt)));

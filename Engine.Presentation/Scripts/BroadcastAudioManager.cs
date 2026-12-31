@@ -17,15 +17,22 @@ public partial class BroadcastAudioManager : Node
 	private AudioStreamPlayer? _ambientPlayer;
 	private AudioStreamPlayer? _bgmTensionPlayer;
 	private AudioStreamPlayer? _bgmCalamityPlayer;
+	private AudioStreamPlayer? _heliTakeoffPlayer;
 	private bool _isCalamityPhase;
+	private string? _activeVehicleKey;
+	private float _heliTakeoffBaseDb = 2.0f;
 	private readonly Dictionary<string, AudioStreamPlayer> _sfxPlayers = new(StringComparer.OrdinalIgnoreCase);
+	private readonly Dictionary<string, AudioStreamPlayer> _vehiclePlayers = new(StringComparer.OrdinalIgnoreCase);
+	private readonly Dictionary<string, float> _vehicleTargetGainDb = new(StringComparer.OrdinalIgnoreCase);
 
 	public bool IsMuted { get; private set; }
 	public int LoadedClipCount =>
 		_sfxPlayers.Count
+		+ _vehiclePlayers.Count
 		+ (_ambientPlayer?.Stream != null ? 1 : 0)
 		+ (_bgmTensionPlayer?.Stream != null ? 1 : 0)
-		+ (_bgmCalamityPlayer?.Stream != null ? 1 : 0);
+		+ (_bgmCalamityPlayer?.Stream != null ? 1 : 0)
+		+ (_heliTakeoffPlayer?.Stream != null ? 1 : 0);
 
 	public void Initialize(string? baseDir)
 	{
@@ -63,7 +70,7 @@ public partial class BroadcastAudioManager : Node
 			_bgmCalamityPlayer = null;
 		}
 
-		string[] sfxKeys = { "alarm", "onset_impact", "kaiju_roar", "clue_cleared", "victory_cheer", "alert_ping" };
+		string[] sfxKeys = { "alarm", "onset_impact", "kaiju_roar", "clue_cleared", "victory_cheer", "defeat_sting", "alert_ping" };
 		for (int i = 0; i < sfxKeys.Length; i++)
 		{
 			string key = sfxKeys[i];
@@ -80,6 +87,32 @@ public partial class BroadcastAudioManager : Node
 			}
 		}
 
+		string[] vehKeys = { "veh_car_loop", "veh_suv_loop", "veh_van_loop", "veh_emergency_loop" };
+		for (int i = 0; i < vehKeys.Length; i++)
+		{
+			string vk = vehKeys[i];
+			var vp = new AudioStreamPlayer { Name = $"Veh_{vk}", VolumeDb = -40f };
+			if (TryLoadLoopClip(audioDir, vk, vp))
+			{
+				AddChild(vp);
+				_vehiclePlayers[vk] = vp;
+				_vehicleTargetGainDb[vk] = vk == "veh_emergency_loop" ? 1.5f : 0.0f;
+			}
+			else
+			{
+				vp.Free();
+			}
+		}
+
+		_heliTakeoffPlayer = new AudioStreamPlayer { Name = "Sfx_heli_takeoff", VolumeDb = _heliTakeoffBaseDb };
+		AddChild(_heliTakeoffPlayer);
+		if (!TryLoadClip(Path.Combine(audioDir, "heli_takeoff.ogg"), _heliTakeoffPlayer, loop: false)
+		    && !TryLoadClip(Path.Combine(audioDir, "heli_takeoff.wav"), _heliTakeoffPlayer, loop: false))
+		{
+			_heliTakeoffPlayer.QueueFree();
+			_heliTakeoffPlayer = null;
+		}
+
 		if (!IsMuted)
 		{
 			if (_ambientPlayer?.Stream != null)
@@ -91,7 +124,7 @@ public partial class BroadcastAudioManager : Node
 			$"[BroadcastAudioManager] 就绪: dir={audioDir} | loaded={LoadedClipCount} | " +
 			$"ambient={(_ambientPlayer != null ? $"ok({(_ambientPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
 			$"bgmTension={(_bgmTensionPlayer != null ? $"ok({(_bgmTensionPlayer.Playing ? "playing" : "stopped")})" : "none")} | " +
-			$"bgmCalamity={(_bgmCalamityPlayer != null ? "ok" : "none")} | sfx={_sfxPlayers.Count}");
+			$"bgmCalamity={(_bgmCalamityPlayer != null ? "ok" : "none")} | sfx={_sfxPlayers.Count} | veh={_vehiclePlayers.Count} | heli={(_heliTakeoffPlayer != null ? "ok" : "none")}");
 	}
 
 	/// <summary>
@@ -113,6 +146,63 @@ public partial class BroadcastAudioManager : Node
 			_bgmTensionPlayer.StreamPaused = muted;
 		if (_bgmCalamityPlayer != null)
 			_bgmCalamityPlayer.StreamPaused = muted;
+		if (_heliTakeoffPlayer != null)
+			_heliTakeoffPlayer.StreamPaused = muted;
+		foreach (var vp in _vehiclePlayers.Values)
+			vp.StreamPaused = muted;
+	}
+
+	/// <summary>
+	/// 聚焦不同载具时平滑切换引擎/警笛循环音轨并随车速调整音高；传 null 时平滑淡出停播
+	/// </summary>
+	public void SetFocusedVehicleAudio(string? vehicleLoopKey, float speedRatio, float dtSec)
+	{
+		_activeVehicleKey = string.IsNullOrWhiteSpace(vehicleLoopKey) ? null : vehicleLoopKey;
+		float clampedDt = Math.Clamp(dtSec, 0.001f, 0.25f);
+		float blend = 1f - MathF.Exp(-7.5f * clampedDt);
+		float targetPitch = Mathf.Clamp(0.88f + speedRatio * 0.30f, 0.85f, 1.22f);
+
+		foreach (var kv in _vehiclePlayers)
+		{
+			var vp = kv.Value;
+			bool isActive = !IsMuted && _activeVehicleKey != null && string.Equals(kv.Key, _activeVehicleKey, StringComparison.OrdinalIgnoreCase);
+			float goalDb = isActive ? _vehicleTargetGainDb.GetValueOrDefault(kv.Key, 0.0f) : -42.0f;
+			if (isActive && !vp.Playing)
+			{
+				vp.VolumeDb = -36.0f;
+				vp.Play();
+			}
+			vp.VolumeDb = Mathf.Lerp(vp.VolumeDb, goalDb, blend);
+			if (isActive)
+				vp.PitchScale = Mathf.Lerp(vp.PitchScale, targetPitch, blend);
+			else if (vp.Playing && vp.VolumeDb <= -38.0f)
+				vp.Stop();
+		}
+	}
+
+	/// <summary>
+	/// 触发直升机起飞螺旋桨音效，并初始化为近距高音量
+	/// </summary>
+	public void PlayHeliTakeoff()
+	{
+		if (IsMuted || _heliTakeoffPlayer?.Stream == null) return;
+		_heliTakeoffPlayer.VolumeDb = _heliTakeoffBaseDb;
+		_heliTakeoffPlayer.PitchScale = 1.06f;
+		_heliTakeoffPlayer.Play();
+	}
+
+	/// <summary>
+	/// 按起飞离场进度 (0→1) 实时做螺旋桨音量由近及远衰减与多普勒降调
+	/// </summary>
+	public void UpdateHeliTakeoffDistance(float progress01)
+	{
+		if (_heliTakeoffPlayer == null || !_heliTakeoffPlayer.Playing) return;
+		float t = Math.Clamp(progress01, 0f, 1f);
+		// 前 20% 保持强劲贴近起飞轰鸣，随后随距离平方衰减淡入远方天际
+		float falloff = t <= 0.18f ? 0f : (t - 0.18f) / 0.82f;
+		float curved = falloff * falloff;
+		_heliTakeoffPlayer.VolumeDb = Mathf.Lerp(_heliTakeoffBaseDb, -30.0f, curved);
+		_heliTakeoffPlayer.PitchScale = Mathf.Lerp(1.06f, 0.84f, t);
 	}
 
 	public void PlayEventSfx(string key)

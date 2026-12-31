@@ -100,19 +100,19 @@ void fragment() {
 
 	// 温度色带：深红边缘 -> 炽烈金橙 -> 耀眼白黄核心
 	float temp = clamp((1.0 - h * 0.72) * heat + n * 0.48 + fresnel * 0.28 - 0.25, 0.0, 1.5);
-	vec3 col_red    = vec3(0.75, 0.07, 0.01);
-	vec3 col_orange = vec3(1.00, 0.38, 0.03);
-	vec3 col_yellow = vec3(1.00, 0.86, 0.25);
-	vec3 col_white  = vec3(1.00, 0.98, 0.85);
+	vec3 col_red    = vec3(0.68, 0.06, 0.01);
+	vec3 col_orange = vec3(0.96, 0.34, 0.02);
+	vec3 col_yellow = vec3(1.00, 0.78, 0.18);
+	vec3 col_white  = vec3(1.00, 0.90, 0.56);
 
 	vec3 fire_col = mix(col_red, col_orange, smoothstep(0.05, 0.45, temp));
 	fire_col = mix(fire_col, col_yellow, smoothstep(0.45, 0.88, temp));
 	fire_col = mix(fire_col, col_white, smoothstep(0.88, 1.32, temp));
 
-	float final_alpha = clamp(core_mask * alpha_scale, 0.0, 0.96);
+	float final_alpha = clamp(core_mask * alpha_scale, 0.0, 0.92);
 	if (final_alpha < 0.04) discard;
 
-	// 高 HDR 亮度输出配合 Forward+ Glow 泛出逼真烈焰光晕
-	ALBEDO = fire_col * (1.25 + heat * 0.85);
+	// 克制 HDR 输出（避免叠加 ACES Bloom 把火焰与爆炸球炸成纯白纸片，保留红→橙→金黄层次）
+	ALBEDO = fire_col * (0.78 + heat * 0.36);
 	ALPHA = final_alpha;
 }
