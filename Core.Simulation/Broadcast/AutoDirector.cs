@@ -49,6 +49,7 @@ public sealed class AutoDirector
 
     private readonly Dictionary<int, float> _npcLastFocusedSec = new();
     private readonly Dictionary<string, (ViewerCameraVoteTopic Topic, float TimeSec)> _viewerVotes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, int> _narrativeFocusWeights = new();
 
     private float _clockSec;
     private float _manualYieldUntilSec = -99f;
@@ -69,12 +70,25 @@ public sealed class AutoDirector
     {
         _npcLastFocusedSec.Clear();
         _viewerVotes.Clear();
+        _narrativeFocusWeights.Clear();
         _clockSec = 0f;
         _manualYieldUntilSec = -99f;
         _lastOverviewSec = -20f;
         _shotElapsedSec = 0f;
         _shotPlannedHoldSec = 12f;
         _currentShot = null;
+    }
+
+    /// <summary>
+    /// 接收只读 NarrativeDirector 产出的 3~5 名动态焦点主角池权重，仅引导镜头选人（绝不改动调度公平性或物理数值）
+    /// </summary>
+    public void UpdateNarrativeFocusPool(IReadOnlyDictionary<int, int>? npcWeights)
+    {
+        _narrativeFocusWeights.Clear();
+        if (npcWeights == null || npcWeights.Count == 0) return;
+        foreach (var kv in npcWeights)
+            if (kv.Key >= 0 && kv.Value > 0)
+                _narrativeFocusWeights[kv.Key] = kv.Value;
     }
 
     public void NotifyManualPanStarted()
@@ -475,6 +489,8 @@ public sealed class AutoDirector
             if (isMovingOnFoot) score += 18f;
 
             if (a.Id == preferredSpeakerNpcId) score += 26f;
+            if (_narrativeFocusWeights.TryGetValue(a.Id, out int arcWeight))
+                score += Math.Clamp(arcWeight * 0.45f, 8f, 34f);
             if (a.IsKol) score += 18f;
             if (a.SuspicionScore > 0) score += 16f + a.SuspicionScore * 6f;
             if (a.EquippedTool != null) score += 14f;

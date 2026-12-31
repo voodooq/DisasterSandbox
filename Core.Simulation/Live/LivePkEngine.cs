@@ -180,6 +180,98 @@ public sealed class LivePkEngine
     public bool IsSkyEyeActive => _skyEyeEndsAtSec > _clockSec;
     public LiveClashKind ActiveClash => _activeClash;
     public int ConversionsUsed => _conversionsUsed;
+
+    /// <summary>
+    /// L1 付费有界环境事件开关（默认 false：冷启动期仅开放 L0 免费观赏与投票，待 v1.6 试播数据后再开阀；永久禁止 L2 改判定/控 NPC！）
+    /// </summary>
+    public bool EnableL1EnvironmentalEvents { get; set; } = false;
+
+    private readonly Dictionary<string, int> _crossRunDetectiveWins = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _intermissionVotes = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 判断是否处于收官/计票敏感锁定窗口（终局冲刺 <= 2.0h 或最终物理部署期锁定 L1 环境事件）
+    /// </summary>
+    public static bool IsInL1SensitiveLockWindow(SimulationEngine engine)
+        => (engine.RemainingCountdownHours > 0f && engine.RemainingCountdownHours <= 2.0f)
+           || engine.CrisisPlan?.FinalDeploymentActive == true;
+
+    /// <summary>
+    /// 局间 20s 免费投票选下局灾种/模式（仅允许白名单选项，绝不注入 Prompt）
+    /// </summary>
+    public bool SubmitIntermissionVote(string viewerId, string? optionKey)
+    {
+        if (string.IsNullOrWhiteSpace(viewerId) || string.IsNullOrWhiteSpace(optionKey)) return false;
+        string normalized = optionKey.Trim().ToLowerInvariant() switch
+        {
+            "natural" or "自然" => "natural",
+            "kaiju" or "怪兽" => "kaiju",
+            "safe" or "broadcast_safe" or "安全" => "broadcast_safe",
+            "mixed" or "混合" => "mixed",
+            "saboteur" or "内奸" => "saboteur_on",
+            _ => string.Empty
+        };
+        if (normalized.Length == 0) return false;
+        _intermissionVotes[viewerId.Trim()] = normalized;
+        return true;
+    }
+
+    public string ResolveWinningIntermissionOption(string defaultOption = "broadcast_safe")
+    {
+        if (_intermissionVotes.Count == 0) return defaultOption;
+        var winner = _intermissionVotes.Values
+            .GroupBy(v => v, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count())
+            .First().Key;
+        return winner;
+    }
+
+    public void ClearIntermissionVotes() => _intermissionVotes.Clear();
+
+    public void RecordCrossRunDetectiveHit(string maskedNickname, int bonus = 1)
+    {
+        if (string.IsNullOrWhiteSpace(maskedNickname) || bonus <= 0) return;
+        _crossRunDetectiveWins.TryGetValue(maskedNickname, out int prev);
+        _crossRunDetectiveWins[maskedNickname] = prev + bonus;
+    }
+
+    public List<(string MaskedNickname, int Score)> GetCrossRunDetectiveLeaderboard(int topN = 5)
+        => _crossRunDetectiveWins
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Take(Math.Max(1, topN))
+            .Select(kv => (kv.Key, kv.Value))
+            .ToList();
+
+    public bool SaveDetectiveLeaderboard(string filePath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+            string json = JsonSerializer.Serialize(_crossRunDetectiveWins, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(filePath, json, Encoding.UTF8);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    public bool LoadDetectiveLeaderboard(string filePath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return false;
+            var data = JsonSerializer.Deserialize<Dictionary<string, int>>(File.ReadAllText(filePath, Encoding.UTF8));
+            if (data == null) return false;
+            _crossRunDetectiveWins.Clear();
+            foreach (var kv in data)
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value > 0)
+                    _crossRunDetectiveWins[kv.Key] = kv.Value;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return false; }
+    }
     public int BlueSponsoredCount => _blueSponsoredCount;
     public int RedSponsoredCount => _redSponsoredCount;
     public int SponsoredCount => _blueSponsoredCount + _redSponsoredCount;
@@ -418,6 +510,12 @@ public sealed class LivePkEngine
     {
         if (engine.IsCompleted)
             return new LiveActionResult(false, "run_completed", "本局已结算");
+
+        // 严格遵守 L1/L2 付费红线：默认冷启动关闭 L1 有界环境事件，且在收官/部署敏感窗口锁定
+        if (!EnableL1EnvironmentalEvents)
+            return new LiveActionResult(false, "l1_disabled", "当前处于冷启动 L0 观赏期，付费环境事件已关闭");
+        if (IsInL1SensitiveLockWindow(engine))
+            return new LiveActionResult(false, "l1_locked_window", "收官/部署敏感窗口期间已锁定环境干预事件");
 
         string safeNick = SanitizeViewerNickname(rawNickname, viewerId);
         HasAnyLiveEvent = true;

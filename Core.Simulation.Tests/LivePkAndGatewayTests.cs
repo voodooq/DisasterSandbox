@@ -17,7 +17,7 @@ namespace Core.Simulation.Tests;
 /// </summary>
 public sealed class LivePkAndGatewayTests
 {
-    private const string LockedStaticPromptSha256 = "FD59E1AB42E1A8D0BBF7DD30E17988FD941FE74AE1417EE2A4E3FC33BE92761D";
+    private const string LockedStaticPromptSha256 = "FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699";
 
     [Fact]
     public void CommandWhitelist_AndNicknameSanitizer_BlockFreeTextAndSensitiveWords()
@@ -54,7 +54,7 @@ public sealed class LivePkAndGatewayTests
         var slots = BroadcastStateBuilder.BuildMysterySuspectSlots(engine);
         Assert.Equal(6, slots.Count);
 
-        var pk = new LivePkEngine();
+        var pk = new LivePkEngine { EnableL1EnvironmentalEvents = true };
         var director = new AutoDirector();
 
         var sabSlot = slots.First(s => engine.Agents[s.NpcId].IsSaboteur);
@@ -87,7 +87,7 @@ public sealed class LivePkAndGatewayTests
     {
         var cfg = WorldScaleConfig.CreatePureAiTown(populationCount: 24, seed: 9302, maxKols: 5, saboteurMode: SaboteurMode.FixedTwo);
         var engine = new SimulationEngine(cfg, new FireDisasterModule());
-        var pk = new LivePkEngine();
+        var pk = new LivePkEngine { EnableL1EnvironmentalEvents = true };
 
         // 1) 红方雷暴锁定停机坪 -> 12s 内蓝方护盾即时拦截（机坪+5%油）
         float fuel0 = engine.Helipad.FuelPercent;
