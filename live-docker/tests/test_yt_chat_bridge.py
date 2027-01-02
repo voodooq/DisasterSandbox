@@ -5,6 +5,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Tuple
 
@@ -305,6 +306,440 @@ class TestYtChatBridge(unittest.TestCase):
         bridge.run_chat_pump_loop(self.router, stop2, reader_factory=lambda vid: FakeReader())
         self.assertEqual(self.mock_gw.received[-1][0], "/api/v1/l0/vote")
         self.assertEqual(self.mock_gw.received[-1][1]["option"], "kaiju")
+
+    def test_extract_innertube_bootstrap_prefers_all_messages_and_fallback(self) -> None:
+        # 1. 有 sortFilterSubMenuRenderer 时优先选择第 2 项 Live chat / All messages，而非 Top chat
+        initial_data_with_menu = {
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "header": {
+                                "liveChatHeaderRenderer": {
+                                    "viewSelector": {
+                                        "sortFilterSubMenuRenderer": {
+                                            "subMenuItems": [
+                                                {
+                                                    "title": "Top chat",
+                                                    "continuation": {
+                                                        "reloadContinuationData": {"continuation": "cont_top_only"}
+                                                    },
+                                                },
+                                                {
+                                                    "title": "Live chat",
+                                                    "continuation": {
+                                                        "reloadContinuationData": {"continuation": "cont_all_messages"}
+                                                    },
+                                                },
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            "continuations": [
+                                {"reloadContinuationData": {"continuation": "cont_default_top"}}
+                            ],
+                        }
+                    }
+                }
+            }
+        }
+        fake_key_1 = f"unit-{uuid.uuid4().hex[:12]}"
+        html_menu = (
+            f'<html><script>ytcfg.set({{"INNERTUBE_API_KEY":"{fake_key_1}",'
+            '"INNERTUBE_CLIENT_VERSION":"2.20261231.01.00"});</script>'
+            f'<script>var ytInitialData = {json.dumps(initial_data_with_menu)};</script></html>'
+        )
+        api_key, client_ver, cont = bridge.extract_innertube_bootstrap(html_menu)
+        self.assertEqual(api_key, fake_key_1)
+        self.assertEqual(client_ver, "2.20261231.01.00")
+        self.assertEqual(cont, "cont_all_messages")
+
+        # 2. 无 subMenuItems 且无 CLIENT_VERSION 时回退到 continuations[0] 与默认版本
+        initial_data_fallback = {
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "continuations": [
+                                {"reloadContinuationData": {"continuation": "cont_fallback_only"}}
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        fake_key_2 = f"unit-{uuid.uuid4().hex[:12]}"
+        html_fallback = (
+            f'<html><script>{{"INNERTUBE_API_KEY":"{fake_key_2}"}}</script>'
+            f"<script>window['ytInitialData'] = {json.dumps(initial_data_fallback)};</script></html>"
+        )
+        api_key2, client_ver2, cont2 = bridge.extract_innertube_bootstrap(html_fallback)
+        self.assertEqual(api_key2, fake_key_2)
+        self.assertEqual(client_ver2, bridge.DEFAULT_INNERTUBE_CLIENT_VERSION)
+        self.assertEqual(cont2, "cont_fallback_only")
+
+        # 3. 缺 API Key 或缺 continuation 必须抛 RuntimeError
+        fake_key_3 = f"unit-{uuid.uuid4().hex[:10]}"
+        with self.assertRaises(RuntimeError):
+            bridge.extract_innertube_bootstrap("<html>no key here</html>")
+        with self.assertRaises(RuntimeError):
+            bridge.extract_innertube_bootstrap(f'<html>"INNERTUBE_API_KEY":"{fake_key_3}"</html>')
+
+    def test_innertube_parse_text_messages_and_badges(self) -> None:
+        actions = [
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-1",
+                            "authorExternalChannelId": "UCviewer1",
+                            "authorName": {"simpleText": "阿明"},
+                            "message": {"runs": [{"text": "#投票 怪兽"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-emoji",
+                            "authorExternalChannelId": "UCviewerEmoji",
+                            "authorName": {"simpleText": "表情观众"},
+                            "message": {
+                                "runs": [
+                                    {"text": "加油 "},
+                                    {"emoji": {"shortcuts": [":fire:"], "emojiId": "🔥"}},
+                                ]
+                            },
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-2",
+                            "authorExternalChannelId": "UCviewer2",
+                            "authorName": {"simpleText": "小美"},
+                            "message": {"runs": [{"text": "#活"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-3",
+                            "authorExternalChannelId": "UCviewer3",
+                            "authorName": {"simpleText": "阿伟"},
+                            "message": {"runs": [{"text": "#看 林医生"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-owner",
+                            "authorExternalChannelId": "UCowner",
+                            "authorName": {"simpleText": "房主"},
+                            "authorBadges": [
+                                {"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "OWNER"}}}
+                            ],
+                            "message": {"runs": [{"text": "!next kaiju"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-mod",
+                            "authorExternalChannelId": "UCmod",
+                            "authorName": {"simpleText": "房管"},
+                            "authorBadges": [
+                                {"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "MODERATOR"}}}
+                            ],
+                            "message": {"runs": [{"text": "!cam 停机坪"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "it-mod-say",
+                            "authorExternalChannelId": "UCmod",
+                            "authorName": {"simpleText": "房管"},
+                            "authorBadges": [
+                                {"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "MODERATOR"}}}
+                            ],
+                            "message": {"runs": [{"text": "!say 请大家保持秩序"}]},
+                        }
+                    }
+                }
+            },
+        ]
+        msgs = bridge.parse_innertube_actions(actions)
+        self.assertEqual(len(msgs), 7)
+        self.assertEqual(msgs[0].text, "#投票 怪兽")
+        self.assertFalse(msgs[0].is_owner or msgs[0].is_moderator)
+        self.assertEqual(msgs[1].text, "加油 :fire:")
+        self.assertEqual(msgs[2].text, "#活")
+        self.assertEqual(msgs[3].text, "#看 林医生")
+        self.assertTrue(msgs[4].is_owner)
+        self.assertFalse(msgs[4].is_moderator)
+        self.assertTrue(msgs[5].is_moderator)
+        self.assertFalse(msgs[5].is_owner)
+
+        for msg in msgs:
+            res = self.router.handle_message(msg)
+            if msg.message_id == "it-emoji":
+                self.assertFalse(res["handled"])
+                self.assertEqual(res["reason"], "not_a_command")
+            else:
+                self.assertTrue(res["handled"], f"Expected handled for {msg.message_id}: {res}")
+        self.assertEqual(self.router.stats["l0_forwarded"], 3)
+        self.assertEqual(self.router.stats["admin_forwarded"], 3)
+
+    def test_innertube_parse_paid_messages_currencies(self) -> None:
+        cases = [
+            ("$5.00", 5.0, "USD"),
+            ("US$25.00", 25.0, "USD"),
+            ("NT$150.00", 150.0, "TWD"),
+            ("¥50", 50.0, "JPY"),
+            ("CN¥50", 50.0, "CNY"),
+            ("A$10.00", 10.0, "AUD"),
+            ("CA$10.00", 10.0, "CAD"),
+            ("HK$20.00", 20.0, "HKD"),
+            ("€12.50", 12.5, "EUR"),
+            ("£8.00", 8.0, "GBP"),
+            ("₩5,000", 5000.0, "KRW"),
+            ("SGD 15.00", 15.0, "SGD"),
+            ("MX$100.00", 100.0, "MX$"),
+        ]
+        for raw, expected_amt, expected_cur in cases:
+            amt, cur = bridge.parse_purchase_amount(raw)
+            self.assertAlmostEqual(amt, expected_amt, places=4, msg=f"raw={raw}")
+            self.assertEqual(cur, expected_cur, msg=f"raw={raw}")
+        # 未知币种绝不能误判成 USD
+        self.assertEqual(bridge.estimate_usd(100.0, "MX$"), 0.0)
+        # 裸 ¥50 按 JPY 折算（~0.335 USD），不会误夸大成 CNY 7 USD 空投档
+        self.assertEqual(bridge.classify_super_chat_tier(50.0, "JPY"), "anonymous_tip_note")
+
+        actions = [
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatPaidMessageRenderer": {
+                            "id": "sc-it-1",
+                            "authorExternalChannelId": "UCrich1",
+                            "authorName": {"simpleText": "金主"},
+                            "purchaseAmountText": {"simpleText": "NT$150.00"},
+                            "message": {"runs": [{"text": "加油空投"}]},
+                        }
+                    }
+                }
+            },
+            {
+                "addChatItemAction": {
+                    "item": {
+                        "liveChatPaidStickerRenderer": {
+                            "id": "st-it-1",
+                            "authorExternalChannelId": "UCrich2",
+                            "authorName": {"simpleText": "贴纸观众"},
+                            "purchaseAmountText": {"simpleText": "A$10.00"},
+                            "sticker": {"accessibility": {"accessibilityData": {"label": "加油贴纸"}}},
+                        }
+                    }
+                }
+            },
+        ]
+        msgs = bridge.parse_innertube_actions(actions)
+        self.assertEqual(len(msgs), 2)
+        self.assertTrue(msgs[0].is_super_chat)
+        self.assertFalse(msgs[0].is_super_sticker)
+        self.assertAlmostEqual(msgs[0].amount_value, 150.0)
+        self.assertEqual(msgs[0].currency, "TWD")
+        self.assertTrue(msgs[1].is_super_sticker)
+        self.assertFalse(msgs[1].is_super_chat)
+        self.assertAlmostEqual(msgs[1].amount_value, 10.0)
+        self.assertEqual(msgs[1].currency, "AUD")
+        self.assertEqual(msgs[1].text, "加油贴纸")
+
+    def test_innertube_skips_initial_backlog_then_emits_live(self) -> None:
+        fake_key = f"unit-{uuid.uuid4().hex[:12]}"
+        watch_html = (
+            f'<html><script>{{"INNERTUBE_API_KEY":"{fake_key}","INNERTUBE_CLIENT_VERSION":"2.20260102.00.00"}}</script>'
+            '<script>var ytInitialData = {"liveChatRenderer":{"continuations":['
+            '{"reloadContinuationData":{"continuation":"cont_0"}}]}};</script></html>'
+        )
+        seen_posts: List[Tuple[str, Dict[str, Any]]] = []
+        responses = [
+            # Poll 1：历史回放包含危险 !next，必须被跳过且推进 continuation
+            {
+                "continuationContents": {
+                    "liveChatContinuation": {
+                        "continuations": [
+                            {"timedContinuationData": {"continuation": "cont_1", "timeoutMs": 3500}}
+                        ],
+                        "actions": [
+                            {
+                                "addChatItemAction": {
+                                    "item": {
+                                        "liveChatTextMessageRenderer": {
+                                            "id": "hist-1",
+                                            "authorExternalChannelId": "UCowner",
+                                            "authorName": {"simpleText": "房主"},
+                                            "authorBadges": [
+                                                {"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "OWNER"}}}
+                                            ],
+                                            "message": {"runs": [{"text": "!next kaiju"}]},
+                                        }
+                                    }
+                                }
+                            }
+                        ],
+                    }
+                }
+            },
+            # Poll 2：实时消息必须正常输出，且低 timeoutMs 被钳制到 1.5s
+            {
+                "continuationContents": {
+                    "liveChatContinuation": {
+                        "continuations": [
+                            {"invalidationContinuationData": {"continuation": "cont_2", "timeoutMs": 200}}
+                        ],
+                        "actions": [
+                            {
+                                "addChatItemAction": {
+                                    "item": {
+                                        "liveChatTextMessageRenderer": {
+                                            "id": "live-1",
+                                            "authorExternalChannelId": "UClive",
+                                            "authorName": {"simpleText": "新观众"},
+                                            "message": {"runs": [{"text": "#vote natural"}]},
+                                        }
+                                    }
+                                }
+                            }
+                        ],
+                    }
+                }
+            },
+            # Poll 3：超大 timeoutMs 被钳制到 10.0s
+            {
+                "continuationContents": {
+                    "liveChatContinuation": {
+                        "continuations": [
+                            {"reloadContinuationData": {"continuation": "cont_3", "timeoutMs": 60000}}
+                        ],
+                        "actions": [],
+                    }
+                }
+            },
+        ]
+
+        def fake_get(url: str, headers: Dict[str, str], timeout_sec: float) -> str:
+            self.assertIn("User-Agent", headers)
+            self.assertEqual(headers.get("Accept-Language"), "zh-CN,en;q=0.9")
+            self.assertEqual(timeout_sec, 10.0)
+            return watch_html
+
+        def fake_post(url: str, body: bytes, headers: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
+            self.assertIn(f"key={fake_key}", url)
+            parsed = json.loads(body.decode("utf-8"))
+            seen_posts.append((url, parsed))
+            return responses[len(seen_posts) - 1]
+
+        reader = bridge.InnertubeLiveChatReader("cUYmd_dS0BA", http_get=fake_get, http_post=fake_post)
+        self.assertTrue(reader.is_alive())
+
+        batch1 = reader.get()
+        self.assertEqual(batch1, [])
+        self.assertEqual(seen_posts[0][1]["continuation"], "cont_0")
+        self.assertAlmostEqual(reader.poll_interval_sec, 3.5)
+        self.assertTrue(reader.is_alive())
+
+        batch2 = reader.get()
+        self.assertEqual(len(batch2), 1)
+        self.assertEqual(batch2[0].message_id, "live-1")
+        self.assertEqual(batch2[0].text, "#vote natural")
+        self.assertEqual(seen_posts[1][1]["continuation"], "cont_1")
+        self.assertAlmostEqual(reader.poll_interval_sec, 1.5)
+
+        batch3 = reader.get()
+        self.assertEqual(batch3, [])
+        self.assertEqual(seen_posts[2][1]["continuation"], "cont_2")
+        self.assertAlmostEqual(reader.poll_interval_sec, 10.0)
+
+        # 验证经 run_chat_pump_loop 完整串联时遵循 poll_interval_sec 且历史消息不转发
+        self.cfg.yt_video_id = "cUYmd_dS0BA"
+        waited: List[float] = []
+
+        class RecordingStopEvent:
+            def __init__(self) -> None:
+                self._set = False
+
+            def is_set(self) -> bool:
+                return self._set
+
+            def wait(self, timeout: float = 0.0) -> bool:
+                waited.append(timeout)
+                if len(waited) >= 2:
+                    self._set = True
+                return self._set
+
+        pump_idx = 0
+
+        def pump_post(url: str, body: bytes, headers: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
+            nonlocal pump_idx
+            resp = responses[pump_idx]
+            pump_idx += 1
+            return resp
+
+        bridge.run_chat_pump_loop(
+            self.router,
+            RecordingStopEvent(),  # type: ignore[arg-type]
+            reader_factory=lambda vid: bridge.InnertubeLiveChatReader(vid, http_get=fake_get, http_post=pump_post),
+        )
+        self.assertEqual(waited, [3.5, 1.5])
+        self.assertEqual(self.router.stats["admin_forwarded"], 0)
+        self.assertEqual(self.router.stats["l0_forwarded"], 1)
+
+    def test_innertube_missing_continuation_stops_alive(self) -> None:
+        fake_key = f"unit-{uuid.uuid4().hex[:12]}"
+        watch_html = (
+            f'<html><script>{{"INNERTUBE_API_KEY":"{fake_key}"}}</script>'
+            '<script>var ytInitialData = {"liveChatRenderer":{"continuations":['
+            '{"reloadContinuationData":{"continuation":"cont_0"}}]}};</script></html>'
+        )
+        reader = bridge.InnertubeLiveChatReader(
+            "cUYmd_dS0BA",
+            http_get=lambda u, h, t: watch_html,
+            http_post=lambda u, b, h, t: {"continuationContents": {"liveChatContinuation": {"actions": []}}},
+        )
+        self.assertTrue(reader.is_alive())
+        self.assertEqual(reader.get(), [])
+        self.assertFalse(reader.is_alive())
+
+        # 若响应直接缺少 liveChatContinuation 同样置 False，且 terminate() 安全幂等
+        reader2 = bridge.InnertubeLiveChatReader(
+            "cUYmd_dS0BA",
+            http_get=lambda u, h, t: watch_html,
+            http_post=lambda u, b, h, t: {},
+        )
+        self.assertEqual(reader2.get(), [])
+        self.assertFalse(reader2.is_alive())
+        reader2.terminate()
+        self.assertFalse(reader2.is_alive())
 
 
 if __name__ == "__main__":

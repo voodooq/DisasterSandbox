@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-YouTube Live Chat 弹幕桥接器 + 内置手机端房主 Web 遥控面板（纯 Python 标准库实现 HTTP 与路由，pytchat 惰性导入）。
+YouTube Live Chat 弹幕桥接器 + 内置手机端房主 Web 遥控面板（纯 Python 标准库实现 YouTube Innertube 采集、HTTP 与路由，零第三方依赖）。
 
 端口分工（network_mode: host 三端口严格隔离）：
 - 127.0.0.1:18765  LiveInteractionGateway（既有面板与 /health）
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import collections
 import hmac
+import html
 import ipaddress
 import json
 import logging
@@ -44,6 +45,58 @@ MAX_FOCUS_NAME_LEN = 24
 MAX_HTTP_BODY_BYTES = 16 * 1024
 MAX_DEDUP_IDS = 4096
 MAX_AUDIT_LOGS = 30
+
+DEFAULT_INNERTUBE_CLIENT_VERSION = "2.20260101.00.00"
+DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+INNERTUBE_ACCEPT_LANGUAGE = "zh-CN,en;q=0.9"
+INNERTUBE_API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"')
+INNERTUBE_CLIENT_VERSION_RE = re.compile(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"')
+YT_INITIAL_DATA_MARKER_RE = re.compile(r"""(?:var\s+ytInitialData|window\[["']ytInitialData["']\])\s*=\s*""")
+ALL_MESSAGES_TITLE_RE = re.compile(
+    r"(?:live\s*chat|all\s*messages|实时聊天|即时聊天|所有消息|全部消息)",
+    re.IGNORECASE,
+)
+RELOAD_CONT_FALLBACK_RE = re.compile(
+    r'"reloadContinuationData"\s*:\s*\{\s*"continuation"\s*:\s*"([^"]+)"'
+)
+# 长前缀必须在短前缀之前，避免 US$ / NT$ / CN¥ 被误匹配成 $ / ¥
+CURRENCY_SYMBOL_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("US$", "USD"),
+    ("CA$", "CAD"),
+    ("A$", "AUD"),
+    ("AU$", "AUD"),
+    ("HK$", "HKD"),
+    ("NT$", "TWD"),
+    ("CN¥", "CNY"),
+    ("JP¥", "JPY"),
+    ("S$", "SGD"),
+    ("SG$", "SGD"),
+    ("NZ$", "NZD"),
+    ("R$", "BRL"),
+    ("USD", "USD"),
+    ("CNY", "CNY"),
+    ("RMB", "CNY"),
+    ("HKD", "HKD"),
+    ("TWD", "TWD"),
+    ("JPY", "JPY"),
+    ("EUR", "EUR"),
+    ("GBP", "GBP"),
+    ("CAD", "CAD"),
+    ("AUD", "AUD"),
+    ("KRW", "KRW"),
+    ("SGD", "SGD"),
+    ("$", "USD"),
+    # YouTube 直播中裸 ¥ 默认指日元（人民币标识为 CN¥），避免把日元夸大为人民币档位
+    ("¥", "JPY"),
+    ("￥", "JPY"),
+    ("€", "EUR"),
+    ("£", "GBP"),
+    ("₩", "KRW"),
+)
+PURCHASE_NUMBER_RE = re.compile(r"(\d[\d,\s]*(?:\.\d+)?)")
 
 # 保守的常见币种 -> USD 折算系数（未知币种折算为 0.0，严禁夸大打赏档位）
 CURRENCY_TO_USD: Dict[str, float] = {
@@ -747,14 +800,401 @@ class BridgeRouter:
             }
 
 
-def create_pytchat_reader(video_id: str) -> Any:
-    """惰性导入 pytchat，确保离线单测零外网与零第三方依赖。"""
-    import pytchat  # type: ignore
+def parse_purchase_amount(raw_text: Optional[str]) -> Tuple[float, str]:
+    """解析 YouTube Super Chat / Sticker 金额文本为 (amount_value, currency_code)。"""
+    cleaned = sanitize_text((raw_text or "").replace("\u00a0", " "), 64)
+    if not cleaned:
+        return (0.0, "USD")
 
-    return pytchat.create(video_id=video_id, interruptable=False)
+    m_num = PURCHASE_NUMBER_RE.search(cleaned)
+    if not m_num:
+        return (0.0, "USD")
+
+    num_str = m_num.group(1).replace(",", "").replace(" ", "")
+    try:
+        amount_value = float(num_str)
+    except ValueError:
+        return (0.0, "USD")
+
+    prefix = cleaned[: m_num.start()].strip()
+    suffix = cleaned[m_num.end() :].strip()
+    label = (prefix or suffix).upper()
+    currency = ""
+    if label:
+        # 严格精确匹配币种符号/代码，防止未知币种如 MX$ / ZZ$ 误命中 $ 被夸大为 USD
+        for token, code in CURRENCY_SYMBOL_PREFIXES:
+            if label == token.upper():
+                currency = code
+                break
+        if not currency:
+            m_code = re.search(r"\b([A-Z]{3})\b", label)
+            currency = m_code.group(1) if m_code else label[:8]
+    return (amount_value, currency or "USD")
 
 
-def _convert_pytchat_item(item: Any) -> ChatMessage:
+def _extract_yt_initial_data(watch_html: str) -> Optional[Dict[str, Any]]:
+    """使用 JSONDecoder.raw_decode 从桌面观看页 HTML 安全提取 ytInitialData。"""
+    decoder = json.JSONDecoder()
+    for match in YT_INITIAL_DATA_MARKER_RE.finditer(watch_html):
+        start = match.end()
+        while start < len(watch_html) and watch_html[start].isspace():
+            start += 1
+        if start >= len(watch_html) or watch_html[start] != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(watch_html, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _find_first_dict_by_key(node: Any, target_key: str, max_depth: int = 32) -> Optional[Dict[str, Any]]:
+    """受深度限制的迭代/DFS 查找第一个指定键的字典对象，防止恶意嵌套爆栈。"""
+    stack: List[Tuple[Any, int]] = [(node, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            continue
+        if isinstance(current, dict):
+            val = current.get(target_key)
+            if isinstance(val, dict):
+                return val
+            for v in reversed(list(current.values())):
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return None
+
+
+def _extract_continuation_token(container: Any) -> str:
+    """从 continuation 容器中按优先级提取分页游标字符串。"""
+    if not isinstance(container, dict):
+        return ""
+    for key in ("invalidationContinuationData", "timedContinuationData", "reloadContinuationData"):
+        block = container.get(key)
+        if isinstance(block, dict):
+            cont_cursor = block.get("continuation")
+            if isinstance(cont_cursor, str) and cont_cursor.strip():
+                return cont_cursor.strip()
+    return ""
+
+
+def _pick_live_chat_continuation(live_chat_renderer: Dict[str, Any]) -> str:
+    """优先选择「Live chat / 全部消息」continuation，避免 Top chat 过滤掉观众 # 指令。"""
+    sub_menu = _find_first_dict_by_key(live_chat_renderer, "sortFilterSubMenuRenderer", max_depth=12)
+    items = sub_menu.get("subMenuItems") if isinstance(sub_menu, dict) else None
+    if isinstance(items, list) and items:
+        # 优先按标题精准识别「All messages / Live chat」，其次默认第 2 项
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            if ALL_MESSAGES_TITLE_RE.search(title):
+                cont_cursor = _extract_continuation_token(item.get("continuation"))
+                if cont_cursor:
+                    return cont_cursor
+        if len(items) >= 2 and isinstance(items[1], dict):
+            cont_cursor = _extract_continuation_token(items[1].get("continuation"))
+            if cont_cursor:
+                return cont_cursor
+        if isinstance(items[0], dict):
+            cont_cursor = _extract_continuation_token(items[0].get("continuation"))
+            if cont_cursor:
+                return cont_cursor
+
+    continuations = live_chat_renderer.get("continuations")
+    if isinstance(continuations, list):
+        for cont in continuations:
+            cont_cursor = _extract_continuation_token(cont)
+            if cont_cursor:
+                return cont_cursor
+    return ""
+
+
+def extract_innertube_bootstrap(watch_html: str) -> Tuple[str, str, str]:
+    """从 YouTube 桌面版 watch HTML 提取 (api_key, client_version, continuation)。"""
+    if not watch_html:
+        raise RuntimeError("Empty YouTube watch page HTML.")
+
+    m_key = INNERTUBE_API_KEY_RE.search(watch_html)
+    if not m_key:
+        raise RuntimeError("Could not extract INNERTUBE_API_KEY from YouTube watch page.")
+    innertube_key = html.unescape(m_key.group(1)).strip()
+    if not innertube_key:
+        raise RuntimeError("Extracted empty INNERTUBE_API_KEY from YouTube watch page.")
+
+    m_ver = INNERTUBE_CLIENT_VERSION_RE.search(watch_html)
+    client_version = (
+        html.unescape(m_ver.group(1)).strip() if m_ver and m_ver.group(1).strip() else DEFAULT_INNERTUBE_CLIENT_VERSION
+    )
+
+    continuation = ""
+    initial_data = _extract_yt_initial_data(watch_html)
+    if initial_data is not None:
+        live_chat_renderer = _find_first_dict_by_key(initial_data, "liveChatRenderer")
+        if live_chat_renderer is not None:
+            continuation = _pick_live_chat_continuation(live_chat_renderer)
+
+    if not continuation and "liveChatRenderer" in watch_html:
+        anchor = watch_html.find("liveChatRenderer")
+        m_cont = RELOAD_CONT_FALLBACK_RE.search(watch_html[anchor : anchor + 32768])
+        if m_cont:
+            continuation = html.unescape(m_cont.group(1)).strip()
+
+    if not continuation:
+        raise RuntimeError("Could not extract live chat continuation from YouTube watch page.")
+
+    return (innertube_key, client_version, continuation)
+
+
+def _extract_runs_text(message_obj: Any) -> str:
+    """将 Innertube message.runs 拼接为纯文本，emoji 回退到 shortcuts[0]。"""
+    if not isinstance(message_obj, dict):
+        return ""
+    simple = message_obj.get("simpleText")
+    if isinstance(simple, str) and simple:
+        return simple
+    runs = message_obj.get("runs")
+    if not isinstance(runs, list):
+        return ""
+    parts: List[str] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        txt = run.get("text")
+        if isinstance(txt, str):
+            parts.append(txt)
+            continue
+        emoji = run.get("emoji")
+        if isinstance(emoji, dict):
+            shortcuts = emoji.get("shortcuts")
+            if isinstance(shortcuts, list) and shortcuts and isinstance(shortcuts[0], str):
+                parts.append(shortcuts[0])
+            elif isinstance(emoji.get("emojiId"), str):
+                parts.append(emoji["emojiId"])
+    return "".join(parts)
+
+
+def _extract_author_badges(badges: Any) -> Tuple[bool, bool]:
+    """解析 authorBadges 中的 OWNER / MODERATOR 身份标志。"""
+    is_owner = False
+    is_moderator = False
+    if not isinstance(badges, list):
+        return (is_owner, is_moderator)
+    for badge in badges:
+        if not isinstance(badge, dict):
+            continue
+        renderer = badge.get("liveChatAuthorBadgeRenderer")
+        if not isinstance(renderer, dict):
+            continue
+        icon_type = str(((renderer.get("icon") or {}).get("iconType")) or "").upper()
+        if icon_type == "OWNER":
+            is_owner = True
+        elif icon_type == "MODERATOR":
+            is_moderator = True
+    return (is_owner, is_moderator)
+
+
+def _parse_timestamp_usec(raw_usec: Any) -> float:
+    try:
+        val = int(raw_usec)
+        if val > 0:
+            return val / 1_000_000.0
+    except (TypeError, ValueError):
+        pass
+    return time.time()
+
+
+def parse_innertube_actions(actions: Any) -> List[ChatMessage]:
+    """解析 liveChatContinuation.actions 为标准 ChatMessage 列表。"""
+    if not isinstance(actions, list):
+        return []
+    messages: List[ChatMessage] = []
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        item = (action.get("addChatItemAction") or {}).get("item")
+        if not isinstance(item, dict):
+            continue
+
+        if "liveChatTextMessageRenderer" in item:
+            renderer = item["liveChatTextMessageRenderer"]
+            if not isinstance(renderer, dict):
+                continue
+            is_owner, is_mod = _extract_author_badges(renderer.get("authorBadges"))
+            messages.append(
+                ChatMessage(
+                    message_id=str(renderer.get("id") or ""),
+                    author_id=str(renderer.get("authorExternalChannelId") or ""),
+                    author_name=_extract_runs_text(renderer.get("authorName")),
+                    text=_extract_runs_text(renderer.get("message")),
+                    is_owner=is_owner,
+                    is_moderator=is_mod,
+                    timestamp=_parse_timestamp_usec(renderer.get("timestampUsec")),
+                )
+            )
+            continue
+
+        for paid_key, is_sc, is_sticker in (
+            ("liveChatPaidMessageRenderer", True, False),
+            ("liveChatPaidStickerRenderer", False, True),
+        ):
+            if paid_key not in item:
+                continue
+            renderer = item[paid_key]
+            if not isinstance(renderer, dict):
+                continue
+            is_owner, is_mod = _extract_author_badges(renderer.get("authorBadges"))
+            raw_amount = str(((renderer.get("purchaseAmountText") or {}).get("simpleText")) or "")
+            amount_value, currency = parse_purchase_amount(raw_amount)
+            text = _extract_runs_text(renderer.get("message"))
+            if is_sticker and not text:
+                label = (((renderer.get("sticker") or {}).get("accessibility") or {}).get("accessibilityData") or {}).get("label")
+                if isinstance(label, str):
+                    text = label
+            messages.append(
+                ChatMessage(
+                    message_id=str(renderer.get("id") or ""),
+                    author_id=str(renderer.get("authorExternalChannelId") or ""),
+                    author_name=_extract_runs_text(renderer.get("authorName")),
+                    text=text,
+                    is_owner=is_owner,
+                    is_moderator=is_mod,
+                    is_super_chat=is_sc,
+                    is_super_sticker=is_sticker,
+                    amount_value=amount_value,
+                    currency=currency,
+                    timestamp=_parse_timestamp_usec(renderer.get("timestampUsec")),
+                )
+            )
+            break
+    return messages
+
+
+def _default_http_get_text(url: str, headers: Dict[str, str], timeout_sec: float) -> str:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        # 观看页桌面 HTML 可达 1~2 MB，放宽到 8 MB 上限避免截断 ytInitialData
+        return resp.read(8 * 1024 * 1024).decode("utf-8", errors="ignore")
+
+
+def _default_http_post_json(url: str, body: bytes, headers: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        raw = resp.read(4 * 1024 * 1024).decode("utf-8", errors="ignore")
+        parsed = json.loads(raw) if raw else {}
+        return parsed if isinstance(parsed, dict) else {}
+
+
+class InnertubeLiveChatReader:
+    """纯 Python 标准库 YouTube Innertube Live Chat 采集器（零第三方依赖）。"""
+
+    def __init__(
+        self,
+        video_id: str,
+        timeout_sec: float = 10.0,
+        http_get: Optional[Callable[[str, Dict[str, str], float], str]] = None,
+        http_post: Optional[Callable[[str, bytes, Dict[str, str], float], Dict[str, Any]]] = None,
+    ):
+        if not video_id or not VIDEO_ID_RE.match(video_id):
+            raise RuntimeError(f"Invalid YouTube videoId: {video_id!r}")
+        self.video_id = video_id
+        self.timeout_sec = timeout_sec
+        self._http_get = http_get or _default_http_get_text
+        self._http_post = http_post or _default_http_post_json
+        self._api_key = ""
+        self._client_version = DEFAULT_INNERTUBE_CLIENT_VERSION
+        self._continuation = ""
+        self._alive = False
+        self._skip_initial_batch = True
+        self.poll_interval_sec = 2.0
+        self._bootstrap()
+
+    def _bootstrap(self) -> None:
+        url = f"https://www.youtube.com/watch?v={self.video_id}"
+        headers = {
+            "User-Agent": DESKTOP_USER_AGENT,
+            "Accept-Language": INNERTUBE_ACCEPT_LANGUAGE,
+        }
+        watch_html = self._http_get(url, headers, self.timeout_sec)
+        self._api_key, self._client_version, self._continuation = extract_innertube_bootstrap(watch_html)
+        self._alive = True
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    def terminate(self) -> None:
+        self._alive = False
+
+    def get(self) -> List[ChatMessage]:
+        if not self._alive:
+            return []
+        url = f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={self._api_key}"
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": self._client_version,
+                }
+            },
+            "continuation": self._continuation,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": DESKTOP_USER_AGENT,
+            "Accept-Language": INNERTUBE_ACCEPT_LANGUAGE,
+        }
+        data = self._http_post(url, body, headers, self.timeout_sec)
+        live_chat = (data.get("continuationContents") or {}).get("liveChatContinuation")
+        if not isinstance(live_chat, dict):
+            self._alive = False
+            if self._skip_initial_batch:
+                self._skip_initial_batch = False
+            return []
+
+        next_continuation = ""
+        continuations = live_chat.get("continuations")
+        if isinstance(continuations, list) and continuations and isinstance(continuations[0], dict):
+            first = continuations[0]
+            for key in ("invalidationContinuationData", "timedContinuationData", "reloadContinuationData"):
+                block = first.get(key)
+                if not isinstance(block, dict):
+                    continue
+                tok = block.get("continuation")
+                if isinstance(tok, str) and tok.strip():
+                    next_continuation = tok.strip()
+                raw_timeout_ms = block.get("timeoutMs")
+                if isinstance(raw_timeout_ms, (int, float)) and raw_timeout_ms > 0:
+                    self.poll_interval_sec = max(1.5, min(10.0, float(raw_timeout_ms) / 1000.0))
+                if next_continuation:
+                    break
+
+        if next_continuation:
+            self._continuation = next_continuation
+        else:
+            self._alive = False
+
+        # 首轮跳过历史弹幕回放，避免重启 yt-bridge 重复执行 !next / !cam / #投票
+        if self._skip_initial_batch:
+            self._skip_initial_batch = False
+            return []
+
+        return parse_innertube_actions(live_chat.get("actions"))
+
+
+def create_innertube_reader(video_id: str) -> InnertubeLiveChatReader:
+    """创建零依赖原生 YouTube Innertube 弹幕读取器。"""
+    return InnertubeLiveChatReader(video_id=video_id)
+
+
+def _convert_legacy_item(item: Any) -> ChatMessage:
+    """兼容外部自定义 mock 对象的最小字段适配。"""
     author = getattr(item, "author", None)
     item_type = str(getattr(item, "type", "") or "").lower()
     raw_amount = getattr(item, "amountValue", 0.0)
@@ -779,7 +1219,7 @@ def _convert_pytchat_item(item: Any) -> ChatMessage:
 def run_chat_pump_loop(
     router: BridgeRouter,
     stop_event: threading.Event,
-    reader_factory: Callable[[str], Any] = create_pytchat_reader,
+    reader_factory: Callable[[str], Any] = create_innertube_reader,
     channel_resolver: Callable[[str], Optional[str]] = resolve_live_video_id,
     initial_backoff_sec: float = 2.0,
     max_backoff_sec: float = 60.0,
@@ -815,9 +1255,14 @@ def run_chat_pump_loop(
                 batch = chat.get()
                 items = batch.sync_items() if hasattr(batch, "sync_items") else list(batch)
                 for item in items:
-                    msg = item if isinstance(item, ChatMessage) else _convert_pytchat_item(item)
+                    msg = item if isinstance(item, ChatMessage) else _convert_legacy_item(item)
                     router.handle_message(msg)
-                stop_event.wait(1.0)
+                raw_interval = getattr(chat, "poll_interval_sec", 1.0)
+                try:
+                    wait_sec = max(0.5, float(raw_interval))
+                except (TypeError, ValueError):
+                    wait_sec = 1.0
+                stop_event.wait(wait_sec)
         except Exception as exc:
             router.yt_connected = False
             LOG.warning("YouTube chat reader error (%s); reconnecting in %.1fs", exc, backoff)

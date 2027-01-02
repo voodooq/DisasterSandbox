@@ -1,2 +1,2 @@
-# YouTube Live Chat 采集轻量依赖（纯标准库面板与路由，零重型前端构建依赖）
-pytchat>=0.5.5,<1.0.0
+# 纯 Python 标准库实现 YouTube Innertube Live Chat 采集、HTTP 与路由，零第三方 pip 依赖。
+# 如后续确需引入外部依赖，取消注释或追加包名即可由 Dockerfile.bridge 自动安装。

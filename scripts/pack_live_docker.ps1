@@ -131,6 +131,10 @@ if (-not $tarCmd) {
 & $tarCmd.Source `
     --exclude="live-docker/.env" `
     --exclude="live-docker/.env.local" `
+    --exclude="live-docker/raw_audio" `
+    --exclude="live-docker/nuget.config" `
+    --exclude="live-docker/__pycache__" `
+    --exclude="__pycache__" `
     --exclude="live-docker/data/telemetry/*" `
     --exclude="live-docker/data/saves/*" `
     -czf $OutputPath `
@@ -141,8 +145,74 @@ if ($LASTEXITCODE -ne 0) {
     throw "tar.exe 打包失败，退出码: $LASTEXITCODE"
 }
 
+# Windows tar.exe 会丢失 Linux 可执行位，使用 Python tarfile 归一化 0755 权限（原地原子替换）
+$pythonExe = $null
+foreach ($candidate in @("python", "python3", "py")) {
+    $cmdInfo = Get-Command $candidate -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) {
+        continue
+    }
+    $probeArgs = if ($candidate -eq "py") { @("-3", "-c", "import tarfile") } else { @("-c", "import tarfile") }
+    try {
+        & $cmdInfo.Source @probeArgs 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $pythonExe = @{ Source = $cmdInfo.Source; IsPy = ($candidate -eq "py") }
+            break
+        }
+    } catch {
+        continue
+    }
+}
+
+if (-not $pythonExe) {
+    Remove-Item -Force $OutputPath -ErrorAction SilentlyContinue
+    throw "未找到可用 Python（需支持 tarfile 模块）以归一化归档内 Unix 0755 可执行权限，请将真实 python 加入 PATH 后重试。"
+}
+
+Write-Host "[INFO] 归一化归档内 Unix 权限（DisasterSandbox.x86_64 与 live-docker/*.sh -> 0755）..." -ForegroundColor Cyan
+$tmpNormalized = "$OutputPath.tmp"
+$normScript = @'
+import os
+import sys
+import tarfile
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+exec_count = 0
+
+with tarfile.open(src_path, "r:gz") as src, tarfile.open(dst_path, "w:gz") as dst:
+    for member in src.getmembers():
+        name = member.name.replace("\\", "/")
+        member.name = name
+        if member.isdir():
+            member.mode = (member.mode | 0o755) & 0o777
+        elif member.isfile() and (
+            name == "live-docker/app/DisasterSandbox.x86_64"
+            or (name.startswith("live-docker/") and name.endswith(".sh"))
+        ):
+            member.mode = 0o755
+            exec_count += 1
+        elif member.isfile():
+            member.mode = max(member.mode & 0o777, 0o644) if (member.mode & 0o777) else 0o644
+        fileobj = src.extractfile(member) if member.isfile() else None
+        try:
+            dst.addfile(member, fileobj)
+        finally:
+            if fileobj is not None:
+                fileobj.close()
+
+os.replace(dst_path, src_path)
+print(f"NORMALIZED_EXEC_COUNT={exec_count}")
+'@
+$normArgs = if ($pythonExe.IsPy) { @("-3", "-", $OutputPath, $tmpNormalized) } else { @("-", $OutputPath, $tmpNormalized) }
+$normScript | & $pythonExe.Source @normArgs
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item -Force $tmpNormalized -ErrorAction SilentlyContinue
+    Remove-Item -Force $OutputPath -ErrorAction SilentlyContinue
+    throw "Python tarfile 归一化权限失败，退出码: $LASTEXITCODE"
+}
+
 Write-Host "=== [3/4] 校验归档不含敏感文件 ===" -ForegroundColor Cyan
-$badEntries = & $tarCmd.Source -tzf $OutputPath | Select-String -Pattern "^live-docker/\.env$|^live-docker/data/telemetry/.+|^live-docker/data/saves/.+"
+$badEntries = & $tarCmd.Source -tzf $OutputPath | Select-String -Pattern "^live-docker/\.env$|^live-docker/\.env\.(?!example$)|raw_audio|nuget\.config|__pycache__|^live-docker/data/telemetry/.+|^live-docker/data/saves/.+"
 if ($badEntries) {
     Remove-Item -Force $OutputPath
     throw "安全拦截：归档中检测到敏感/测试文件: $($badEntries -join ', ')"

@@ -9,7 +9,11 @@ RUN groupadd --system bridgegroup && useradd --system --gid bridgegroup --create
 
 WORKDIR /app
 COPY requirements-bridge.txt /app/requirements-bridge.txt
-RUN pip install --no-cache-dir -r /app/requirements-bridge.txt
+RUN if grep -Eq '^[[:space:]]*[^#[:space:]]' /app/requirements-bridge.txt; then \
+        pip install --no-cache-dir -r /app/requirements-bridge.txt; \
+    else \
+        echo "No third-party pip dependencies required (stdlib-only bridge)."; \
+    fi
 
 COPY yt_chat_bridge.py /app/yt_chat_bridge.py
 RUN chown -R bridgeuser:bridgegroup /app
