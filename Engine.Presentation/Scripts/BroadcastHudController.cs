@@ -66,10 +66,13 @@ public sealed class BroadcastHudController
 	private const float PovOpeningDurationSec = 4.5f;
 	private readonly VBoxContainer _povDualSubAnchor;
 	private readonly PanelContainer _povDualSubPanel;
+	private readonly VBoxContainer _povSubVBox;
 	private readonly Label _lblPovDualMono;
 	private readonly Label _lblPovDualSpeech;
 	private readonly Label _lblPovDualExchange;
+	private readonly VBoxContainer _narrationAnchor;
 	private readonly PanelContainer _narrationPanel;
+	private readonly VBoxContainer _narrationVBox;
 	private float _povDualSubRemainSec;
 	private float _povSpeechSubRemainSec;
 	private float _povExchangeRemainSec;
@@ -472,39 +475,56 @@ public sealed class BroadcastHudController
 		// 右侧 NPC 圆形头像状态栏 + 三环(血/粮/恐) + 皇冠(KOL)/笑面虎面具(内奸) + 左侧弹出不重复对话气泡
 		_avatarStrip = new NpcAvatarStripController(_root, id => _onSelectNpc?.Invoke(id));
 
-		// ==================== 4. 底部高对比圆角警报字幕条（底边留 >= 72px 避开 YouTube 进度条） ====================
-		var subAnchor = new VBoxContainer
+		// ==================== 4. 底部高对比圆角警报字幕条（显式宽度 + ExpandFill 防塌缩，位于双轨字幕上方且底边 >= 74px 避开 YouTube 进度条） ====================
+		_narrationAnchor = new VBoxContainer
 		{
-			AnchorLeft = 0.22f, AnchorRight = 0.78f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetTop = -132f, OffsetBottom = -74f,
+			Name = "BottomNarrationAnchor",
+			AnchorLeft = 0.5f, AnchorRight = 0.5f, AnchorTop = 1f, AnchorBottom = 1f,
+			OffsetLeft = -460f, OffsetRight = 460f, OffsetTop = -260f, OffsetBottom = -184f,
+			GrowHorizontal = Control.GrowDirection.Both,
+			GrowVertical = Control.GrowDirection.Begin,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_root.AddChild(subAnchor);
+		_root.AddChild(_narrationAnchor);
 
 		_narrationPanel = new PanelContainer
 		{
 			Visible = false,
-			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+			CustomMinimumSize = new Vector2(920f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			GrowHorizontal = Control.GrowDirection.Both,
+			GrowVertical = Control.GrowDirection.Begin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_narrationPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.08f, 0.86f), new Color(1.0f, 0.82f, 0.36f, 0.65f), 10, 16, 7));
-		subAnchor.AddChild(_narrationPanel);
+		_narrationAnchor.AddChild(_narrationPanel);
 
-		var narVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		narVBox.AddThemeConstantOverride("separation", 2);
-		_narrationPanel.AddChild(narVBox);
+		_narrationVBox = new VBoxContainer
+		{
+			CustomMinimumSize = new Vector2(888f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_narrationVBox.AddThemeConstantOverride("separation", 2);
+		_narrationPanel.AddChild(_narrationVBox);
 
 		_lblNarration = MakeOutlinedSubtitleLabel(18, new Color(1.0f, 0.86f, 0.40f), outlineSize: 4);
-		narVBox.AddChild(_lblNarration);
+		_lblNarration.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblNarration.CustomMinimumSize = new Vector2(888f, 0f);
+		_narrationVBox.AddChild(_lblNarration);
 
 		_lblSubtitleMain = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 4);
+		_lblSubtitleMain.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblSubtitleMain.CustomMinimumSize = new Vector2(888f, 0f);
 		_lblSubtitleMain.Visible = false;
-		narVBox.AddChild(_lblSubtitleMain);
+		_narrationVBox.AddChild(_lblSubtitleMain);
 
 		_lblSubtitleSubEn = MakeOutlinedSubtitleLabel(13, new Color(0.90f, 0.93f, 0.98f, 0.92f), outlineSize: 3);
+		_lblSubtitleSubEn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblSubtitleSubEn.CustomMinimumSize = new Vector2(888f, 0f);
 		_lblSubtitleSubEn.Visible = false;
-		narVBox.AddChild(_lblSubtitleSubEn);
+		_narrationVBox.AddChild(_lblSubtitleSubEn);
 
 		// ==================== 5. 左下紧凑投票小徽章 + 高对比互动口令卡（底边上抬 72px 避开 YouTube 左下播放/音量按钮） ====================
 		var leftBottom = new VBoxContainer
@@ -739,13 +759,15 @@ public sealed class BroadcastHudController
 		_lblPovOpeningInherit.Visible = false;
 		openBox.AddChild(_lblPovOpeningInherit);
 
-		// ==================== 10. 主角专属「内心 OS × 开口发言」高对比深底双轨字幕（底边留出 >=72px 安全区避开 YouTube 进度条） ====================
+		// ==================== 10. 主角专属「内心 OS × 开口发言」高对比深底双轨字幕（显式横条宽度 + ExpandFill + 向上增长，底边留 72px 安全区） ====================
 		_povDualSubAnchor = new VBoxContainer
 		{
 			Name = "PovDualSubtitle",
 			Visible = false,
-			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetLeft = 440f, OffsetRight = -408f, OffsetTop = -190f, OffsetBottom = -72f,
+			AnchorLeft = 0.5f, AnchorRight = 0.5f, AnchorTop = 1f, AnchorBottom = 1f,
+			OffsetLeft = -460f, OffsetRight = 460f, OffsetTop = -176f, OffsetBottom = -72f,
+			GrowHorizontal = Control.GrowDirection.Both,
+			GrowVertical = Control.GrowDirection.Begin,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
@@ -753,29 +775,43 @@ public sealed class BroadcastHudController
 
 		_povDualSubPanel = new PanelContainer
 		{
-			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+			CustomMinimumSize = new Vector2(920f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			GrowHorizontal = Control.GrowDirection.Both,
+			GrowVertical = Control.GrowDirection.Begin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_povDualSubPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.08f, 0.88f), new Color(0.45f, 0.72f, 0.96f, 0.58f), 10, 16, 8));
 		_povDualSubAnchor.AddChild(_povDualSubPanel);
 
-		var povSubVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		povSubVBox.AddThemeConstantOverride("separation", 3);
-		_povDualSubPanel.AddChild(povSubVBox);
+		_povSubVBox = new VBoxContainer
+		{
+			CustomMinimumSize = new Vector2(888f, 0f),
+			SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_povSubVBox.AddThemeConstantOverride("separation", 3);
+		_povDualSubPanel.AddChild(_povSubVBox);
 
 		_lblPovDualMono = MakeOutlinedSubtitleLabel(18, new Color(1.0f, 0.88f, 0.50f, 0.98f), outlineSize: 4);
+		_lblPovDualMono.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblPovDualMono.CustomMinimumSize = new Vector2(888f, 0f);
 		_lblPovDualMono.MaxLinesVisible = 2;
 		_lblPovDualMono.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-		povSubVBox.AddChild(_lblPovDualMono);
+		_povSubVBox.AddChild(_lblPovDualMono);
 		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 4);
+		_lblPovDualSpeech.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblPovDualSpeech.CustomMinimumSize = new Vector2(888f, 0f);
 		_lblPovDualSpeech.MaxLinesVisible = 2;
 		_lblPovDualSpeech.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-		povSubVBox.AddChild(_lblPovDualSpeech);
+		_povSubVBox.AddChild(_lblPovDualSpeech);
 		_lblPovDualExchange = MakeOutlinedSubtitleLabel(14, new Color(1.0f, 0.76f, 0.44f, 0.98f), outlineSize: 3);
+		_lblPovDualExchange.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+		_lblPovDualExchange.CustomMinimumSize = new Vector2(888f, 0f);
 		_lblPovDualExchange.Visible = false;
 		_lblPovDualExchange.AutowrapMode = TextServer.AutowrapMode.Off;
 		_lblPovDualExchange.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-		povSubVBox.AddChild(_lblPovDualExchange);
+		_povSubVBox.AddChild(_lblPovDualExchange);
 
 		ApplyResponsiveLayout(1920f);
 	}
@@ -823,16 +859,36 @@ public sealed class BroadcastHudController
 			_lblComplianceClockRef.OffsetLeft = 14f;
 			_lblComplianceClockRef.OffsetRight = 304f;
 
-			// 底部高对比双轨字幕（1280 宽下 X=336..1044，宽 708px，底边上移 72px 避开 YouTube 进度条）
-			_povDualSubAnchor.OffsetLeft = 336f;
-			_povDualSubAnchor.OffsetRight = -236f;
+			// 底部高对比双轨字幕（1280 宽下固定 680px 横条，X=344..1024，避开左侧口令卡 X=320 与右侧头像/气泡区 X=1044，底边距 72px 且向上增长）
+			const float subW720 = 680f;
+			const float subInner720 = subW720 - 32f; // 减去左右各 16px 内边距 = 648px
+			_povDualSubAnchor.AnchorLeft = 0f;
+			_povDualSubAnchor.AnchorRight = 1f;
+			_povDualSubAnchor.OffsetLeft = 344f;
+			_povDualSubAnchor.OffsetRight = -256f;
 			_povDualSubAnchor.OffsetTop = -176f;
 			_povDualSubAnchor.OffsetBottom = -72f;
+			_povDualSubPanel.CustomMinimumSize = new Vector2(subW720, 0f);
+			_povSubVBox.CustomMinimumSize = new Vector2(subInner720, 0f);
 			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 18);
 			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 20);
 			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 14);
-			_lblPovDualMono.CustomMinimumSize = new Vector2(0f, 0f);
-			_lblPovDualSpeech.CustomMinimumSize = new Vector2(0f, 0f);
+			_lblPovDualMono.CustomMinimumSize = new Vector2(subInner720, 0f);
+			_lblPovDualSpeech.CustomMinimumSize = new Vector2(subInner720, 0f);
+			_lblPovDualExchange.CustomMinimumSize = new Vector2(subInner720, 0f);
+
+			// 底部警报/目击字幕与双轨字幕严格上下分层零重叠（X=344..1024，宽 680px，底边距 184px >= 74px，向上增长）
+			_narrationAnchor.AnchorLeft = 0f;
+			_narrationAnchor.AnchorRight = 1f;
+			_narrationAnchor.OffsetLeft = 344f;
+			_narrationAnchor.OffsetRight = -256f;
+			_narrationAnchor.OffsetTop = -260f;
+			_narrationAnchor.OffsetBottom = -184f;
+			_narrationPanel.CustomMinimumSize = new Vector2(subW720, 0f);
+			_narrationVBox.CustomMinimumSize = new Vector2(subInner720, 0f);
+			_lblNarration.CustomMinimumSize = new Vector2(subInner720, 0f);
+			_lblSubtitleMain.CustomMinimumSize = new Vector2(subInner720, 0f);
+			_lblSubtitleSubEn.CustomMinimumSize = new Vector2(subInner720, 0f);
 
 			// 中路横幅与开局定妆卡（X=348..1040，避开左上档案卡与右侧头像列）
 			_onsetCenter.OffsetLeft = 348f;
@@ -882,14 +938,35 @@ public sealed class BroadcastHudController
 			_lblComplianceClockRef.OffsetLeft = 18f;
 			_lblComplianceClockRef.OffsetRight = 400f;
 
-			// 1920 宽下底边同样留出 72px 安全区，X=440..1512
-			_povDualSubAnchor.OffsetLeft = 440f;
-			_povDualSubAnchor.OffsetRight = -408f;
+			// 1920 宽下居中 920px 横条（X=500..1420），底边留出 72px 安全区且向上增长
+			const float subW1080 = 920f;
+			const float subInner1080 = subW1080 - 32f; // 减去左右各 16px 内边距 = 888px
+			_povDualSubAnchor.AnchorLeft = 0.5f;
+			_povDualSubAnchor.AnchorRight = 0.5f;
+			_povDualSubAnchor.OffsetLeft = -460f;
+			_povDualSubAnchor.OffsetRight = 460f;
 			_povDualSubAnchor.OffsetTop = -190f;
 			_povDualSubAnchor.OffsetBottom = -72f;
+			_povDualSubPanel.CustomMinimumSize = new Vector2(subW1080, 0f);
+			_povSubVBox.CustomMinimumSize = new Vector2(subInner1080, 0f);
 			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 18);
 			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 22);
 			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 15);
+			_lblPovDualMono.CustomMinimumSize = new Vector2(subInner1080, 0f);
+			_lblPovDualSpeech.CustomMinimumSize = new Vector2(subInner1080, 0f);
+			_lblPovDualExchange.CustomMinimumSize = new Vector2(subInner1080, 0f);
+
+			_narrationAnchor.AnchorLeft = 0.5f;
+			_narrationAnchor.AnchorRight = 0.5f;
+			_narrationAnchor.OffsetLeft = -460f;
+			_narrationAnchor.OffsetRight = 460f;
+			_narrationAnchor.OffsetTop = -276f;
+			_narrationAnchor.OffsetBottom = -198f;
+			_narrationPanel.CustomMinimumSize = new Vector2(subW1080, 0f);
+			_narrationVBox.CustomMinimumSize = new Vector2(subInner1080, 0f);
+			_lblNarration.CustomMinimumSize = new Vector2(subInner1080, 0f);
+			_lblSubtitleMain.CustomMinimumSize = new Vector2(subInner1080, 0f);
+			_lblSubtitleSubEn.CustomMinimumSize = new Vector2(subInner1080, 0f);
 
 			_onsetCenter.OffsetLeft = 460f;
 			_onsetCenter.OffsetRight = -420f;
