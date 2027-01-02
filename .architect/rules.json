@@ -1,0 +1,84 @@
+{
+  "secret_scan": true,
+  "sha256_locks": [
+    {
+      "path": "Core.LLMBridge/DualTrackLLMClient.cs",
+      "sha256": "8083848201454a632de244f30f3d167da13b4037226ce4b1bb5ff73a59408b33",
+      "start_marker": "public const string StaticSingleStreamingSystemPrompt =",
+      "end_marker": "\\\"partnerNpcId\\\":null}}\";",
+      "normalize_newlines": true,
+      "description": "锁定 StaticSingleStreamingSystemPrompt 声明块（运行期 UTF-8 值 SHA-256 = FCC1EE29B882E8BDC46E458A2A7851482A8CCAA9E0DF772C818294D3506EF699）"
+    }
+  ],
+  "forbidden_paths": [
+    ".env",
+    "live-docker/.env",
+    "*.env",
+    "*.env.local",
+    "secrets.json",
+    "raw_audio/*",
+    "live-docker/data/*",
+    "Engine.Presentation/nuget.config"
+  ],
+  "schema_checks": [
+    {
+      "path": "Core.Simulation/Analytics/RunTelemetryLogger.cs",
+      "required_keywords": [
+        "public const string SummaryCsvFileName = \"runs_summary.csv\";",
+        "RunId",
+        "Timestamp",
+        "ModelName",
+        "ProviderMode",
+        "Population",
+        "Generation",
+        "DisasterTitle",
+        "ComplexityTier",
+        "EndReason",
+        "PreDisasterRealMinutes",
+        "TotalRealMinutes",
+        "TotalAiDecisions",
+        "AvgDecisionsPerAgent",
+        "UsedPreDisasterThoughtBudgetRatio",
+        "AvgTtftSec",
+        "AvgGenSec",
+        "CrisisEvalCalls",
+        "CrisisEvalSkipped",
+        "CircuitBreakCount",
+        "MalformedJsonCount",
+        "CrisisStepsResolved",
+        "CrisisTotalSteps",
+        "HazardIntensityScale",
+        "SupermarketInitDays",
+        "SupermarketRemainingDays",
+        "SupermarketEmptySimHour",
+        "HelipadFinalFuelPct",
+        "HelipadInspected",
+        "HelipadState",
+        "HelipadEvacuatedCount",
+        "SurvivedCount",
+        "SurvivalRatePct",
+        "NewRelicsCount",
+        "CatalogedRelicsTotal",
+        "SaboteurMode",
+        "SaboteurCount",
+        "SabotageExecuted",
+        "AccusationCount",
+        "SaboteursExpelled",
+        "InnocentsExpelled",
+        "LiveMode"
+      ],
+      "forbidden_keywords": [
+        "TODO_DO_NOT_SHIP"
+      ]
+    },
+    {
+      "path": "Core.LLMBridge/DualTrackLLMClient.cs",
+      "required_keywords": [
+        "public const string StaticSingleStreamingSystemPrompt ="
+      ],
+      "forbidden_keywords": [
+        "TODO_DO_NOT_SHIP"
+      ]
+    }
+  ]
+}

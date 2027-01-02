@@ -64,6 +64,9 @@ public sealed class SimulationEngine
     public Narrative.TorchLineageManager Torch { get; } = new();
     public event Action<Narrative.TorchRelayRecord>? OnTorchRelayed;
     public event Action<Narrative.ArcBeat, int>? OnPovArcBeatTriggered;
+    public event Action<Broadcast.RelicAwakeningBanner>? OnRelicAwakened;
+    private readonly Broadcast.RelicAwakeningTracker _relicAwakeningTracker = new();
+    private readonly Live.BroadcastContentGuard _relicGuard = new();
     /// <summary>
     /// 最近一次触发 POV 主角弧光的互动对方 NPC ID（供调度器连携唤醒对手戏，无互动对方时为 -1）
     /// </summary>
@@ -224,6 +227,63 @@ public sealed class SimulationEngine
     public StoryBuildingsState StoryBuildings { get; } = new();
     public event Action<StoryBuildingEvent>? OnStoryBuildingEvent;
     private readonly Dictionary<int, float> _lastLibraryBriefSimHour = new();
+    private readonly Dictionary<int, List<(int NodeId, float TimeSec)>> _vehicleRecentNodes = new();
+    private float _vehicleLoopClockSec;
+    private const float VehicleNodeLoopWindowSec = 24.0f;
+    private const int VehicleNodeLoopMaxEntries = 16;
+
+    /// <summary>
+    /// 清理指定车辆的环路检测滑窗历史（用 Remove 释放字典条目，防止 72h 连续运行产生孤立条目增长）。
+    /// 注：_vehicleRecentNodes 按 vehicleId 建键，由单车生命周期（空车、重登车、销毁、停机坪离车、新局重置）统一收口。
+    /// </summary>
+    private void ClearVehicleNodeLoopHistory(int vehicleId)
+    {
+        _vehicleRecentNodes.Remove(vehicleId);
+    }
+
+    /// <summary>
+    /// 全量清空车辆环路检测滑窗历史与时钟（用于新局重置或回归验收）。
+    /// </summary>
+    public void ResetVehicleNodeLoopHistory()
+    {
+        _vehicleRecentNodes.Clear();
+        _vehicleLoopClockSec = 0f;
+    }
+
+    public Broadcast.BroadcastStatusSnapshot GetBroadcastStatusSnapshot(string disasterTitle = "") =>
+        Broadcast.BroadcastStatusSnapshot.BuildFromEngine(this, disasterTitle);
+
+    /// <summary>
+    /// 物理诚实外源空投补给：仅向超市有限库存增加少量口粮（绝不直接回血，市民仍需步行到场领取）。
+    /// </summary>
+    public void AddSupermarketSupplyAirdrop(float addedDays)
+    {
+        float safeAdd = Math.Clamp(addedDays, 0f, 10f);
+        if (safeAdd <= 0f) return;
+        SupermarketStockDays += safeAdd;
+        if (SupermarketStockDays > 0.05f)
+            SupermarketEmptyAnnounced = false;
+        RecordTimelineStep("外源空投", $"广场空投补给 +{safeAdd:F1} 人日有限口粮（当前库存 {SupermarketStockDays:F1} 天）");
+    }
+
+    /// <summary>
+    /// 物理诚实局部断电触发：复用变电预警塔既有受损断电与可抢修复电规则（不永久锁死，保底环境光仍在）。
+    /// </summary>
+    public bool TriggerLocalizedBlackout(string reason)
+    {
+        if (!StoryBuildings.PowerOnline)
+            return false;
+        StoryBuildings.DamagePowerStation(Layout, 100f, reason, ElapsedSimHours, EmitStoryBuildingEvent);
+        return !StoryBuildings.PowerOnline;
+    }
+
+    /// <summary>
+    /// 只读诊断：查询指定车辆当前环路滑窗条目数与全局字典键数（供确定性内存零残留单测核验）。
+    /// </summary>
+    public int GetVehicleNodeLoopEntryCount(int vehicleId) =>
+        _vehicleRecentNodes.TryGetValue(vehicleId, out var history) ? history.Count : 0;
+
+    public int TotalVehicleNodeLoopKeys => _vehicleRecentNodes.Count;
 
     private void EmitStoryBuildingEvent(StoryBuildingEvent ev)
     {
@@ -618,9 +678,20 @@ public sealed class SimulationEngine
                 Reason = movePlan.Reason ?? string.Empty
             };
         }
+        else if (!string.IsNullOrWhiteSpace(targetIntent)
+                 || (npc.CurrentAction != chosenAction && npc.MovePlan is { Mode: MoveMode.Hold }))
+        {
+            // 若 AI 给出新 targetIntent 或主动切换脱离旧驻守动作且未重传 movePlan，清除旧残留 MovePlan 防止被旧 Hold/旧地标挡死！
+            npc.MovePlan = null;
+        }
 
-        bool changed = npc.CurrentAction != chosenAction;
-        npc.CurrentAction = chosenAction;
+        // 若 AI 明确指定了非 Hold/None 的主动移动目标（如赴工坊/图书馆/药店），不再让旧 FortifyShelter 动作把人锁死在原地
+        bool hasExplicitMove = movePlan != null && movePlan.Mode != MoveMode.None && movePlan.Mode != MoveMode.Hold;
+        ActionType effectiveAction = (chosenAction == ActionType.FortifyShelter && hasExplicitMove)
+            ? ActionType.LiveNormally
+            : chosenAction;
+        bool changed = npc.CurrentAction != effectiveAction;
+        npc.CurrentAction = effectiveAction;
         npc.ActionLockTimer = 999f; // 保持 AI 的决定直到该灵魂下一次独立思考
 
         if (changed || !string.IsNullOrWhiteSpace(targetIntent) || movePlan != null)
@@ -2171,6 +2242,7 @@ public sealed class SimulationEngine
 
     private void StepVehicles(float dtSec)
     {
+        _vehicleLoopClockSec += dtSec;
         for (int e = 0; e < _edgeVehicles.Length; e++)
             _edgeVehicles[e].Clear();
 
@@ -2207,7 +2279,13 @@ public sealed class SimulationEngine
                     v.CurrentSpeedMps = 0f;
                     v.StuckSeconds = 0f;
                     v.IsEvacuating = false;
+                    // 空车/无司机驻泊期间立即释放环路滑窗，保证 72h 长跑无孤立条目
+                    ClearVehicleNodeLoopHistory(v.Id);
                 }
+            }
+            else
+            {
+                ClearVehicleNodeLoopHistory(v.Id);
             }
         }
 
@@ -2415,6 +2493,10 @@ public sealed class SimulationEngine
                             v.PassengerIds.RemoveAt(pi);
                             p.VehicleId = null;
                             p.LastVehicleDisembarkSimHour = ElapsedSimHours;
+                            p.LastDisembarkVehicleId = v.Id;
+                            p.HasLastDisembarkGoal = true;
+                            p.LastDisembarkGoalX = nb.X;
+                            p.LastDisembarkGoalZ = nb.Z;
                             p.X = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 10f;
                             p.Z = nb.Z - 4f - (float)_rng.NextDouble() * 10f;
                             p.TargetX = p.X;
@@ -2470,10 +2552,15 @@ public sealed class SimulationEngine
                     v.X = v.TurnStartX + (tx - v.TurnStartX) * s;
                     v.Z = v.TurnStartZ + (tz - v.TurnStartZ) * s;
 
-                    float hx = v.TurnStartDirX + (tDirX - v.TurnStartDirX) * s;
-                    float hz = v.TurnStartDirZ + (tDirZ - v.TurnStartDirZ) * s;
-                    float hLen = MathF.Sqrt(hx * hx + hz * hz);
-                    if (hLen > 0.001f) { v.HeadingX = hx / hLen; v.HeadingZ = hz / hLen; }
+                    float sAng = MathF.Atan2(v.TurnStartDirZ, v.TurnStartDirX);
+                    float tAng = MathF.Atan2(tDirZ, tDirX);
+                    float deltaAng = tAng - sAng;
+                    while (deltaAng > MathF.PI) deltaAng -= MathF.Tau;
+                    while (deltaAng < -MathF.PI) deltaAng += MathF.Tau;
+                    // 最短弧角速度插值：彻底消除 180° 掉头时线性向量过零点导致的瞬时跳反/打横抖动
+                    float curAng = sAng + deltaAng * s;
+                    v.HeadingX = MathF.Cos(curAng);
+                    v.HeadingZ = MathF.Sin(curAng);
                 }
                 else
                 {
@@ -2487,6 +2574,9 @@ public sealed class SimulationEngine
                 if (_aliveZombieIndices.Count > 0 && maxSpeed >= 3.0f)
                     RamNearbyZombies(v, maxSpeed);
 
+                // 每辆车抵达新路口仅计 1 次环路检测（严禁放进乘客循环里导致多人同乘误判绕圈、半路把伤员独自丢下！）
+                bool vehicleLoopDetected = arrivedNewNode && v.PassengerIds.Count > 0 && RecordAndCheckVehicleNodeLoop(v.Id, arrivedNodeId);
+
                 for (int pi = v.PassengerIds.Count - 1; pi >= 0; pi--)
                 {
                     int pid = v.PassengerIds[pi];
@@ -2495,6 +2585,8 @@ public sealed class SimulationEngine
                     {
                         p.VehicleId = null;
                         v.PassengerIds.RemoveAt(pi);
+                        if (v.PassengerIds.Count == 0)
+                            ClearVehicleNodeLoopHistory(v.Id);
                         continue;
                     }
 
@@ -2516,30 +2608,46 @@ public sealed class SimulationEngine
                         continue;
                     }
 
-                    if (TryResolveAgentDesiredDestination(p, out float ptx, out float ptz, out int? pTargetNpcId, out string pLabel, out _))
+                    if (TryResolveAgentDesiredDestination(p, out float ptx, out float ptz, out int? pTargetNpcId, out string pLabel, out bool pIsNorthEvac))
                     {
                         // 停机坪支路尽头距圆形停机坪中心约 40m（避开 16m 台面穿模），因此停机坪下车半径必须覆盖支路尽头（50m）；
                         // 通用兜底：对郊区地堡/野地坐标等离路较远的目标，一旦车抵达“全路网局部最近路口”（再开只会掉头或越开越远），88m 内立即下车步行！
+                        // （北山撤离目标仍直通 IsSafeZoneExit 公路出口，不提前在城内半路放下）
                         bool isHelipadTarget = pLabel.Contains("停机坪", StringComparison.Ordinal)
                             || ((ptx - Helipad.X) * (ptx - Helipad.X) + (ptz - Helipad.Z) * (ptz - Helipad.Z) <= 18f * 18f);
-                        float arriveRadius = isHelipadTarget ? 50f : (pTargetNpcId.HasValue ? 22f : 28f);
+                        float arriveRadius = isHelipadTarget ? 50f : (pTargetNpcId.HasValue ? 24f : 34f);
                         float pdx = ptx - v.X;
                         float pdz = ptz - v.Z;
                         float pDistSq = pdx * pdx + pdz * pdz;
-                        bool atNearestRoadDropoff = arrivedNewNode
+                        bool atNearestRoadDropoff = !pIsNorthEvac
+                            && arrivedNewNode
                             && pDistSq <= 88f * 88f
                             && IsAtClosestRoadNodeToTarget(arrivedNodeId, ptx, ptz, v.CanUseOffRoad);
-                        if (pDistSq <= arriveRadius * arriveRadius || atNearestRoadDropoff)
+                        if (pDistSq <= arriveRadius * arriveRadius || atNearestRoadDropoff || vehicleLoopDetected)
                         {
-                            DisembarkSinglePassengerAtSidewalk(v, pi, $"驾车抵达{pLabel}附近下车执行操作");
+                            string dropNote = vehicleLoopDetected
+                                ? $"车辆在路口绕行未果，靠边下车步行前往{pLabel}"
+                                : $"驾车抵达{pLabel}附近下车执行操作";
+                            DisembarkSinglePassengerAtSidewalk(v, pi, dropNote, ptx, ptz);
                         }
                     }
+                    else if (vehicleLoopDetected)
+                    {
+                        DisembarkSinglePassengerAtSidewalk(v, pi, "车辆在路口绕行未果，靠边下车步行");
+                    }
+                }
+
+                if (vehicleLoopDetected && v.PassengerIds.Count == 0)
+                {
+                    v.ClearDestination();
+                    ClearVehicleNodeLoopHistory(v.Id);
                 }
 
                 if (v.PassengerIds.Count == 0 && v.HasAssignedDestination)
                 {
                     v.ClearDestination();
                     v.IsEvacuating = cityWideEvac;
+                    ClearVehicleNodeLoopHistory(v.Id);
                 }
                 else if (v.PassengerIds.Count > 0)
                 {
@@ -2565,6 +2673,7 @@ public sealed class SimulationEngine
         if (v.PassengerIds.Count == 0)
         {
             v.ClearDestination();
+            ClearVehicleNodeLoopHistory(v.Id);
             return;
         }
 
@@ -2608,7 +2717,7 @@ public sealed class SimulationEngine
         }
     }
 
-    private void DisembarkSinglePassengerAtSidewalk(VehicleAgent v, int passengerListIdx, string memoryNote)
+    private void DisembarkSinglePassengerAtSidewalk(VehicleAgent v, int passengerListIdx, string memoryNote, float? goalX = null, float? goalZ = null)
     {
         int pid = v.PassengerIds[passengerListIdx];
         v.PassengerIds.RemoveAt(passengerListIdx);
@@ -2617,6 +2726,19 @@ public sealed class SimulationEngine
         var p = Agents[pid];
         p.VehicleId = null;
         p.LastVehicleDisembarkSimHour = ElapsedSimHours;
+        p.LastDisembarkVehicleId = v.Id;
+        if (goalX.HasValue && goalZ.HasValue)
+        {
+            p.HasLastDisembarkGoal = true;
+            p.LastDisembarkGoalX = goalX.Value;
+            p.LastDisembarkGoalZ = goalZ.Value;
+        }
+        else if (TryResolveAgentDesiredDestination(p, out float rx, out float rz, out _, out _, out _))
+        {
+            p.HasLastDisembarkGoal = true;
+            p.LastDisembarkGoalX = rx;
+            p.LastDisembarkGoalZ = rz;
+        }
         p.WalkEdgeId = -1;
         p.WalkProgress = Math.Clamp(v.EdgeProgress, 0.02f, 0.98f);
 
@@ -2626,6 +2748,9 @@ public sealed class SimulationEngine
         p.VelX = 0f;
         p.VelZ = 0f;
         p.PushMemory(ElapsedSimHours, memoryNote, 0.78f);
+        // 车辆清空后同步释放环路检测历史，避免下一次新乘次被旧时间戳误判绕圈
+        if (v.PassengerIds.Count == 0)
+            ClearVehicleNodeLoopHistory(v.Id);
     }
 
     private void DisembarkAllPassengers(VehicleAgent v, string memoryNote)
@@ -2637,12 +2762,20 @@ public sealed class SimulationEngine
             var p = Agents[pid];
             p.VehicleId = null;
             p.LastVehicleDisembarkSimHour = ElapsedSimHours;
+            p.LastDisembarkVehicleId = v.Id;
+            if (TryResolveAgentDesiredDestination(p, out float rx, out float rz, out _, out _, out _))
+            {
+                p.HasLastDisembarkGoal = true;
+                p.LastDisembarkGoalX = rx;
+                p.LastDisembarkGoalZ = rz;
+            }
             p.WalkEdgeId = v.CurrentEdgeId;
             p.WalkProgress = v.EdgeProgress;
             p.PushMemory(ElapsedSimHours, memoryNote, 0.86f);
         }
         v.PassengerIds.Clear();
         v.ClearDestination();
+        ClearVehicleNodeLoopHistory(v.Id);
     }
 
     private void DetonateVehicleByFire(VehicleAgent v, RoadEdge edge)
@@ -2653,6 +2786,7 @@ public sealed class SimulationEngine
         v.CurrentSpeedMps = 0f;
         edge.Blockage = MathF.Min(0.96f, edge.Blockage + 0.22f);
         Roads.TotalAbandonedVehicles++;
+        ClearVehicleNodeLoopHistory(v.Id);
 
         int vCell = Grid.ToCellIndex(v.X, v.Z);
         Grid.FireIntensity[vCell] = MathF.Max(Grid.FireIntensity[vCell], 0.95f);
@@ -2730,6 +2864,43 @@ public sealed class SimulationEngine
     /// 判断指定路口节点是否已是路网中距离目标点 (tx, tz) 的局部最近可达节点
     /// （所有可通行出边终点都比当前节点更远或仅能掉头），用于郊区停机坪/地堡/野地目标到站立刻下车，彻底杜绝车辆绕圈兜风。
     /// </summary>
+    /// <summary>
+    /// 全意图级车辆 24s 节点环路死循环检测：若车辆在 24 秒内第 3 次踏入同一路口节点，立即判定绕圈并令乘客下车步行直达。
+    /// </summary>
+    private bool RecordAndCheckVehicleNodeLoop(int vehicleId, int nodeId)
+    {
+        if (nodeId < 0) return false;
+        if (!_vehicleRecentNodes.TryGetValue(vehicleId, out var history))
+        {
+            history = new List<(int NodeId, float TimeSec)>(VehicleNodeLoopMaxEntries);
+            _vehicleRecentNodes[vehicleId] = history;
+        }
+        float cutoff = _vehicleLoopClockSec - VehicleNodeLoopWindowSec;
+        for (int i = history.Count - 1; i >= 0; i--)
+        {
+            if (history[i].TimeSec < cutoff)
+                history.RemoveAt(i);
+        }
+        history.Add((nodeId, _vehicleLoopClockSec));
+        // 硬上限裁剪：确保单车节点队列永不超过 16 条，防止 72h 连续运行产生异常内存增长
+        if (history.Count > VehicleNodeLoopMaxEntries)
+            history.RemoveRange(0, history.Count - VehicleNodeLoopMaxEntries);
+
+        int hits = 0;
+        for (int i = 0; i < history.Count; i++)
+        {
+            if (history[i].NodeId == nodeId) hits++;
+        }
+        if (hits >= 3)
+        {
+            ClearVehicleNodeLoopHistory(vehicleId);
+            return true;
+        }
+        if (history.Count == 0)
+            ClearVehicleNodeLoopHistory(vehicleId);
+        return false;
+    }
+
     private bool IsAtClosestRoadNodeToTarget(int nodeId, float tx, float tz, bool canUseOffRoad)
     {
         if (nodeId < 0 || nodeId >= Roads.Nodes.Count) return false;
@@ -2753,6 +2924,22 @@ public sealed class SimulationEngine
     {
         var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
         int bestEdge = -1;
+        // 优先走真实 Dijkstra 最短路（米级代价 + 建筑遮挡惩罚），杜绝隔楼误判、贪心绕远或反复掉头
+        if (Roads.TryComputeShortestPathToPoint(
+                currentNode,
+                tx,
+                tz,
+                v.CanUseOffRoad,
+                eid => SampleEdgeFire(eid) * 300f,
+                skipBlockedForVehicle: true,
+                out int spEdge,
+                out _,
+                terminalPenalty: (nx, nz) => ComputeGoalTerminalPenalty(nx, nz, tx, tz)))
+        {
+            if (spEdge >= 0)
+                return spEdge;
+        }
+
         float bestScore = float.MaxValue;
         int fallbackReverse = -1;
 
@@ -2772,9 +2959,9 @@ public sealed class SimulationEngine
 
             if (ce.ToNodeId == prevNode && outs.Count > 1)
             {
-                // 允许掉头但施加适度惩罚：仅当其他出边都背离目标时才平滑调头
+                // 提高反向边惩罚（等效 ~110m），防止车辆在 20m 格网路口反复 180° 掉头绕圈兜风
                 if (fallbackReverse < 0) fallbackReverse = candId;
-                score += 1800f;
+                score += 12000f;
             }
 
             if (score < bestScore)
@@ -2804,7 +2991,8 @@ public sealed class SimulationEngine
         label = string.Empty;
         isNorthCampEvac = false;
 
-        if (npc.IsTrapped || npc.IsShockFrozen || npc.LegacyActionLockTimer > 0f || npc.CurrentAction == ActionType.FortifyShelter)
+        bool hasExplicitMove = npc.MovePlan is { Mode: not MoveMode.None and not MoveMode.Hold };
+        if (npc.IsTrapped || npc.IsShockFrozen || npc.LegacyActionLockTimer > 0f || (npc.CurrentAction == ActionType.FortifyShelter && !hasExplicitMove))
             return false;
 
         if (npc.MovePlan is { } plan)
@@ -3013,9 +3201,15 @@ public sealed class SimulationEngine
             if (npc.VehicleId == null
                 && !npc.IsTrapped
                 && !npc.IsShockFrozen
-                && (ElapsedSimHours - npc.LastVehicleDisembarkSimHour) >= 0.12f
+                && (ElapsedSimHours - npc.LastVehicleDisembarkSimHour) >= 0.35f
                 && TryResolveAgentDesiredDestination(npc, out float destX, out float destZ, out int? destNpcId, out string destLabel, out bool isNorthEvac))
             {
+                // 若刚才已驾车抵达最近路口并下车步行前往同一目标（误差 <= 35m），在 2.0h 内严禁反复重登车，必须踏实走完最后一段路！
+                bool sameAsDisembarkGoal = npc.HasLastDisembarkGoal
+                    && (ElapsedSimHours - npc.LastVehicleDisembarkSimHour) < 2.0f
+                    && ((destX - npc.LastDisembarkGoalX) * (destX - npc.LastDisembarkGoalX)
+                        + (destZ - npc.LastDisembarkGoalZ) * (destZ - npc.LastDisembarkGoalZ)) <= 35f * 35f;
+
                 if (npc.InSafeZone && !isNorthEvac && destZ > Layout.SafeZoneZ + 16f)
                     wantsLeaveSafeZone = true;
 
@@ -3026,7 +3220,7 @@ public sealed class SimulationEngine
                     || ((destX - Helipad.X) * (destX - Helipad.X) + (destZ - Helipad.Z) * (destZ - Helipad.Z) <= 18f * 18f);
                 float minBoardDist = isHelipadDest ? 56f : 40f;
 
-                if (wantsLeaveSafeZone && gDistSq >= minBoardDist * minBoardDist)
+                if (!sameAsDisembarkGoal && wantsLeaveSafeZone && gDistSq >= minBoardDist * minBoardDist)
                 {
                     float gLen = MathF.Sqrt(gDistSq);
                     float dirGoalX = gdx / gLen;
@@ -3047,6 +3241,8 @@ public sealed class SimulationEngine
                     {
                         var v = Vehicles[vIdx];
                         if (v.IsAbandoned || v.IsDestroyed || v.OutOfFuel || v.Fuel <= 5f || v.PassengerIds.Count >= v.Capacity) continue;
+                        // 禁止刚下某辆车 0.65h 内又钻回同一辆车（杜绝路边绕圈重复上下车）
+                        if (v.Id == npc.LastDisembarkVehicleId && (ElapsedSimHours - npc.LastVehicleDisembarkSimHour) < 0.65f) continue;
                         float d2 = (v.X - npc.X) * (v.X - npc.X) + (v.Z - npc.Z) * (v.Z - npc.Z);
                         if (d2 >= approachRadiusSq) continue;
 
@@ -3105,6 +3301,9 @@ public sealed class SimulationEngine
                     if (bestVehicle != null && bestVehicle.RemainingSeats > 0)
                     {
                         bool becameDriver = bestVehicle.PassengerIds.Count == 0;
+                        // 成为新司机（重新启用空车）前强制清零滑窗，杜绝跨乘次残留时间戳立刻二次误触发熔断
+                        if (becameDriver)
+                            ClearVehicleNodeLoopHistory(bestVehicle.Id);
                         if (bestVehicle.TryBoardPassenger(npc.Id))
                         {
                             npc.VehicleId = bestVehicle.Id;
@@ -3141,13 +3340,14 @@ public sealed class SimulationEngine
 
             if (npc.VehicleId == null)
             {
+                bool hasExplicitWalkPlan = npc.MovePlan is { Mode: not MoveMode.None and not MoveMode.Hold };
                 float speedMps = npc.CurrentAction switch
                 {
                     ActionType.FleeDanger     => 4.55f,
                     ActionType.Evacuate       => 2.85f,
                     ActionType.HoardSupplies  => 2.15f,
                     ActionType.LootSupplies   => 2.35f,
-                    ActionType.FortifyShelter => 0.0f,
+                    ActionType.FortifyShelter => hasExplicitWalkPlan ? 1.55f : 0.0f,
                     _                         => 1.45f
                 };
                 speedMps *= npc.MoveSpeedMultiplier;
@@ -3186,6 +3386,10 @@ public sealed class SimulationEngine
                 float wArriveRadius = wGoalNpcId.HasValue
                     ? 10f
                     : (wGoalLabel.Contains("停机坪", StringComparison.Ordinal) ? 10f : 12f);
+                bool isHealthyBuildingDetour = hasWalkGoal
+                    && npc.WalkEdgeId >= 0
+                    && (npc.VelX * npc.VelX + npc.VelZ * npc.VelZ) >= 0.64f
+                    && Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, wGoalX, wGoalZ, padding: 0.65f);
                 var (forceWatchdogDirect, wdSteerX, wdSteerZ, forceWatchdogPushOut) = Liveliness.UpdateWalkingProgress(
                     npc,
                     hasWalkGoal,
@@ -3196,7 +3400,8 @@ public sealed class SimulationEngine
                     wArriveRadius,
                     dtSec,
                     ElapsedSimHours,
-                    _rng);
+                    _rng,
+                    isHealthyBuildingDetour);
 
                 if (forceWatchdogPushOut)
                 {
@@ -3209,7 +3414,7 @@ public sealed class SimulationEngine
                     desiredVx = 0f;
                     desiredVz = 0f;
                 }
-                else if ((npc.CurrentAction == ActionType.FortifyShelter || holdByPlan) && !immediateDanger)
+                else if (((npc.CurrentAction == ActionType.FortifyShelter && !hasExplicitWalkPlan) || holdByPlan) && !immediateDanger)
                 {
                     // 原地加固掩体或 AI 自主决定原地驻守，安静停留不抽动（近身遇险立刻避险）
                     desiredVx = 0f;
@@ -3237,9 +3442,10 @@ public sealed class SimulationEngine
                     }
                 }
                 else if (!kaijuClose && (TryComputeDirectAutonomousMove(npc, speedMps, immediateDanger, out float autoVx, out float autoVz)
+                         || (hasWalkGoal && !immediateDanger && TryComputeGoalDirectWalk(npc, wGoalX, wGoalZ, wGoalNpcId, wGoalLabel, speedMps, out autoVx, out autoVz))
                          || (forceWatchdogDirect && hasWalkGoal && TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out autoVx, out autoVz))))
                 {
-                    // AI 自主选择抄近道（shortcut_offroad）或抵达自由坐标/目标人物 28m 内精准走位（或 L1 看门狗切向脱困直步）！
+                    // 有明确目标时：抄近道、36m 内无遮挡直抵、或 L1 看门狗绕角直步，径直前往绝不绕路耽误时间！
                     desiredVx = autoVx;
                     desiredVz = autoVz;
                     npc.WalkEdgeId = -1;
@@ -3310,52 +3516,79 @@ public sealed class SimulationEngine
                 }
                 else
                 {
-                    // 默认秩序模式：严格沿真实道路右侧人行道行进；刚从危险跨路脱险时优先吸附至附近无火道路
+                    // 有明确目标时严格走最短路直抵（不随机抓反方向边、到最近路口不乱踢向旁路、也不抓回旧边死锁）；无明确目标时保留悠闲漫步巡游演出
+                    bool walkedDirectlyFromClosestNode = false;
                     if (npc.WalkEdgeId < 0 || npc.WalkEdgeId >= Roads.Edges.Count)
                     {
-                        npc.WalkEdgeId = FindSafeNearestWalkEdge(npc.X, npc.Z);
-                        npc.WalkProgress = 0.25f;
-                    }
-
-                    var wEdge = Roads.Edges[npc.WalkEdgeId];
-                    float edgeLen = MathF.Max(1f, wEdge.LengthMeters);
-                    npc.WalkProgress += (speedMps * dtSec) / edgeLen;
-
-                    if (npc.WalkProgress >= 1f)
-                    {
-                        int arrived = wEdge.ToNodeId;
-                        var nb = Roads.Nodes[arrived];
-
-                        if (nb.IsSafeZoneExit && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger) && !HasActiveMoveOutOfSpot(npc))
+                        if (hasWalkGoal)
                         {
-                            // 抵达北山营地：分配个人散开落脚点避免扎堆撞击
-                            npc.TargetX = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 26f;
-                            npc.TargetZ = nb.Z - 6f - (float)_rng.NextDouble() * 18f;
-                            npc.InSafeZone = true;
+                            bool preferSafeStart = npc.MovePlan is { Style: RouteStyle.DetourSafe }
+                                || npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger;
+                            var (startEdge, startProg) = FindBestStartWalkEdgeTowardGoal(npc.X, npc.Z, wGoalX, wGoalZ, preferSafeStart);
+                            npc.WalkEdgeId = startEdge;
+                            npc.WalkProgress = startProg;
+                            if (startEdge < 0 && TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out desiredVx, out desiredVz))
+                                walkedDirectlyFromClosestNode = true;
                         }
                         else
                         {
-                            int nextEdge = SelectNextWalkEdge(npc, arrived, wEdge.FromNodeId);
-                            if (nextEdge < 0 && nb.OutgoingEdgeIds.Count > 0)
-                            {
-                                // 断头路/单出边兜底允许调头，绝不永久卡死在 0.98f！
-                                nextEdge = nb.OutgoingEdgeIds[0];
-                            }
+                            npc.WalkEdgeId = FindSafeNearestWalkEdge(npc.X, npc.Z);
+                            npc.WalkProgress = 0.25f;
+                        }
+                    }
 
-                            if (nextEdge >= 0)
+                    if (!walkedDirectlyFromClosestNode && npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
+                    {
+                        var wEdge = Roads.Edges[npc.WalkEdgeId];
+                        float edgeLen = MathF.Max(1f, wEdge.LengthMeters);
+                        npc.WalkProgress += (speedMps * dtSec) / edgeLen;
+
+                        if (npc.WalkProgress >= 1f)
+                        {
+                            int arrived = wEdge.ToNodeId;
+                            var nb = Roads.Nodes[arrived];
+
+                            if (nb.IsSafeZoneExit && (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger) && !HasActiveMoveOutOfSpot(npc))
                             {
-                                npc.WalkPrevNodeId = arrived;
-                                npc.WalkEdgeId = nextEdge;
-                                npc.WalkProgress = 0.02f;
+                                // 抵达北山营地：分配个人散开落脚点避免扎堆撞击
+                                npc.TargetX = nb.X + (float)(_rng.NextDouble() * 2 - 1) * 26f;
+                                npc.TargetZ = nb.Z - 6f - (float)_rng.NextDouble() * 18f;
+                                npc.InSafeZone = true;
                             }
                             else
                             {
-                                npc.WalkEdgeId = -1;
+                                int nextEdge = SelectNextWalkEdge(npc, arrived, wEdge.FromNodeId);
+                                if (nextEdge < 0 && hasWalkGoal)
+                                {
+                                    // 已抵达距明确目标最近的路网节点：绝不再随便拐向 OutgoingEdgeIds[0] 绕远，立即直切奔赴目标！
+                                    npc.WalkEdgeId = -1;
+                                    if (TryComputeWatchdogDirectStep(npc, wGoalX, wGoalZ, speedMps, out desiredVx, out desiredVz))
+                                        walkedDirectlyFromClosestNode = true;
+                                }
+                                else
+                                {
+                                    if (nextEdge < 0 && nb.OutgoingEdgeIds.Count > 0)
+                                    {
+                                        // 无明确目标的巡游模式：断头路/单出边兜底允许调头继续演出
+                                        nextEdge = nb.OutgoingEdgeIds[0];
+                                    }
+
+                                    if (nextEdge >= 0)
+                                    {
+                                        npc.WalkPrevNodeId = arrived;
+                                        npc.WalkEdgeId = nextEdge;
+                                        npc.WalkProgress = 0.02f;
+                                    }
+                                    else
+                                    {
+                                        npc.WalkEdgeId = -1;
+                                    }
+                                }
                             }
                         }
                     }
 
-                    if (npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
+                    if (!walkedDirectlyFromClosestNode && npc.WalkEdgeId >= 0 && npc.WalkEdgeId < Roads.Edges.Count)
                     {
                         var (targetX, targetZ, _, _) = Roads.SampleSidewalkPose(npc.WalkEdgeId, npc.WalkProgress, npc.WalkLateralOffset);
                         float dx = targetX - npc.X;
@@ -3551,7 +3784,12 @@ public sealed class SimulationEngine
         if (string.IsNullOrEmpty(goalLabel)) return false;
         bool isBuildingLandmark = goalLabel.Contains("超市", StringComparison.Ordinal)
             || goalLabel.Contains("医院", StringComparison.Ordinal)
-            || goalLabel.Contains("资料馆", StringComparison.Ordinal);
+            || goalLabel.Contains("资料馆", StringComparison.Ordinal)
+            || goalLabel.Contains("药店", StringComparison.Ordinal)
+            || goalLabel.Contains("工坊", StringComparison.Ordinal)
+            || goalLabel.Contains("雷达", StringComparison.Ordinal)
+            || goalLabel.Contains("变电", StringComparison.Ordinal)
+            || goalLabel.Contains("广场", StringComparison.Ordinal);
         if (!isBuildingLandmark) return false;
 
         float dx = goalX - npc.X;
@@ -3654,6 +3892,177 @@ public sealed class SimulationEngine
         return true;
     }
 
+    // 有明确目标时：65m 内若直线无建筑、无深水、非绕险高危区，直接平滑走过去不绕多余街角或卡死在路网边缘
+    private bool TryComputeGoalDirectWalk(
+        NPCAgent npc,
+        float tx,
+        float tz,
+        int? targetNpcId,
+        string goalLabel,
+        float speedMps,
+        out float vx,
+        out float vz)
+    {
+        vx = 0f;
+        vz = 0f;
+        float dx = tx - npc.X;
+        float dz = tz - npc.Z;
+        float dist = MathF.Sqrt(dx * dx + dz * dz);
+        if (dist > 65f) return false;
+
+        float stopDist = targetNpcId.HasValue
+            ? 6.0f
+            : (goalLabel.Contains("停机坪", StringComparison.Ordinal) ? 6.0f : 2.5f);
+        if (dist <= stopDist)
+            return true;
+
+        bool blocked = Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, tx, tz, padding: 1.25f);
+        float dirX = dx / dist;
+        float dirZ = dz / dist;
+
+        if (blocked)
+        {
+            // 近距（<= 30m）擦到建筑侧角时：择优挑选“无遮挡且探测点离目标最近”的绕角切向平滑绕过墙角，
+            // 严禁盲目丢回北侧远路或按固定数组顺序把人绕去背面！
+            if (dist > 30f)
+                return false;
+
+            float probeLen = MathF.Min(11f, dist);
+            float[] detourAngles = { 0.65f, -0.65f, 1.05f, -1.05f, 1.48f, -1.48f };
+            bool detourSafeChk = npc.MovePlan is { Style: RouteStyle.DetourSafe };
+            float bestScore = float.MaxValue;
+            float bestDx = 0f, bestDz = 0f;
+            for (int i = 0; i < detourAngles.Length; i++)
+            {
+                float c = MathF.Cos(detourAngles[i]);
+                float s = MathF.Sin(detourAngles[i]);
+                float cx = dirX * c - dirZ * s;
+                float cz = dirX * s + dirZ * c;
+                float px = npc.X + cx * probeLen;
+                float pz = npc.Z + cz * probeLen;
+                if (Layout.IsInsideAnyBuilding(px, pz, padding: 1.35f)
+                    || Layout.IsSegmentBlockedByBuilding(npc.X, npc.Z, px, pz, padding: 0.9f)
+                    || Layout.IsInDeepWater(px, pz))
+                    continue;
+                if (detourSafeChk && Grid.SampleHazardAt(px, pz) > 0.22f)
+                    continue;
+
+                float remDx = tx - px;
+                float remDz = tz - pz;
+                float remDist = MathF.Sqrt(remDx * remDx + remDz * remDz);
+                // 优先选择绕角后能直视目标门前（无二次遮挡）的方向
+                float sightPen = Layout.IsSegmentBlockedByBuilding(px, pz, tx, tz, padding: 0.9f) ? 14f : 0f;
+                float score = remDist + sightPen;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestDx = cx;
+                    bestDz = cz;
+                }
+            }
+            if (bestScore >= float.MaxValue * 0.5f)
+                return false;
+            dirX = bestDx;
+            dirZ = bestDz;
+        }
+        else
+        {
+            bool detourSafe = npc.MovePlan is { Style: RouteStyle.DetourSafe };
+            int samples = dist > 32f ? 5 : 3;
+            for (int i = 1; i <= samples; i++)
+            {
+                float t = i / (float)(samples + 1);
+                float sx = npc.X + dx * t;
+                float sz = npc.Z + dz * t;
+                if (Layout.IsInDeepWater(sx, sz))
+                    return false;
+                if (detourSafe && Grid.SampleHazardAt(sx, sz) > 0.22f)
+                    return false;
+            }
+        }
+
+        float arriveSpd = dist < 4.5f ? MathF.Min(speedMps, MathF.Max(0.8f, dist * 0.85f)) : speedMps;
+        vx = dirX * arriveSpd;
+        vz = dirZ * arriveSpd;
+        return true;
+    }
+
+    /// <summary>
+    /// 若路网节点到目标门前的直线被建筑实体阻挡，附加 +95m 遮挡绕楼代价，强制 Dijkstra 绕至无遮挡的正门路口再切入，彻底杜绝撞背墙倒退。
+    /// </summary>
+    private float ComputeGoalTerminalPenalty(float nodeX, float nodeZ, float targetX, float targetZ) =>
+        Layout.IsSegmentBlockedByBuilding(nodeX, nodeZ, targetX, targetZ, padding: 0.65f) ? 95f : 0f;
+
+    /// <summary>
+    /// 为有明确目标的步行市民从最近路段的双向有向边中直接挑选总路程（剩余边长 + Dijkstra 最短路）更短的那一条，
+    /// 彻底杜绝双向边中点相等导致的 50% 概率反方向出发。
+    /// </summary>
+    private (int EdgeId, float Progress) FindBestStartWalkEdgeTowardGoal(float x, float z, float tx, float tz, bool avoidHazard)
+    {
+        var (fwdId, revId, fwdT) = Roads.FindNearestRoadEdgePair(
+            x,
+            z,
+            allowOffRoad: true,
+            isEdgeAllowed: avoidHazard ? eid => SampleEdgeFire(eid) <= 0.22f : null);
+        if (fwdId < 0)
+            return (FindSafeNearestWalkEdge(x, z), 0.25f);
+        if (revId < 0)
+            return (fwdId, Math.Clamp(fwdT, 0.02f, 0.98f));
+
+        Func<int, float>? extraCost = avoidHazard ? eid => SampleEdgeFire(eid) * 260f : null;
+        Func<float, float, float> termPen = (nx, nz) => ComputeGoalTerminalPenalty(nx, nz, tx, tz);
+        var fe = Roads.Edges[fwdId];
+        var re = Roads.Edges[revId];
+        float fwdRem = (1f - fwdT) * fe.LengthMeters;
+        float revT = 1f - fwdT;
+        float revRem = (1f - revT) * re.LengthMeters;
+
+        bool okFwd = Roads.TryComputeShortestPathToPoint(fe.ToNodeId, tx, tz, true, extraCost, false, out int fwdNext, out float fwdTail, termPen);
+        bool okRev = Roads.TryComputeShortestPathToPoint(re.ToNodeId, tx, tz, true, extraCost, false, out int revNext, out float revTail, termPen);
+        float fwdTotal = okFwd ? fwdRem + fwdTail : float.PositiveInfinity;
+        float revTotal = okRev ? revRem + revTail : float.PositiveInfinity;
+
+        bool pickRev = revTotal < fwdTotal;
+        int chosenId = pickRev ? revId : fwdId;
+        float chosenProg = Math.Clamp(pickRev ? revT : fwdT, 0.02f, 0.98f);
+        float chosenRem = pickRev ? revRem : fwdRem;
+        int chosenNext = pickRev ? revNext : fwdNext;
+
+        // 防止死锁在路网边缘：若市民已在距目标最近的可达路口附近（rem <= 12m 且该路口无更近出边），返回 -1 直接走过去，绝不抓回旧边 prog=0.98！
+        if (chosenNext < 0 && chosenRem <= 12.0f)
+            return (-1, 0f);
+
+        return (chosenId, chosenProg);
+    }
+
+    /// <summary>
+    /// 换新目标时检查当前正在行走的边是否背离最短路：若原地掉头到反向边明显更短，立刻原地反转方向，绝不背着目标走完整条街。
+    /// </summary>
+    private void RedirectWalkEdgeTowardGoal(NPCAgent npc, float tx, float tz, bool avoidHazard)
+    {
+        if (npc.WalkEdgeId < 0 || npc.WalkEdgeId >= Roads.Edges.Count) return;
+        var cur = Roads.Edges[npc.WalkEdgeId];
+        int rev = FindReverseEdge(cur.FromNodeId, cur.ToNodeId);
+        if (rev < 0) return;
+
+        Func<int, float>? extraCost = avoidHazard ? eid => SampleEdgeFire(eid) * 260f : null;
+        Func<float, float, float> termPen = (nx, nz) => ComputeGoalTerminalPenalty(nx, nz, tx, tz);
+        float p = Math.Clamp(npc.WalkProgress, 0f, 1f);
+        float fwdRem = (1f - p) * cur.LengthMeters;
+        float revRem = p * Roads.Edges[rev].LengthMeters;
+
+        bool okFwd = Roads.TryComputeShortestPathToPoint(cur.ToNodeId, tx, tz, true, extraCost, false, out _, out float fwdTail, termPen);
+        bool okRev = Roads.TryComputeShortestPathToPoint(cur.FromNodeId, tx, tz, true, extraCost, false, out _, out float revTail, termPen);
+        float fwdTotal = okFwd ? fwdRem + fwdTail : float.PositiveInfinity;
+        float revTotal = okRev ? revRem + revTail : float.PositiveInfinity;
+
+        if (revTotal + 2.0f < fwdTotal)
+        {
+            npc.WalkEdgeId = rev;
+            npc.WalkProgress = 1f - p;
+        }
+    }
+
     private int FindSafeNearestWalkEdge(float x, float z)
     {
         int bestSafe = -1;
@@ -3684,23 +4093,24 @@ public sealed class SimulationEngine
             bool preferSafe = plan.Style == RouteStyle.DetourSafe;
             if (plan.Mode == MoveMode.GotoNpc && plan.TargetNpcId is int tid && tid >= 0 && tid < Agents.Count && Agents[tid].IsAlive)
             {
-                int e = PickEdgeTowardPoint(currentNode, prevNode, Agents[tid].X, Agents[tid].Z, avoidHazard: preferSafe);
-                if (e >= 0) return e;
+                return PickEdgeTowardPoint(currentNode, prevNode, Agents[tid].X, Agents[tid].Z, avoidHazard: preferSafe);
             }
             else if (plan.Mode == MoveMode.GotoPoint && plan.TargetX.HasValue && plan.TargetZ.HasValue)
             {
-                int e = PickEdgeTowardPoint(currentNode, prevNode, plan.TargetX.Value, plan.TargetZ.Value, avoidHazard: preferSafe);
-                if (e >= 0) return e;
+                return PickEdgeTowardPoint(currentNode, prevNode, plan.TargetX.Value, plan.TargetZ.Value, avoidHazard: preferSafe);
             }
             else if (plan.Mode == MoveMode.GotoLandmark && TryResolveLandmarkPoint(plan.Landmark, out float lx, out float lz))
             {
+                if (plan.Landmark.Equals("supermarket", StringComparison.OrdinalIgnoreCase) && HasAbundantFood(npc))
+                    return Roads.PickCruiseNextEdge(currentNode, prevNode, allowOffRoad: false, _rng);
                 if (plan.Landmark.Equals("north_camp", StringComparison.OrdinalIgnoreCase))
                 {
                     int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
                     if (evacE >= 0) return evacE;
                 }
-                int e = PickEdgeTowardPoint(currentNode, prevNode, lx, lz, avoidHazard: preferSafe);
-                if (e >= 0) return e;
+                // 统一使用门前人行道分散停靠坐标，彻底消除“寻路去建筑中心、停靠判定在门前环”的来回打架！
+                var (entryTx, entryTz) = ComputeDispersedLandmarkPoint(npc.Id, lx, lz, plan.Landmark);
+                return PickEdgeTowardPoint(currentNode, prevNode, entryTx, entryTz, avoidHazard: preferSafe);
             }
             else if (plan.Mode == MoveMode.Evade)
             {
@@ -3708,8 +4118,7 @@ public sealed class SimulationEngine
                 var (safeX, safeZ) = FindSafestEscapeTarget(npc.X, npc.Z);
                 int e = PickEdgeTowardPoint(currentNode, prevNode, safeX, safeZ, avoidHazard: true);
                 if (e >= 0) return e;
-                int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
-                if (evacE >= 0) return evacE;
+                return Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
             }
         }
 
@@ -3728,8 +4137,7 @@ public sealed class SimulationEngine
             }
             if (cnt > 0)
             {
-                int crowdEdge = PickEdgeTowardPoint(currentNode, prevNode, sumX / cnt, sumZ / cnt);
-                if (crowdEdge >= 0) return crowdEdge;
+                return PickEdgeTowardPoint(currentNode, prevNode, sumX / cnt, sumZ / cnt);
             }
         }
         else if (npc.AiTargetIntent == "follow_kol" && npc.FollowingKolId is int fKid && fKid >= 0 && fKid < Agents.Count && Agents[fKid].IsAlive)
@@ -3741,57 +4149,42 @@ public sealed class SimulationEngine
                 int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
                 if (evacEdge >= 0) return evacEdge;
             }
-            int kolEdge = PickEdgeTowardPoint(currentNode, prevNode, leader.X, leader.Z);
-            if (kolEdge >= 0) return kolEdge;
+            return PickEdgeTowardPoint(currentNode, prevNode, leader.X, leader.Z);
         }
-        else if (npc.AiTargetIntent == "library")
+        else if (TryResolveAgentDesiredDestination(npc, out float resolvedTx, out float resolvedTz, out _, out _, out bool resolvedNorth))
         {
-            int libEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.LibraryPoint.X, Layout.LibraryPoint.Z);
-            if (libEdge >= 0) return libEdge;
-        }
-        else if (npc.AiTargetIntent == "hospital")
-        {
-            int hospEdge = PickEdgeTowardPoint(currentNode, prevNode, Layout.HospitalPoint.X, Layout.HospitalPoint.Z);
-            if (hospEdge >= 0) return hospEdge;
-        }
-
-        if (npc.AiTargetIntent == "north_camp")
-        {
-            int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
-            if (evacEdge >= 0) return evacEdge;
-        }
-        else if (npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb" && TryResolveLandmarkPoint(npc.AiTargetIntent, out float exX, out float exZ))
-        {
-            int exitEdge = PickEdgeTowardPoint(currentNode, prevNode, exX, exZ, avoidHazard: true);
-            if (exitEdge >= 0) return exitEdge;
-        }
-        else if (npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger)
-        {
-            // 未锁定北山时：智能评估全城五方位灾情与已建完好掩体，优先朝真正无灾方向突围或就近入洞！
-            var (safeX, safeZ) = FindSafestEscapeTarget(npc.X, npc.Z);
-            if (safeZ <= Layout.SafeZoneZ + 12f)
+            // 单一真实来源：全部 8 大地标及别名统一走 Dijkstra 最短路导航，返回 -1 表示当前路口已最优最近
+            if (resolvedNorth)
             {
-                int evacEdge = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
-                if (evacEdge >= 0) return evacEdge;
+                int evacE = Roads.GetEvacuationNextEdge(currentNode, allowOffRoad: true);
+                if (evacE >= 0) return evacE;
             }
-            int dynEdge = PickEdgeTowardPoint(currentNode, prevNode, safeX, safeZ, avoidHazard: true);
-            if (dynEdge >= 0) return dynEdge;
+            bool avoidHaz = npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger
+                || npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb";
+            return PickEdgeTowardPoint(currentNode, prevNode, resolvedTx, resolvedTz, avoidHazard: avoidHaz);
         }
 
-        if ((npc.CurrentAction is ActionType.HoardSupplies or ActionType.LootSupplies || npc.AiTargetIntent == "supermarket")
-            && !HasAbundantFood(npc))
-        {
-            var (entryX, entryZ, _, _) = Layout.ComputeBuildingSidewalkEntry(Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, minClearance: 4.2f);
-            int supEdge = PickEdgeTowardPoint(currentNode, prevNode, entryX, entryZ);
-            if (supEdge >= 0) return supEdge;
-        }
-
-        // 日常生活 / 社区互助：沿城市街道人行道自然漫步巡游
+        // 无明确目标的日常漫步巡游：保留禁止立即掉头与随机悠闲转圈演出
         return Roads.PickCruiseNextEdge(currentNode, prevNode, allowOffRoad: false, _rng);
     }
 
     private int PickEdgeTowardPoint(int currentNode, int prevNode, float tx, float tz, bool avoidHazard = false)
     {
+        // 有明确目标时一律使用真实 Dijkstra 最短路（含建筑遮挡绕楼惩罚，不死禁 prevNode 回头，避免被逼兜大圈来回走）
+        if (Roads.TryComputeShortestPathToPoint(
+                currentNode,
+                tx,
+                tz,
+                allowOffRoad: true,
+                avoidHazard ? eid => SampleEdgeFire(eid) * 260f : null,
+                skipBlockedForVehicle: false,
+                out int spEdge,
+                out _,
+                terminalPenalty: (nx, nz) => ComputeGoalTerminalPenalty(nx, nz, tx, tz)))
+        {
+            return spEdge;
+        }
+
         var outs = Roads.Nodes[currentNode].OutgoingEdgeIds;
         int bestEdge = -1;
         float bestScore = float.MaxValue;
@@ -3803,7 +4196,6 @@ public sealed class SimulationEngine
             float dx = nb.X - tx;
             float dz = nb.Z - tz;
             float d2 = dx * dx + dz * dz;
-            // 安全绕行模式：对有火焰/高危路段施加高昂代价惩罚，自动切向安全支路
             float hazardPenalty = avoidHazard ? SampleEdgeFire(e.Id) * 28000f : 0f;
             float score = d2 + hazardPenalty;
             if (score < bestScore) { bestScore = score; bestEdge = e.Id; }
@@ -4515,11 +4907,13 @@ public sealed class SimulationEngine
                     ? "（弃城离队引发关注）"
                     : string.Empty;
 
-                // 若乘车抵达停机坪，先下车脱离载具
+                // 若乘车抵达停机坪，先下车脱离载具并同步清理空车环路滑窗
                 if (a.VehicleId is int vid && vid >= 0 && vid < Vehicles.Count)
                 {
                     Vehicles[vid].PassengerIds.Remove(a.Id);
                     a.VehicleId = null;
+                    if (Vehicles[vid].PassengerIds.Count == 0)
+                        ClearVehicleNodeLoopHistory(vid);
                 }
                 a.IsBoardedEvacAircraft = true;
                 a.ShelteredInId = null;
@@ -5583,6 +5977,15 @@ public sealed class SimulationEngine
         {
             (npc.TargetX, npc.TargetZ) = ComputeDispersedLandmarkPoint(npc.Id, Layout.SupermarketPoint.X, Layout.SupermarketPoint.Z, "supermarket");
         }
+
+        // 只要存在明确目标（8 大地标 / 寻人 / 坐标 / 撤离），立刻检测当前边是否背离最短路，背离则原地掉头径直前往
+        if (TryResolveAgentDesiredDestination(npc, out float gTx, out float gTz, out _, out _, out _))
+        {
+            bool avoidHaz = npc.MovePlan is { Style: RouteStyle.DetourSafe }
+                || npc.CurrentAction is ActionType.Evacuate or ActionType.FleeDanger
+                || npc.AiTargetIntent is "south_gate" or "east_suburb" or "west_suburb";
+            RedirectWalkEdgeTowardGoal(npc, gTx, gTz, avoidHaz);
+        }
     }
 
     private int FindReverseEdge(int fromNode, int toNode)
@@ -5767,6 +6170,7 @@ public sealed class SimulationEngine
     public void LoadWorldRelicsFromBank()
     {
         ActiveWorldRelics.Clear();
+        _relicAwakeningTracker.Reset();
         if (RelicBank == null) return;
         var worldRelics = RelicBank.PrepareWorldRelicsForNewGeneration();
         ActiveWorldRelics.AddRange(worldRelics);
@@ -6064,6 +6468,11 @@ public sealed class SimulationEngine
                             "craft_idea",
                             $"🏺 跨世考古：{npc.Occupation}{npc.Name} 发现第{relic.OriginGeneration}世 {relic.AuthorName} 留下的【{relic.GetCarrierLabel()}】({relic.Integrity * 100f:F0}%)！",
                             npc.Id, relic.X, relic.Z);
+                        if (_relicAwakeningTracker.TryCreateBanner(relic, npc, _relicGuard, out var awakenBanner))
+                        {
+                            TelemetryLogger?.LogRelicAwakened(ElapsedSimHours, RemainingCountdownHours, awakenBanner);
+                            OnRelicAwakened?.Invoke(awakenBanner);
+                        }
                     }
                 }
                 else

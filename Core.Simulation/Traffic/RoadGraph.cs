@@ -280,6 +280,133 @@ public sealed class RoadGraph
     }
 
     /// <summary>
+    /// 在指定坐标附近投影查找最近的一条无向路段对应的全部有向边（1~2 条），
+    /// 消除双向边中点距离完全相等时仅命中索引较小边（50% 概率反向出发）的问题。
+    /// </summary>
+    public (int ForwardEdgeId, int ReverseEdgeId, float ProgressOnForward) FindNearestRoadEdgePair(
+        float x,
+        float z,
+        bool allowOffRoad = true,
+        Func<int, bool>? isEdgeAllowed = null)
+    {
+        int bestEdge = -1;
+        float bestT = 0.5f;
+        float bestD2 = float.MaxValue;
+
+        for (int i = 0; i < Edges.Count; i++)
+        {
+            var e = Edges[i];
+            if (!allowOffRoad && e.IsOffRoadOnly) continue;
+            if (isEdgeAllowed != null && !isEdgeAllowed(i)) continue;
+            var na = Nodes[e.FromNodeId];
+            var nb = Nodes[e.ToNodeId];
+            float abx = nb.X - na.X;
+            float abz = nb.Z - na.Z;
+            float abLenSq = abx * abx + abz * abz;
+            float t = abLenSq > 0.001f ? Math.Clamp(((x - na.X) * abx + (z - na.Z) * abz) / abLenSq, 0f, 1f) : 0f;
+            float cx = na.X + abx * t;
+            float cz = na.Z + abz * t;
+            float d2 = (x - cx) * (x - cx) + (z - cz) * (z - cz);
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                bestEdge = i;
+                bestT = t;
+            }
+        }
+
+        if (bestEdge < 0) return (-1, -1, 0f);
+        var fe = Edges[bestEdge];
+        int revEdge = -1;
+        var outs = Nodes[fe.ToNodeId].OutgoingEdgeIds;
+        for (int i = 0; i < outs.Count; i++)
+        {
+            int cand = outs[i];
+            if (Edges[cand].ToNodeId == fe.FromNodeId && (isEdgeAllowed == null || isEdgeAllowed(cand)))
+            {
+                revEdge = cand;
+                break;
+            }
+        }
+        return (bestEdge, revEdge, bestT);
+    }
+
+    /// <summary>
+    /// 基于正向 Dijkstra 计算从指定路口出发前往目标坐标 (targetX, targetZ) 的真实最短路径第一跳与总估算路程。
+    /// 将“节点→目标点”的直线剩余距离纳入终局评估，天然兼容建筑门前环/野地/人物等非节点目标；
+    /// 若 startNodeId 本身已是最优最近节点，则 nextEdgeId 返回 -1。
+    /// </summary>
+    public bool TryComputeShortestPathToPoint(
+        int startNodeId,
+        float targetX,
+        float targetZ,
+        bool allowOffRoad,
+        Func<int, float>? extraEdgeCost,
+        bool skipBlockedForVehicle,
+        out int nextEdgeId,
+        out float bestTotalCost,
+        Func<float, float, float>? terminalPenalty = null)
+    {
+        nextEdgeId = -1;
+        bestTotalCost = float.PositiveInfinity;
+        int n = Nodes.Count;
+        if (startNodeId < 0 || startNodeId >= n) return false;
+
+        float[] dist = new float[n];
+        int[] firstEdge = new int[n];
+        Array.Fill(dist, float.PositiveInfinity);
+        Array.Fill(firstEdge, -1);
+
+        dist[startNodeId] = 0f;
+        var pq = new PriorityQueue<int, float>(n);
+        pq.Enqueue(startNodeId, 0f);
+
+        while (pq.Count > 0)
+        {
+            pq.TryDequeue(out int cur, out float curDist);
+            if (curDist > dist[cur]) continue;
+
+            var outs = Nodes[cur].OutgoingEdgeIds;
+            for (int i = 0; i < outs.Count; i++)
+            {
+                int eid = outs[i];
+                var e = Edges[eid];
+                if (!allowOffRoad && e.IsOffRoadOnly) continue;
+                if (e.Integrity <= 0.05f) continue;
+                if (skipBlockedForVehicle && e.Blockage >= 0.90f) continue;
+
+                float edgeCost = e.LengthMeters + (extraEdgeCost != null ? extraEdgeCost(eid) : 0f);
+                float cand = curDist + MathF.Max(0.1f, edgeCost);
+                int nextNode = e.ToNodeId;
+                if (cand < dist[nextNode])
+                {
+                    dist[nextNode] = cand;
+                    firstEdge[nextNode] = cur == startNodeId ? eid : firstEdge[cur];
+                    pq.Enqueue(nextNode, cand);
+                }
+            }
+        }
+
+        // 以“路网累计代价 + 节点至目标的欧氏剩余距离 + 建筑遮挡绕楼惩罚”为总代价，杜绝隔着背墙误判为已最近
+        for (int i = 0; i < n; i++)
+        {
+            if (float.IsPositiveInfinity(dist[i])) continue;
+            var node = Nodes[i];
+            float dx = node.X - targetX;
+            float dz = node.Z - targetZ;
+            float termPen = terminalPenalty != null ? terminalPenalty(node.X, node.Z) : 0f;
+            float total = dist[i] + MathF.Sqrt(dx * dx + dz * dz) + termPen;
+            if (total < bestTotalCost)
+            {
+                bestTotalCost = total;
+                nextEdgeId = i == startNodeId ? -1 : firstEdge[i];
+            }
+        }
+
+        return !float.IsPositiveInfinity(bestTotalCost);
+    }
+
+    /// <summary>
     /// 反向多源 Dijkstra：以所有北山安全出口为汇点，综合距离、路面完好度与当前拥堵度计算撤离最短路
     /// </summary>
     public void RebuildEvacuationRouting()

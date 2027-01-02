@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     network_mode: host                  # 零改代码直通 127.0.0.1:18765 互动网关
     shm_size: '1gb'
+    cpus: ${LIVE_CPUS:-3.0}
+    mem_limit: ${LIVE_MEM_LIMIT:-5g}
     env_file:
       - .env
     volumes:

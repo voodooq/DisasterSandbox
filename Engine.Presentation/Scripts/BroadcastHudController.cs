@@ -52,6 +52,12 @@ public sealed class BroadcastHudController
 	private readonly Label _lblTorchRelayBio;
 	private float _torchRelayRemainSec;
 	private const float TorchRelayBannerDurationSec = 3.5f;
+	private readonly CenterContainer _relicAwakenCenter;
+	private readonly PanelContainer _relicAwakenPanel;
+	private readonly Label _lblRelicAwakenTitle;
+	private readonly Label _lblRelicAwakenSub;
+	private float _relicAwakenRemainSec;
+	private float _relicAwakenTotalSec = 5.0f;
 	private readonly PanelContainer _povOpeningPanel;
 	private readonly Label _lblPovOpeningTitle;
 	private readonly Label _lblPovOpeningSub;
@@ -80,7 +86,13 @@ public sealed class BroadcastHudController
 	private readonly Control _leftTopAnchorRef;
 	private readonly Control _leftBottomRef;
 
-	// 顶部居中赛事记分牌（真实 6 格圆角 UI 发光进度灯 + 总体完成百分比！）
+	// 顶部居中极简胶囊战况顶条（BroadcastStatusStrip，高度 <= 40px，与三段 BGM 氛围同步）
+	private readonly CenterContainer _topStatusStrip;
+	private readonly PanelContainer _scorePanel;
+	private readonly StyleBoxFlat _scorePanelStyle;
+	private readonly bool _statusStripEnabled;
+	private int _lastSolvedSteps = -1;
+	private float _cluePulseRemainSec;
 	private readonly Label _lblDisaster;
 	private readonly Label _lblCountdown;
 	private readonly Label _lblAlive;
@@ -91,6 +103,9 @@ public sealed class BroadcastHudController
 	private readonly StyleBoxFlat _cluePipOffStyle;
 	private readonly Label _lblHelipad;
 	private readonly ProgressBar _pkTugBar;
+	private readonly StyleBoxFlat _moodFillCalm;
+	private readonly StyleBoxFlat _moodFillTension;
+	private readonly StyleBoxFlat _moodFillClimax;
 
 	// 左中 Killfeed（上限 2 条，4.5s 淡出）
 	private readonly KillfeedSlot[] _killfeed = new KillfeedSlot[2];
@@ -175,43 +190,53 @@ public sealed class BroadcastHudController
 		};
 		parentCanvas.AddChild(_root);
 
-		// ==================== 1. 顶部居中极简赛事记分牌 + 细 PK 拔河预留条 ====================
-		var topCenter = new CenterContainer
+		// ==================== 1. 顶部居中极简胶囊战况顶条（高度 <= 40px，支持 BROADCAST_HUD_ENABLED=0 隐藏） ====================
+		string? envHud = System.Environment.GetEnvironmentVariable("BROADCAST_HUD_ENABLED");
+		_statusStripEnabled = string.IsNullOrWhiteSpace(envHud)
+			|| envHud.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
+
+		_topStatusStrip = new CenterContainer
 		{
 			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
-			OffsetTop = 10f, OffsetBottom = 78f,
+			OffsetTop = 8f, OffsetBottom = 48f,
+			Visible = _statusStripEnabled,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_root.AddChild(topCenter);
+		_root.AddChild(_topStatusStrip);
 
-		var scorePanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		scorePanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.78f), new Color(0.32f, 0.56f, 0.84f, 0.45f), 12, 16, 7));
-		topCenter.AddChild(scorePanel);
+		_scorePanelStyle = MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.80f), new Color(0.27f, 0.78f, 0.91f, 0.55f), 14, 14, 4);
+		_scorePanel = new PanelContainer
+		{
+			CustomMinimumSize = new Vector2(0f, 32f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_scorePanel.AddThemeStyleboxOverride("panel", _scorePanelStyle);
+		_topStatusStrip.AddChild(_scorePanel);
 
 		var scoreVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		scoreVBox.AddThemeConstantOverride("separation", 5);
-		scorePanel.AddChild(scoreVBox);
+		scoreVBox.AddThemeConstantOverride("separation", 3);
+		_scorePanel.AddChild(scoreVBox);
 
 		var scoreRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		scoreRow.AddThemeConstantOverride("separation", 12);
+		scoreRow.AddThemeConstantOverride("separation", 10);
 		scoreVBox.AddChild(scoreRow);
 		_scoreRow = scoreRow;
 
-		_lblDisaster = MakeHudLabel("灾难推演中", 14, new Color(0.95f, 0.97f, 1.0f));
+		_lblDisaster = MakeHudLabel("第1代 · 灾难推演", 13, new Color(0.95f, 0.97f, 1.0f));
 		_lblDisaster.ClipText = false;
 		scoreRow.AddChild(_lblDisaster);
 
-		_lblCountdown = MakeHudLabel("T-28.0h", 17, new Color(1.0f, 0.82f, 0.34f));
+		_lblCountdown = MakeHudLabel("T-28:00", 14, new Color(1.0f, 0.82f, 0.34f));
 		scoreRow.AddChild(_lblCountdown);
 
-		_lblAlive = MakeHudLabel("存活 24/24", 13, new Color(0.56f, 0.96f, 0.78f));
+		_lblAlive = MakeHudLabel("存活 24/24", 12, new Color(0.56f, 0.96f, 0.78f));
 		scoreRow.AddChild(_lblAlive);
 
 		var clueRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
 		clueRow.AddThemeConstantOverride("separation", 4);
 		scoreRow.AddChild(clueRow);
 
-		_lblClueLabel = MakeHudLabel("线索 0/3", 13, new Color(0.56f, 0.88f, 1.0f));
+		_lblClueLabel = MakeHudLabel("解谜 0/3", 12, new Color(0.56f, 0.88f, 1.0f));
 		clueRow.AddChild(_lblClueLabel);
 
 		_cluePipOnStyle = MakeSolidBar(new Color(0.22f, 0.90f, 0.68f, 0.96f), 3);
@@ -227,7 +252,7 @@ public sealed class BroadcastHudController
 		{
 			var pip = new Panel
 			{
-				CustomMinimumSize = new Vector2(14f, 9f),
+				CustomMinimumSize = new Vector2(11f, 8f),
 				SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
 				MouseFilter = Control.MouseFilterEnum.Ignore
 			};
@@ -236,19 +261,24 @@ public sealed class BroadcastHudController
 			_cluePips[i] = pip;
 		}
 
-		_lblHelipad = MakeHudLabel("机坪 0/8 · 35%", 13, new Color(1.0f, 0.74f, 0.42f));
+		_lblHelipad = MakeHudLabel("撤离 0/8", 12, new Color(1.0f, 0.74f, 0.42f));
+		_lblHelipad.Visible = false;
 		scoreRow.AddChild(_lblHelipad);
 
-		// 6px 红蓝 PK 拔河进度条（P3 观众助力直连，当前反映破局进度 vs 暗流威胁）
+		_moodFillCalm = MakeSolidBar(new Color(0.27f, 0.78f, 0.91f, 0.92f), 2);
+		_moodFillTension = MakeSolidBar(new Color(0.96f, 0.65f, 0.14f, 0.94f), 2);
+		_moodFillClimax = MakeSolidBar(new Color(0.94f, 0.32f, 0.32f, 0.96f), 2);
+
+		// 3px 氛围/PK 细进度条（Calm 蓝青 / Tension 琥珀 / Climax 赤红）
 		_pkTugBar = new ProgressBar
 		{
 			MinValue = 0, MaxValue = 100, Value = 50,
 			ShowPercentage = false,
-			CustomMinimumSize = new Vector2(460f, 6f),
+			CustomMinimumSize = new Vector2(360f, 3f),
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_pkTugBar.AddThemeStyleboxOverride("background", MakeSolidBar(new Color(0.84f, 0.22f, 0.26f, 0.82f), 3));
-		_pkTugBar.AddThemeStyleboxOverride("fill", MakeSolidBar(new Color(0.18f, 0.68f, 1.0f, 0.92f), 3));
+		_pkTugBar.AddThemeStyleboxOverride("background", MakeSolidBar(new Color(0.18f, 0.24f, 0.34f, 0.70f), 2));
+		_pkTugBar.AddThemeStyleboxOverride("fill", _moodFillCalm);
 		scoreVBox.AddChild(_pkTugBar);
 
 		// ==================== 2. 左中电竞级 Killfeed（上限 2 条，4.5s 自动淡出，长句自动换行完整显示不截断） ====================
@@ -633,6 +663,36 @@ public sealed class BroadcastHudController
 		_lblTorchRelayBio.Visible = false;
 		relayBox.AddChild(_lblTorchRelayBio);
 
+		// ==================== 8.5 跨代遗物唤醒 5s 特写浮窗卡片（纯 2D Control，位于传火带下方，720p/1080p 严格零重叠） ====================
+		var relicCenter = new CenterContainer
+		{
+			Name = "RelicAwakeningBanner",
+			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
+			OffsetTop = 260f, OffsetBottom = 342f,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_relicAwakenCenter = relicCenter;
+		parentCanvas.AddChild(relicCenter);
+
+		_relicAwakenPanel = new PanelContainer
+		{
+			Visible = false,
+			CustomMinimumSize = new Vector2(540f, 0f),
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_relicAwakenPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.04f, 0.12f, 0.18f, 0.88f), new Color(0.38f, 0.90f, 0.82f, 0.94f), 12, 24, 9));
+		relicCenter.AddChild(_relicAwakenPanel);
+
+		var relicBox = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+		relicBox.AddThemeConstantOverride("separation", 3);
+		_relicAwakenPanel.AddChild(relicBox);
+
+		_lblRelicAwakenTitle = MakeOutlinedSubtitleLabel(17, new Color(0.56f, 0.98f, 0.88f), outlineSize: 3);
+		relicBox.AddChild(_lblRelicAwakenTitle);
+		_lblRelicAwakenSub = MakeOutlinedSubtitleLabel(12, new Color(0.92f, 0.96f, 1.0f), outlineSize: 2);
+		_lblRelicAwakenSub.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+		relicBox.AddChild(_lblRelicAwakenSub);
+
 		// ==================== 9. 开局 4.5s 主角定妆卡（中下部，避开顶栏/地标/水印） ====================
 		var openingCenter = new CenterContainer
 		{
@@ -752,6 +812,11 @@ public sealed class BroadcastHudController
 			_relayCenter.OffsetRight = -240f;
 			_relayCenter.OffsetTop = 160f;
 			_relayCenter.OffsetBottom = 248f;
+			_relicAwakenCenter.OffsetLeft = 348f;
+			_relicAwakenCenter.OffsetRight = -240f;
+			_relicAwakenCenter.OffsetTop = 256f;
+			_relicAwakenCenter.OffsetBottom = 340f;
+			_relicAwakenPanel.CustomMinimumSize = new Vector2(460f, 0f);
 			_openingCenter.OffsetLeft = 348f;
 			_openingCenter.OffsetRight = -240f;
 			_torchRelayPanel.CustomMinimumSize = new Vector2(460f, 0f);
@@ -804,6 +869,11 @@ public sealed class BroadcastHudController
 			_relayCenter.OffsetRight = -420f;
 			_relayCenter.OffsetTop = 166f;
 			_relayCenter.OffsetBottom = 252f;
+			_relicAwakenCenter.OffsetLeft = 460f;
+			_relicAwakenCenter.OffsetRight = -420f;
+			_relicAwakenCenter.OffsetTop = 262f;
+			_relicAwakenCenter.OffsetBottom = 348f;
+			_relicAwakenPanel.CustomMinimumSize = new Vector2(540f, 0f);
 			_openingCenter.OffsetLeft = 460f;
 			_openingCenter.OffsetRight = -420f;
 			_torchRelayPanel.CustomMinimumSize = new Vector2(560f, 0f);
@@ -941,6 +1011,20 @@ public sealed class BroadcastHudController
 		_torchRelayPanel.Visible = true;
 	}
 
+	/// <summary>
+	/// 展示 5 秒「第 N 代遗物已唤醒」浮窗卡片（调用前应经 BroadcastContentGuard 清洗）。
+	/// </summary>
+	public void ShowRelicAwakeningBanner(RelicAwakeningBanner banner)
+	{
+		if (banner == null) return;
+		_relicAwakenTotalSec = MathF.Max(1.5f, banner.DisplayDurationSec);
+		_relicAwakenRemainSec = _relicAwakenTotalSec;
+		_lblRelicAwakenTitle.Text = CleanUnsupportedGlyphs($"第{banner.SourceGeneration}代遗物已唤醒 · [{banner.CarrierLabel}]");
+		_lblRelicAwakenSub.Text = CleanUnsupportedGlyphs($"发现者：{banner.DiscovererName} ｜ 「{banner.SummaryText}」");
+		_relicAwakenPanel.Modulate = new Color(1f, 1f, 1f, 0.2f);
+		_relicAwakenPanel.Visible = true;
+	}
+
 	public void ShowOnsetBanner(Core.Simulation.Disasters.DisasterOnsetPlan plan)
 	{
 		ShowStoryAlertBanner(plan.TitleText, plan.SubtitleText, isPositive: plan.IsMitigated, durationSec: 3.2f);
@@ -1015,6 +1099,8 @@ public sealed class BroadcastHudController
 		_witnessSubtitleRemainSec = 0f;
 		_torchRelayRemainSec = 0f;
 		_torchRelayPanel.Visible = false;
+		_relicAwakenRemainSec = 0f;
+		_relicAwakenPanel.Visible = false;
 		_torchCardPanel.Visible = false;
 		_arcToastRemainSec = 0f;
 		_arcToastPanel.Visible = false;
@@ -1025,6 +1111,8 @@ public sealed class BroadcastHudController
 		_povExchangeRemainSec = 0f;
 		_povShowingLlmSubtitle = false;
 		_povLastStatusLine = string.Empty;
+		_lastSolvedSteps = -1;
+		_cluePulseRemainSec = 0f;
 		_lblPovDualExchange.Text = string.Empty;
 		_lblPovDualExchange.Visible = false;
 		_povDualSubAnchor.Visible = false;
@@ -1228,6 +1316,20 @@ public sealed class BroadcastHudController
 			_torchRelayPanel.Visible = false;
 		}
 
+		if (_relicAwakenRemainSec > 0f)
+		{
+			_relicAwakenRemainSec = MathF.Max(0f, _relicAwakenRemainSec - d);
+			float elapsed = _relicAwakenTotalSec - _relicAwakenRemainSec;
+			float fadeIn = Mathf.Clamp(elapsed / 0.25f, 0f, 1f);
+			float fadeOut = _relicAwakenRemainSec < 0.70f ? Mathf.Clamp(_relicAwakenRemainSec / 0.70f, 0f, 1f) : 1f;
+			_relicAwakenPanel.Modulate = new Color(1f, 1f, 1f, MathF.Min(fadeIn, fadeOut));
+			_relicAwakenPanel.Visible = _relicAwakenRemainSec > 0.01f;
+		}
+		else if (_relicAwakenPanel.Visible)
+		{
+			_relicAwakenPanel.Visible = false;
+		}
+
 		if (_arcToastRemainSec > 0f)
 		{
 			_arcToastRemainSec = MathF.Max(0f, _arcToastRemainSec - d);
@@ -1345,7 +1447,7 @@ public sealed class BroadcastHudController
 		_activeNarrationEn = parts.Length > 1 ? parts[1] : string.Empty;
 	}
 
-	public void Tick(float dtSec, BroadcastHudSnapshot snapshot, DirectorShotCommand? shot, float shotProgress, string focusTitle, string focusMeta, SubtitleEntry? subtitle, float manualYieldRemainSec = 0f, Core.Simulation.Live.LivePkHudSnapshot? liveSnap = null)
+	public void Tick(float dtSec, BroadcastHudSnapshot snapshot, DirectorShotCommand? shot, float shotProgress, string focusTitle, string focusMeta, SubtitleEntry? subtitle, float manualYieldRemainSec = 0f, Core.Simulation.Live.LivePkHudSnapshot? liveSnap = null, BroadcastStatusSnapshot? statusSnapshot = null)
 	{
 		float vpW = _root.GetViewportRect().Size.X;
 		if (vpW > 100f) ApplyResponsiveLayout(vpW);
@@ -1358,33 +1460,91 @@ public sealed class BroadcastHudController
 			_flipPageIndex++;
 		}
 
-		// 2. 顶部记分牌 + PK 拔河进度条
-		_lblDisaster.Text = snapshot.DisasterTitle;
-		_lblCountdown.Text = snapshot.CountdownLabel;
-		_lblCountdown.AddThemeColorOverride("font_color", snapshot.IsPostDisaster ? new Color(1.0f, 0.42f, 0.36f) : new Color(1.0f, 0.82f, 0.34f));
-		_lblAlive.Text = $"存活 {snapshot.AliveCount}/{snapshot.TotalCount}";
-		_lblClueLabel.Text = $"线索 {snapshot.SolvedSteps}/{snapshot.TotalSteps} · {snapshot.OverallCrisisProgressPct:F0}%";
-		int visibleTotal = Math.Clamp(snapshot.TotalSteps, 1, _cluePips.Length);
+		// 2. 顶部极简胶囊战况顶条（BroadcastStatusStrip，高度 <= 40px，5 项高信号信息 + 1.5s 解谜脉冲 + 三段氛围色）
+		_topStatusStrip.Visible = _statusStripEnabled;
+		int solvedNow = statusSnapshot?.CrisisStepsResolved ?? snapshot.SolvedSteps;
+		int totalStepsNow = statusSnapshot?.CrisisTotalSteps ?? snapshot.TotalSteps;
+		if (_lastSolvedSteps >= 0 && solvedNow > _lastSolvedSteps)
+			_cluePulseRemainSec = 1.5f;
+		_lastSolvedSteps = solvedNow;
+		if (_cluePulseRemainSec > 0f)
+			_cluePulseRemainSec = MathF.Max(0f, _cluePulseRemainSec - MathF.Max(0f, dtSec));
+
+		var mood = statusSnapshot?.MoodStage
+			?? (snapshot.IsPostDisaster ? BroadcastMoodStage.Climax : BroadcastMoodStage.Calm);
+		Color moodColor = mood switch
+		{
+			BroadcastMoodStage.Climax => new Color(0.94f, 0.32f, 0.32f, 0.96f),
+			BroadcastMoodStage.Tension => new Color(0.96f, 0.65f, 0.14f, 0.94f),
+			_ => new Color(0.27f, 0.78f, 0.91f, 0.90f)
+		};
+
+		if (statusSnapshot != null)
+		{
+			_lblDisaster.Text = $"第{statusSnapshot.Generation}代 · {statusSnapshot.DisasterTitle} [{statusSnapshot.ComplexityTier}]";
+			_lblCountdown.Text = statusSnapshot.TimeStatusText;
+			_lblAlive.Text = $"存活 {statusSnapshot.AliveCount}/{statusSnapshot.TotalPopulation}";
+			_lblClueLabel.Text = $"解谜 {solvedNow}/{totalStepsNow}";
+			_lblHelipad.Visible = statusSnapshot.IsEvacuationPhase;
+			if (statusSnapshot.IsEvacuationPhase)
+				_lblHelipad.Text = $"撤离 {statusSnapshot.HelipadEvacuatedCount}/{statusSnapshot.HelipadCapacity}";
+		}
+		else
+		{
+			_lblDisaster.Text = snapshot.DisasterTitle;
+			_lblCountdown.Text = snapshot.CountdownLabel;
+			_lblAlive.Text = $"存活 {snapshot.AliveCount}/{snapshot.TotalCount}";
+			_lblClueLabel.Text = $"解谜 {solvedNow}/{totalStepsNow}";
+			_lblHelipad.Visible = true;
+			_lblHelipad.Text = $"机坪 {snapshot.HelipadBoarded}/{snapshot.HelipadCapacity} · {snapshot.HelipadTag}";
+		}
+
+		_lblCountdown.AddThemeColorOverride("font_color", mood == BroadcastMoodStage.Climax
+			? new Color(1.0f, 0.42f, 0.36f)
+			: (mood == BroadcastMoodStage.Tension ? new Color(1.0f, 0.78f, 0.30f) : new Color(0.70f, 0.92f, 1.0f)));
+
+		if (_cluePulseRemainSec > 0f)
+		{
+			float p = _cluePulseRemainSec / 1.5f;
+			_scorePanelStyle.BorderColor = moodColor.Lerp(new Color(0.32f, 1.0f, 0.72f, 1.0f), p);
+			_lblClueLabel.AddThemeColorOverride("font_color", new Color(0.36f, 1.0f, 0.74f));
+			float s = 1.0f + 0.04f * MathF.Sin(p * MathF.PI);
+			_scorePanel.PivotOffset = _scorePanel.Size * 0.5f;
+			_scorePanel.Scale = new Vector2(s, s);
+		}
+		else
+		{
+			_scorePanelStyle.BorderColor = moodColor * new Color(1f, 1f, 1f, 0.65f);
+			_lblClueLabel.AddThemeColorOverride("font_color", new Color(0.56f, 0.88f, 1.0f));
+			_scorePanel.Scale = Vector2.One;
+		}
+
+		int visibleTotal = Math.Clamp(totalStepsNow, 1, _cluePips.Length);
 		for (int i = 0; i < _cluePips.Length; i++)
 		{
 			_cluePips[i].Visible = i < visibleTotal;
 			if (i < visibleTotal)
 			{
-				var style = i < snapshot.SolvedSteps
+				var style = i < solvedNow
 					? _cluePipOnStyle
-					: (i == snapshot.SolvedSteps && snapshot.ActiveStepProgressPct > 0 ? _cluePipActiveStyle : _cluePipOffStyle);
+					: (i == solvedNow && snapshot.ActiveStepProgressPct > 0 ? _cluePipActiveStyle : _cluePipOffStyle);
 				_cluePips[i].AddThemeStyleboxOverride("panel", style);
 			}
 		}
-		_lblHelipad.Text = $"机坪 {snapshot.HelipadBoarded}/{snapshot.HelipadCapacity} · {snapshot.HelipadTag}";
 
+		_pkTugBar.AddThemeStyleboxOverride("fill", mood switch
+		{
+			BroadcastMoodStage.Climax => _moodFillClimax,
+			BroadcastMoodStage.Tension => _moodFillTension,
+			_ => _moodFillCalm
+		});
 		if (liveSnap != null && (liveSnap.TugBlueVotes + liveSnap.TugRedVotes) > 0)
 		{
 			_pkTugBar.Value = Math.Clamp(liveSnap.TugBlueRatio * 100f, 5f, 95f);
 		}
 		else
 		{
-			float solveRatio = snapshot.TotalSteps > 0 ? (float)snapshot.SolvedSteps / snapshot.TotalSteps : 0f;
+			float solveRatio = totalStepsNow > 0 ? (float)solvedNow / totalStepsNow : 0f;
 			float aliveRatio = snapshot.TotalCount > 0 ? (float)snapshot.AliveCount / snapshot.TotalCount : 1f;
 			_pkTugBar.Value = Math.Clamp(30f + solveRatio * 45f + aliveRatio * 20f, 10f, 92f);
 		}

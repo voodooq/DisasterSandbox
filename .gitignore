@@ -14,6 +14,7 @@ TestResults/
 *.tmp
 *.log
 *.nupkg
+__pycache__/
 
 # ================================
 # Godot 4 引擎缓存与导入文件
@@ -144,6 +145,12 @@ Engine.Presentation/Assets/Models/**/*.webp
 !Engine.Presentation/Assets/Models/Roads/sign-highway-detailed.glb
 !Engine.Presentation/Assets/Models/Roads/road-sign-warning.glb
 !Engine.Presentation/Assets/Models/Roads/construction-cone.glb
+
+# ================================
+# dev-architect-kit 临时交接包（仅忽略 inbox/outbox，保留 guardrails.md 与 rules.json 入库）
+# ================================
+.architect/inbox/
+.architect/outbox/
 
 # 白名单：7 个核心 Quaternius CC0 怪兽入侵资产（Big/ 与 Flying/，仅 ~5.8 MB，避免误入闲置模型或 Blob/ 矮胖版）
 !Engine.Presentation/Assets/Models/Kaiju/Atlas_Monsters.png

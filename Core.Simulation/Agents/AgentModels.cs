@@ -466,9 +466,16 @@ public sealed class NPCAgent
     public float WalkProgress { get; set; }
     public float WalkLateralOffset { get; set; }
     /// <summary>
-    /// 上次从车辆下车的模拟时刻（用于短暂冷却，避免抵达目的地刚下车操作又立刻被路过车辆重新吸上车）
+    /// 上次从车辆下车的模拟时刻（用于冷却，避免抵达目的地刚下车操作又立刻被路过车辆重新吸上车）
     /// </summary>
     public float LastVehicleDisembarkSimHour { get; set; } = -99f;
+    /// <summary>
+    /// 上次下车时的车辆 ID 与当时正在前往的目标坐标（用于严禁下车步行后又为同一目标钻回原车打转）
+    /// </summary>
+    public int LastDisembarkVehicleId { get; set; } = -1;
+    public bool HasLastDisembarkGoal { get; set; }
+    public float LastDisembarkGoalX { get; set; }
+    public float LastDisembarkGoalZ { get; set; }
     /// <summary>
     /// 上次在超市领取有限库存口粮的模拟时刻（防同帧刷空货架）
     /// </summary>

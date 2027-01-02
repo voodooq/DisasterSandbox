@@ -53,6 +53,9 @@ public sealed class AutoDirector
     private readonly Dictionary<int, float> _npcLastFocusedSec = new();
     private readonly Dictionary<string, (ViewerCameraVoteTopic Topic, float TimeSec)> _viewerVotes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, int> _narrativeFocusWeights = new();
+    private readonly DirectorFocusScheduler _focusScheduler = new();
+
+    public DirectorFocusScheduler FocusScheduler => _focusScheduler;
 
     private float _clockSec;
     private float _manualYieldUntilSec = -99f;
@@ -87,6 +90,7 @@ public sealed class AutoDirector
         _npcLastFocusedSec.Clear();
         _viewerVotes.Clear();
         _narrativeFocusWeights.Clear();
+        _focusScheduler.Reset();
         _clockSec = 0f;
         _manualYieldUntilSec = -99f;
         _lastOverviewSec = -20f;
@@ -113,6 +117,7 @@ public sealed class AutoDirector
     public void NotifyManualPanStarted()
     {
         _manualYieldUntilSec = _clockSec + ManualYieldDurationSec;
+        _focusScheduler.NotifyManualPanStarted();
     }
 
     /// <summary>
@@ -121,6 +126,7 @@ public sealed class AutoDirector
     public void ResumeImmediately()
     {
         _manualYieldUntilSec = -99f;
+        _focusScheduler.ResumeImmediately();
         _shotElapsedSec = MathF.Max(_shotElapsedSec, _shotPlannedHoldSec);
     }
 
@@ -151,7 +157,9 @@ public sealed class AutoDirector
     {
         if (IsYieldedToManual) return false;
         bool isCataclysm = evt.Tier == BroadcastEventTier.S_Cataclysm;
-        if (!isCataclysm && evt.Tier != BroadcastEventTier.A_Drama) return false;
+        bool isSaboteurP0 = IsSaboteurExposureCategory(evt.CategoryKey);
+        bool isFinalStepP0 = IsCrisisFinalStepCategory(evt.CategoryKey);
+        if (!isCataclysm && evt.Tier != BroadcastEventTier.A_Drama && !isSaboteurP0 && !isFinalStepP0) return false;
 
         bool isKaijuEvent = evt.CategoryKey.StartsWith("kaiju_", StringComparison.OrdinalIgnoreCase);
         var cmd = isKaijuEvent
@@ -191,7 +199,99 @@ public sealed class AutoDirector
                     EndZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
                     EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
 
-        ApplyShot(cmd);
+        // AutoDirector 2.0：灾变爆发/怪兽/内奸曝光/终局最后一步升级 P0_Emergency；通过四级调度器防抽搐保护
+        bool isPovEvt = evt.CategoryKey.StartsWith("pov_", StringComparison.OrdinalIgnoreCase);
+        var reqPrio = (isCataclysm || isKaijuEvent || isSaboteurP0 || isFinalStepP0)
+            ? DirectorFocusPriority.P0_Emergency
+            : DirectorFocusPriority.P1_Highlight;
+        string targetKey = evt.PrimaryNpcId >= 0 ? $"npc:{evt.PrimaryNpcId}" : $"evt:{evt.CategoryKey}";
+        var focusReq = new DirectorFocusRequest(
+            reqPrio,
+            targetKey,
+            evt.PrimaryNpcId,
+            evt.WorldX,
+            evt.WorldZ,
+            cmd.HoldDurationSec,
+            cmd.ReasonLabel,
+            IsPovProtagonist: isPovEvt,
+            ShotKind: cmd.Kind,
+            ZoomMeters: cmd.ZoomDistanceMeters,
+            EndZoomMeters: cmd.EndZoomDistanceMeters,
+            PitchRad: cmd.PitchRad,
+            EndPitchRad: cmd.EndPitchRad);
+
+        // 若调度器因保护窗/P0不互打断/冷却暂缓，则入队等待而不强制抽搐切镜
+        if (!_focusScheduler.Submit(focusReq, out bool switchedNow) || !switchedNow)
+            return false;
+
+        ApplyShot(cmd, syncScheduler: false);
+        return true;
+    }
+
+    public static bool IsSaboteurExposureCategory(string? categoryKey)
+    {
+        if (string.IsNullOrWhiteSpace(categoryKey)) return false;
+        string k = categoryKey.Trim();
+        return k.Equals("sabotage_drama", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("sabotage", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("saboteur_exposed", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("accusation", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("expulsion", StringComparison.OrdinalIgnoreCase)
+            || k.StartsWith("sabotage_", StringComparison.OrdinalIgnoreCase)
+            || k.StartsWith("accusation_", StringComparison.OrdinalIgnoreCase)
+            || k.StartsWith("expulsion_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsCrisisFinalStepCategory(string? categoryKey)
+    {
+        if (string.IsNullOrWhiteSpace(categoryKey)) return false;
+        string k = categoryKey.Trim();
+        return k.Equals("crisis_final_step", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("crisis_solved", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("final_step", StringComparison.OrdinalIgnoreCase)
+            || k.Equals("milestone_final", StringComparison.OrdinalIgnoreCase)
+            || k.Contains("final_step", StringComparison.OrdinalIgnoreCase)
+            || k.Contains("crisis_final", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 响应跨代实体遗物唤醒：向调度器提交 5.0s P1_Highlight 近景特写（严格遵守 4.5s 保护窗与 25s 人工拖拽让权）。
+    /// </summary>
+    public bool TriggerRelicAwakeningShot(RelicAwakeningBanner banner)
+    {
+        if (banner == null || IsYieldedToManual) return false;
+        float holdSec = banner.DisplayDurationSec > 0.5f ? banner.DisplayDurationSec : 5.0f;
+        var req = new DirectorFocusRequest(
+            DirectorFocusPriority.P1_Highlight,
+            $"relic:{banner.RelicId}",
+            banner.DiscovererNpcId,
+            banner.WorldX,
+            banner.WorldZ,
+            holdSec,
+            $"第{banner.SourceGeneration}代遗物唤醒",
+            IsPovProtagonist: false,
+            ShotKind: DirectorShotKind.NpcCloseup,
+            ZoomMeters: MiniatureBattlefieldConfig.SoloPortraitStartZoomMeters,
+            EndZoomMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+            PitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+            EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+
+        if (!_focusScheduler.Submit(req, out bool switchedNow) || !switchedNow)
+            return false;
+
+        var cmd = new DirectorShotCommand(
+            DirectorShotKind.NpcCloseup,
+            banner.DiscovererNpcId,
+            banner.WorldX,
+            banner.WorldZ,
+            MiniatureBattlefieldConfig.SoloPortraitStartZoomMeters,
+            MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+            HoldDurationSec: holdSec,
+            ReasonLabel: $"第{banner.SourceGeneration}代遗物唤醒",
+            OrbitSpeedRadPerSec: 0f,
+            EndZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+            EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+        ApplyShot(cmd, syncScheduler: false);
         return true;
     }
 
@@ -315,6 +415,25 @@ public sealed class AutoDirector
         newShot = null;
         bool wasYielded = IsYieldedToManual;
         _clockSec += dtSec;
+
+        if (_focusScheduler.Tick(dtSec, out var queuedFocus) && queuedFocus != null && !IsYieldedToManual)
+        {
+            var qCmd = new DirectorShotCommand(
+                queuedFocus.ShotKind,
+                queuedFocus.TargetNpcId,
+                queuedFocus.WorldX,
+                queuedFocus.WorldZ,
+                queuedFocus.ZoomMeters > 10f ? queuedFocus.ZoomMeters : MiniatureBattlefieldConfig.SoloPortraitStartZoomMeters,
+                queuedFocus.PitchRad > 0.05f ? queuedFocus.PitchRad : MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+                HoldDurationSec: queuedFocus.HoldDurationSec,
+                ReasonLabel: queuedFocus.ReasonLabel,
+                OrbitSpeedRadPerSec: 0f,
+                EndZoomDistanceMeters: queuedFocus.EndZoomMeters > 10f ? queuedFocus.EndZoomMeters : MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+                EndPitchRad: queuedFocus.EndPitchRad > 0.05f ? queuedFocus.EndPitchRad : MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+            ApplyShot(qCmd, syncScheduler: false);
+            newShot = qCmd;
+            return true;
+        }
 
         if (IsYieldedToManual) return false;
         if (wasYielded)
@@ -494,7 +613,7 @@ public sealed class AutoDirector
         return true;
     }
 
-    private void ApplyShot(DirectorShotCommand cmd)
+    private void ApplyShot(DirectorShotCommand cmd, bool syncScheduler = true)
     {
         _currentShot = cmd;
         _shotElapsedSec = 0f;
@@ -503,6 +622,33 @@ public sealed class AutoDirector
             _npcLastFocusedSec[cmd.TargetNpcId] = _clockSec;
         if (cmd.Kind == DirectorShotKind.HelipadFocus)
             _lastHelipadFocusSec = _clockSec;
+
+        if (syncScheduler)
+        {
+            var prio = cmd.Kind switch
+            {
+                DirectorShotKind.OnsetCinematic or DirectorShotKind.HeliTakeoff or DirectorShotKind.KaijuFocus => DirectorFocusPriority.P0_Emergency,
+                DirectorShotKind.TorchRelay or DirectorShotKind.HelipadFocus => DirectorFocusPriority.P1_Highlight,
+                DirectorShotKind.OverviewBreath => DirectorFocusPriority.P3_Ambient,
+                _ => DirectorFocusPriority.P2_Progression
+            };
+            bool isPov = cmd.ReasonLabel.Contains("火种", StringComparison.Ordinal);
+            string targetKey = cmd.TargetNpcId >= 0 ? $"npc:{cmd.TargetNpcId}" : $"shot:{cmd.Kind}";
+            _focusScheduler.Submit(new DirectorFocusRequest(
+                prio,
+                targetKey,
+                cmd.TargetNpcId,
+                cmd.TargetX,
+                cmd.TargetZ,
+                cmd.HoldDurationSec,
+                cmd.ReasonLabel,
+                IsPovProtagonist: isPov,
+                ShotKind: cmd.Kind,
+                ZoomMeters: cmd.ZoomDistanceMeters,
+                EndZoomMeters: cmd.EndZoomDistanceMeters,
+                PitchRad: cmd.PitchRad,
+                EndPitchRad: cmd.EndPitchRad), out _);
+        }
     }
 
     private void PruneExpiredVotes()

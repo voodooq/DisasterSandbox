@@ -673,6 +673,36 @@ public sealed class RunTelemetryLogger
         }
     }
 
+    /// <summary>
+    /// 记录跨代遗物唤醒事件至 .jsonl（与 highlight_extractor.py 的 relic_awakened 类别对齐，不改动 41 列 CSV）。
+    /// </summary>
+    public void LogRelicAwakened(
+        float simHour,
+        float countdownHour,
+        Broadcast.RelicAwakeningBanner banner)
+    {
+        lock (_ioLock)
+        {
+            if (_finalized) return;
+            UpdateTimeAnchor(simHour, countdownHour);
+            AppendJsonlUnlocked(new Dictionary<string, object?>
+            {
+                ["ts"] = NowIso(),
+                ["simHour"] = Round2(simHour),
+                ["countdownHour"] = Round2(countdownHour),
+                ["event"] = "relic_awakened",
+                ["relicId"] = banner.RelicId,
+                ["sourceGeneration"] = banner.SourceGeneration,
+                ["carrier"] = banner.CarrierLabel,
+                ["discovererNpcId"] = banner.DiscovererNpcId,
+                ["discovererName"] = banner.DiscovererName,
+                ["summary"] = banner.SummaryText,
+                ["x"] = Round2(banner.WorldX),
+                ["z"] = Round2(banner.WorldZ)
+            });
+        }
+    }
+
     public void LogDisasterOnset(
         float simHour,
         float countdownHour,

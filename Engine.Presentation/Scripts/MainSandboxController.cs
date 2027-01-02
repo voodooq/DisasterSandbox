@@ -85,6 +85,7 @@ public partial class MainSandboxController : Node3D
 	// 两侧抽屉与 P2 16:9 观演 HUD 双模切换（默认进入纯净观演模式，按 F2 无缝双向切换完整科研 UI）
 	private Control _researchHudRoot = null!;
 	private BroadcastHudController _broadcastHud = null!;
+	private IntermissionRecapOverlay _intermissionRecap = null!;
 	private readonly BroadcastEventBus _broadcastBus = new();
 	private readonly AutoDirector _autoDirector = new();
 	private readonly SubtitleQueue _subtitleQueue = new();
@@ -104,6 +105,7 @@ public partial class MainSandboxController : Node3D
 	private bool _autoNextRoundEnabled = true;
 	private bool _autoNextOutroActive;
 	private float _autoNextRemainSec;
+	private float _intermissionRecapSec = ResolveIntermissionRecapSecFromEnv();
 	private const float AutoNextVictoryDurationSec = 35.0f; // 满破拦截后默认 35s 快速庆功复盘收尾
 	private const float AutoNextDefeatDurationSec = 10.0f;
 	private const float PreloadHardTimeoutSec = 55.0f;
@@ -171,6 +173,10 @@ public partial class MainSandboxController : Node3D
 	private RunTelemetryLogger? _telemetryLogger;
 	private readonly LivePkEngine _livePkEngine = new();
 	private LiveInteractionGateway? _liveGateway;
+	private readonly NextRoundBallot _nextRoundBallot = new();
+	private readonly RoundPredictionBook _predictionBook = new();
+	private readonly L1EnvironmentEventEngine _l1EventEngine = new();
+	private LocalLiveEventGateway? _localLiveEventGateway;
 	private float _liveStatePushAccum;
 	private ColorRect _loadingBackdrop = null!;
 	private Label _lblLoadingTitle = null!;
@@ -341,6 +347,10 @@ public partial class MainSandboxController : Node3D
 		string panelPath = System.IO.Path.Combine(_dataDir, "LiveTestPanel.html");
 		_liveGateway = new LiveInteractionGateway(panelPath);
 		_liveGateway.Start();
+		// v1.5.0-p3 本地轻量互动网关（默认关闭 LIVE_GATEWAY_ENABLED=0，开启时绑定 127.0.0.1:18766，绝不与 18765 冲突）
+		_l1EventEngine.Enabled = _livePkEngine.EnableL1EnvironmentalEvents;
+		_localLiveEventGateway = LocalLiveEventGateway.CreateFromEnvironment(BuildLocalLiveGatewayHealthJson);
+		_localLiveEventGateway?.Start();
 		_autoNextRoundEnabled = ResolveAutoNextRoundFromEnv();
 
 		StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster?.Selected ?? 0);
@@ -466,6 +476,7 @@ public partial class MainSandboxController : Node3D
 	public override void _ExitTree()
 	{
 		FinalizeTelemetryRun(manualAbort: _engine != null && !_engine.IsCompleted);
+		_localLiveEventGateway?.Dispose();
 		_liveGateway?.Dispose();
 		_llmScheduler?.Dispose();
 	}
@@ -765,33 +776,33 @@ public partial class MainSandboxController : Node3D
 				{
 					_autoNextOutroActive = true;
 					_victoryFinalized = true;
-					_autoNextRemainSec = isVictory ? AutoNextVictoryDurationSec : AutoNextDefeatDurationSec;
 					_btnShowEndgame.Visible = true;
 					FinalizeTelemetryRun(manualAbort: false);
 					RefreshHudText();
 
-					int sabCount = _engine.Agents.Count(a => a.IsSaboteur);
-					int sabExpelled = _engine.Agents.Count(a => a.IsSaboteur && a.IsExposedOrExpelled);
-					int survivors = _engine.AliveCount;
-					int totalPop = _engine.Agents.Count;
-					float ratePct = totalPop > 0 ? survivors * 100f / totalPop : 0f;
-					string sabBrief = sabCount > 0
-						? $"内奸{sabCount}人(逐{sabExpelled})"
-						: "纯净局";
-					string kicker = isVictory
-						? $"VICTORY · 奇迹化解（第{_engine.GenerationNumber}轮）"
-						: $"ROUND OVER · 灾变落幕（第{_engine.GenerationNumber}轮）";
-					string headline = isVictory
-						? $"《{_activeDisasterTitle}》已被全城化解！"
-						: (survivors > 0
-							? $"《{_activeDisasterTitle}》结束 · {survivors}/{totalPop} 人幸存"
-							: $"《{_activeDisasterTitle}》吞没全城 · 0/{totalPop} 人幸存");
-					string summary = $"存活率 {ratePct:F0}% · {sabBrief}";
-					_broadcastHud?.ShowFinaleAutoNextOverlay(isVictory, kicker, headline, summary, _autoNextRemainSec);
+					if (_intermissionRecapSec <= 0f)
+					{
+						StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster.Selected);
+						return;
+					}
+
+					_autoNextRemainSec = _intermissionRecapSec;
+					if (_predictionBook.ParticipantCount > 0)
+					{
+						var predSettle = _predictionBook.Settle(_engine, _contentGuard);
+						_broadcastBus.Publish(new BroadcastEvent(
+							BroadcastEventTier.B_Milestone, 86, "l0_prediction", predSettle.SummaryText, -1, 0f, 0f, false, _broadcastClockSec));
+					}
+					var recap = RunRecapBuilder.Build(
+						_engine,
+						_broadcastBus,
+						realDurationMinutes: _broadcastClockSec / 60f,
+						guard: _contentGuard);
+					_intermissionRecap?.ShowRecap(recap, _autoNextRemainSec);
 				}
 
 				_autoNextRemainSec -= dt;
-				_broadcastHud?.UpdateFinaleCountdownText(_autoNextRemainSec);
+				_intermissionRecap?.UpdateCountdown(_autoNextRemainSec);
 
 				// 动态终局镜头：胜利聚焦广场欢庆烟花，失败慢拉全景缓缓环顾废墟与余烬
 				var ctr = _engine.Layout.CenterSquarePoint;
@@ -1099,7 +1110,8 @@ public partial class MainSandboxController : Node3D
 			CamLeaderVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Leader),
 			CamSuspectVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Suspect)
 		};
-		_broadcastHud.Tick(dt, snapshot, _autoDirector.CurrentShot, _autoDirector.ShotProgressRatio, focusTitle, focusMeta, _subtitleQueue.ActiveSubtitle, _autoDirector.ManualYieldRemainingSec, liveHudSnap);
+		var statusSnapshot = _engine.GetBroadcastStatusSnapshot(_activeDisasterTitle);
+		_broadcastHud.Tick(dt, snapshot, _autoDirector.CurrentShot, _autoDirector.ShotProgressRatio, focusTitle, focusMeta, _subtitleQueue.ActiveSubtitle, _autoDirector.ManualYieldRemainingSec, liveHudSnap, statusSnapshot);
 		bool showSaboteurMaskNow = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
 		_broadcastHud.TickAvatars(_engine, _genes, _selectedNpcId, showSaboteurMaskNow, dt);
 		UpdateTorchHudCard();
@@ -1126,7 +1138,7 @@ public partial class MainSandboxController : Node3D
 			NpcTaskKind.Supply => "筹粮",
 			NpcTaskKind.Medical => "救护",
 			NpcTaskKind.Research => "排查",
-			NpcTaskKind.Repair => "修坪",
+			NpcTaskKind.Repair => ((bearer.X - _engine.Helipad.X) * (bearer.X - _engine.Helipad.X) + (bearer.Z - _engine.Helipad.Z) * (bearer.Z - _engine.Helipad.Z) <= 45f * 45f ? "修坪" : "抢修"),
 			NpcTaskKind.Rescue => "施救",
 			NpcTaskKind.Command => "统筹",
 			_ => bearer.CurrentAction switch
@@ -1226,6 +1238,29 @@ public partial class MainSandboxController : Node3D
 	/// <summary>
 	/// 方案 B 四类剧情建筑高光演出联动（全文本经 BroadcastContentGuard 清洗，断电严禁压暗全局底光）
 	/// </summary>
+	private void HandleRelicAwakened(RelicAwakeningBanner banner)
+	{
+		if (banner == null) return;
+		var sanitized = banner with
+		{
+			CarrierLabel = _contentGuard.SanitizeBroadcastText(banner.CarrierLabel, "遗物载体"),
+			DiscovererName = _contentGuard.SanitizeBroadcastText(banner.DiscovererName, "市民"),
+			SummaryText = _contentGuard.SanitizeBroadcastText(banner.SummaryText, "遗物信号已唤醒")
+		};
+		_autoDirector.TriggerRelicAwakeningShot(sanitized);
+		_broadcastHud?.ShowRelicAwakeningBanner(sanitized);
+		_broadcastBus.Publish(new BroadcastEvent(
+			BroadcastEventTier.B_Milestone,
+			84,
+			"relic_awakened",
+			$"第{sanitized.SourceGeneration}代【{sanitized.CarrierLabel}】被 {sanitized.DiscovererName} 唤醒",
+			sanitized.DiscovererNpcId,
+			sanitized.WorldX,
+			sanitized.WorldZ,
+			false,
+			_broadcastClockSec));
+	}
+
 	private void HandleStoryBuildingEvent(StoryBuildingEvent ev)
 	{
 		if (_engine == null) return;
@@ -1334,6 +1369,38 @@ public partial class MainSandboxController : Node3D
 			}
 		}
 
+		// 逐条安全消费 v1.5.0-p3 LocalLiveEventGateway（127.0.0.1:18766）入队命令（严格主仿真帧执行）
+		if (_localLiveEventGateway != null)
+		{
+			while (_localLiveEventGateway.TryDequeueCommand(out var gCmd) && gCmd != null)
+			{
+				switch (gCmd.Kind)
+				{
+					case LiveGatewayCommandKind.L0Vote:
+						if (_nextRoundBallot.SubmitVote(gCmd.ViewerId, gCmd.CategoryOrType, gCmd.ValueOrTip, out _, out string voteMsg))
+						{
+							_broadcastBus.Publish(new BroadcastEvent(
+								BroadcastEventTier.C_Faction, 50, "l0_vote", _contentGuard.SanitizeBroadcastText(voteMsg), -1, 0f, 0f, false, _broadcastClockSec));
+						}
+						break;
+					case LiveGatewayCommandKind.L0Predict:
+						_predictionBook.SubmitPrediction(
+							_engine.RemainingCountdownHours, gCmd.ViewerId, gCmd.Nickname, gCmd.CategoryOrType, gCmd.TargetNpcId, _contentGuard, out _, out _);
+						break;
+					case LiveGatewayCommandKind.L1Event:
+						var l1Res = _l1EventEngine.ApplyEvent(
+							_engine, _contentGuard, _broadcastBus, gCmd.EventId, gCmd.CategoryOrType, gCmd.TargetNpcId, gCmd.ValueOrTip, _broadcastClockSec);
+						if (l1Res.Accepted)
+						{
+							_telemetryLogger?.LogLiveGift(
+								_engine.ElapsedSimHours, _engine.RemainingCountdownHours,
+								"Env", "L1", l1Res.Code, "观众互动", gCmd.TargetNpcId, l1Res.Message);
+						}
+						break;
+				}
+			}
+		}
+
 		var pkEvents = _livePkEngine.Tick(_engine, dt);
 		for (int i = 0; i < pkEvents.Count; i++)
 			HandleLiveActionSideEffects(pkEvents[i]);
@@ -1374,6 +1441,22 @@ public partial class MainSandboxController : Node3D
 			});
 			_liveGateway.UpdateStateSnapshotJson(stateJson);
 		}
+	}
+
+	private string BuildLocalLiveGatewayHealthJson()
+	{
+		var l1 = _l1EventEngine.GetStatusSnapshot();
+		return System.Text.Json.JsonSerializer.Serialize(new
+		{
+			ok = true,
+			status = "running",
+			l1Enabled = l1.Enabled,
+			l0Votes = _nextRoundBallot.GetSummary(),
+			l0Predictions = _predictionBook.ParticipantCount,
+			l1RemainingQuota = l1.RemainingQuota,
+			l1GlobalCooldownRemainSec = MathF.Ceiling(l1.GlobalCooldownRemainSec),
+			l1CategoryCooldownRemainSec = l1.CategoryCooldownRemainSec
+		});
 	}
 
 	private void HandleLiveActionSideEffects(LiveActionResult res)
@@ -1758,6 +1841,18 @@ public partial class MainSandboxController : Node3D
 		return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
 	}
 
+	/// <summary>
+	/// 从环境变量 INTERMISSION_RECAP_SEC 解析局间自动复盘幕间停留秒数（默认 25s；设 0 直接跳过切局）
+	/// </summary>
+	private static float ResolveIntermissionRecapSecFromEnv()
+	{
+		string? raw = System.Environment.GetEnvironmentVariable("INTERMISSION_RECAP_SEC");
+		if (string.IsNullOrWhiteSpace(raw)) return 25.0f;
+		if (float.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sec))
+			return Math.Clamp(sec, 0f, 120f);
+		return 25.0f;
+	}
+
 	private static bool ResolveSaboteurRevealFromEnv()
 	{
 		string? raw = System.Environment.GetEnvironmentVariable("SABOTEUR_REVEAL");
@@ -1773,15 +1868,38 @@ public partial class MainSandboxController : Node3D
 
 		int seed = Random.Shared.Next(1000, 9999);
 		int maxKols = GetSelectedMaxKols();
-		var intensityPreset = GetSelectedIntensityPreset();
-		var saboteurMode = GetSelectedSaboteurMode();
-		var resolvedPovArchetype = _livePkEngine.ResolveWinningPovArchetype(GetSelectedPovArchetype());
+		// 消费 L0 下局投票胜出配置（仅在存在明确非平票投票时覆盖下拉默认值，零票/平票保持原配置）
+		var ballot = _nextRoundBallot.ResolveWinningConfig();
+		_nextRoundBallot.ResetForNextRound();
+		_predictionBook.ResetForNextRound();
+		_l1EventEngine.ResetForNextRound();
+
+		var intensityPreset = ballot.HasIntensityVote
+			? ballot.DisasterIntensity switch
+			{
+				"abyss" => DisasterIntensityPreset.AbyssTier4,
+				"standard" => DisasterIntensityPreset.StandardEvolution,
+				_ => DisasterIntensityPreset.HighRiskApocalypse
+			}
+			: GetSelectedIntensityPreset();
+		var saboteurMode = ballot.HasSaboteurVote
+			? ballot.SaboteurMode switch
+			{
+				"random" => SaboteurMode.RandomOneToTwo,
+				"fixed2" => SaboteurMode.FixedTwo,
+				_ => SaboteurMode.Off
+			}
+			: GetSelectedSaboteurMode();
+		var basePov = ballot.HasPovVote
+			? ProtagonistArchetypeSpec.ParseFromEnv(ballot.PovArchetype)
+			: GetSelectedPovArchetype();
+		var resolvedPovArchetype = _livePkEngine.ResolveWinningPovArchetype(basePov);
 		_livePkEngine.ClearPovArchetypeVotes();
 		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols, intensityPreset, saboteurMode);
 		cfg.PovArchetype = resolvedPovArchetype;
 		cfg.EnableIdlePerformance = _chkIdlePerformance == null || _chkIdlePerformance.ButtonPressed;
 
-		bool useAiOriginalDisaster = disasterIdx == 0;
+		bool useAiOriginalDisaster = disasterIdx == 0 && !ballot.HasCategoryVote;
 		IDisasterModule[] modules;
 		// 若 .bat 指定了 DISASTER_TYPE 具体灾种（如 tsunami / blizzard / nuke / kaiju_duo），启动首局直接精确锁定该灾种
 		if (!_envDisasterTypeUsed && !string.IsNullOrWhiteSpace(_envDisasterTypeKey)
@@ -1790,6 +1908,18 @@ public partial class MainSandboxController : Node3D
 			_envDisasterTypeUsed = true;
 			useAiOriginalDisaster = false;
 			modules = specificMods;
+		}
+		else if (ballot.HasCategoryVote)
+		{
+			useAiOriginalDisaster = false;
+			modules = ballot.DisasterCategory switch
+			{
+				"natural" => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Natural, includeClassicDisasters: true),
+				"kaiju" => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: intensityPreset == DisasterIntensityPreset.AbyssTier4) },
+				"other" => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Other, includeClassicDisasters: true),
+				_ => RandomDisasterFactory.CreateRandomDisasterSet(seed, intensityPreset, includeClassicDisasters: true)
+			};
+			RandomDisasterFactory.ApplyIntensityPresetToModules(modules, intensityPreset, seed);
 		}
 		else
 		{
@@ -1832,6 +1962,7 @@ public partial class MainSandboxController : Node3D
 		_engine.InitializePovTorch();
 		_engine.OnTorchRelayed += HandleTorchRelayed;
 		_engine.OnPovArcBeatTriggered += HandlePovArcBeat;
+		_engine.OnRelicAwakened += HandleRelicAwakened;
 		_engine.OnStoryBuildingEvent += HandleStoryBuildingEvent;
 		_livePkEngine.ResetForNewRun();
 		_livePkEngine.ReloadRules(System.IO.Path.Combine(_dataDir, "live_pk_rules.json"));
@@ -1900,6 +2031,7 @@ public partial class MainSandboxController : Node3D
 		_autoDirector.PovFollowMode = _engine.Torch.IsActive;
 		_subtitleQueue.Reset();
 		_broadcastHud?.Reset();
+		_intermissionRecap?.HideOverlay();
 		_broadcastClockSec = 0f;
 		_commentaryTimerSec = 3.0f;
 		_commentaryInFlight = false;
@@ -2932,6 +3064,13 @@ public partial class MainSandboxController : Node3D
 		{
 			_autoNextOutroActive = false;
 			_autoNextRoundEnabled = false;
+			_intermissionRecap?.HideOverlay();
+			OpenEndgameSummary();
+		});
+		_intermissionRecap = new IntermissionRecapOverlay(canvas, hudTheme, () =>
+		{
+			_autoNextOutroActive = false;
+			_autoNextRoundEnabled = false;
 			OpenEndgameSummary();
 		});
 		ApplyBroadcastModeVisibility();
@@ -3497,7 +3636,7 @@ public partial class MainSandboxController : Node3D
 						NpcTaskKind.Supply => "筹粮",
 						NpcTaskKind.Medical => "救护",
 						NpcTaskKind.Research => "排查",
-						NpcTaskKind.Repair => "修坪",
+						NpcTaskKind.Repair => ((fa.X - _engine.Helipad.X) * (fa.X - _engine.Helipad.X) + (fa.Z - _engine.Helipad.Z) * (fa.Z - _engine.Helipad.Z) <= 45f * 45f ? "修坪" : "抢修"),
 						NpcTaskKind.Rescue => "施救",
 						NpcTaskKind.Command => "统筹",
 						_ => fa.CurrentAction switch

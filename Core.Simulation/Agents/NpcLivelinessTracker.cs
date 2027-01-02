@@ -112,7 +112,8 @@ public sealed class NpcLivelinessTracker
         float arriveRadius,
         float dtSec,
         float elapsedSimHours,
-        Random rng)
+        Random rng,
+        bool isHealthyBuildingDetour = false)
     {
         var st = GetOrCreate(npc.Id);
 
@@ -198,7 +199,9 @@ public sealed class NpcLivelinessTracker
         }
         else
         {
-            st.NoProgressSec += dtSec;
+            // 若市民正沿 Dijkstra 路网以正常速度绕过建筑背面（视线被遮挡时欧氏直线距离会短暂变大），
+            // 大幅放缓无进展累计（0.15x），防止 6s L1 看门狗误杀正确绕楼路径并把人拉回背墙反复抽搐！
+            st.NoProgressSec += isHealthyBuildingDetour ? dtSec * 0.15f : dtSec;
         }
 
         bool forceDirect = false;
