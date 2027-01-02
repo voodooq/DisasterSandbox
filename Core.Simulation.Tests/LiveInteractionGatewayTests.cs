@@ -260,6 +260,74 @@ public sealed class LiveInteractionGatewayTests
     }
 
     [Fact]
+    public async Task LocalLiveEventGateway_SupportsL0Focus_AndAdminCommandFailClosed()
+    {
+        // 1. 未设置 Token 时 /api/v1/admin/command 必须 fail-closed 返回 403，/api/v1/l0/focus 仍可用
+        int openPort = GetFreeLoopbackPort();
+        using (var noTokenGw = new LocalLiveEventGateway("127.0.0.1", openPort))
+        {
+            noTokenGw.Start();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{openPort}") };
+
+            var adminDenied = await http.PostAsync("/api/v1/admin/command",
+                new StringContent("{\"action\":\"cam\",\"value\":\"overview\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, adminDenied.StatusCode);
+
+            var focusOk = await http.PostAsync("/api/v1/l0/focus",
+                new StringContent("{\"viewerId\":\"v1\",\"nickname\":\"路人\",\"targetName\":\"林医生\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Accepted, focusOk.StatusCode);
+            Assert.True(noTokenGw.TryDequeueCommand(out var fCmd) && fCmd!.Kind == LiveGatewayCommandKind.L0Focus);
+            Assert.Equal("林医生", fCmd.ValueOrTip);
+            noTokenGw.Stop();
+        }
+
+        // 2. 设置 Token 后：错 Token -> 401，非法 action -> 400，合法 cam/say/next -> 202
+        int authPort = GetFreeLoopbackPort();
+        string unitHeaderVal = $"unit-{Guid.NewGuid():N}";
+        using (var authGw = new LocalLiveEventGateway("127.0.0.1", authPort, unitHeaderVal))
+        {
+            authGw.Start();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{authPort}") };
+
+            var badTok = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/command")
+            {
+                Content = new StringContent("{\"action\":\"cam\",\"value\":\"overview\"}", Encoding.UTF8, "application/json")
+            };
+            badTok.Headers.Add("X-Live-Token", "wrong");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(badTok)).StatusCode);
+
+            var badAct = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/command")
+            {
+                Content = new StringContent("{\"action\":\"kill_all\",\"value\":\"now\"}", Encoding.UTF8, "application/json")
+            };
+            badAct.Headers.Add("X-Live-Token", unitHeaderVal);
+            Assert.Equal(HttpStatusCode.BadRequest, (await http.SendAsync(badAct)).StatusCode);
+
+            var okSay = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/command")
+            {
+                Content = new StringContent("{\"action\":\"say\",\"value\":\"欢迎来到灾变沙盒直播间\"}", Encoding.UTF8, "application/json")
+            };
+            okSay.Headers.Add("X-Live-Token", unitHeaderVal);
+            Assert.Equal(HttpStatusCode.Accepted, (await http.SendAsync(okSay)).StatusCode);
+            Assert.True(authGw.TryDequeueCommand(out var aCmd) && aCmd!.Kind == LiveGatewayCommandKind.AdminCommand);
+            Assert.Equal("say", aCmd.CategoryOrType);
+            authGw.Stop();
+        }
+    }
+
+    [Fact]
+    public void AutoDirector_ViewerLowPriorityFocus_NeverPreemptsP0OrP1()
+    {
+        var director = new AutoDirector();
+        director.FocusScheduler.Submit(new DirectorFocusRequest(
+            DirectorFocusPriority.P1_Highlight, "pov_crisis:0", 0, 10f, 10f, 5.5f, "高光危机", IsPovProtagonist: true), out _);
+
+        Assert.True(director.RequestViewerLowPriorityFocus(3, "小王", 40f, 50f));
+        Assert.Equal(DirectorFocusPriority.P1_Highlight, director.FocusScheduler.Current!.Priority);
+        Assert.Equal(0, director.FocusScheduler.Current.TargetNpcId);
+    }
+
+    [Fact]
     public void CoreRedlines_PromptSha256AndCsv41Columns_RemainLocked()
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(DualTrackLLMClient.StaticSingleStreamingSystemPrompt);

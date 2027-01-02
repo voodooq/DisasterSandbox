@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -141,8 +142,22 @@ public sealed class LocalLiveEventGateway : IDisposable
 
             if (path == "/api/v1/l1/event" && !string.IsNullOrEmpty(_token))
             {
-                string? headerToken = req.Headers["X-Live-Token"];
-                if (!string.Equals(headerToken, _token, StringComparison.Ordinal))
+                if (!VerifyTokenConstantTime(req.Headers["X-Live-Token"], _token))
+                {
+                    await WriteJsonAsync(res, 401, "{\"ok\":false,\"error\":\"unauthorized\"}").ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // 房主/管理员指令严格 fail-closed：未配置 LIVE_GATEWAY_TOKEN 时一律拒绝执行（403）
+            if (path == "/api/v1/admin/command")
+            {
+                if (string.IsNullOrEmpty(_token))
+                {
+                    await WriteJsonAsync(res, 403, "{\"ok\":false,\"error\":\"admin_token_required\"}").ConfigureAwait(false);
+                    return;
+                }
+                if (!VerifyTokenConstantTime(req.Headers["X-Live-Token"], _token))
                 {
                     await WriteJsonAsync(res, 401, "{\"ok\":false,\"error\":\"unauthorized\"}").ConfigureAwait(false);
                     return;
@@ -224,6 +239,64 @@ public sealed class LocalLiveEventGateway : IDisposable
                 return;
             }
 
+            if (path == "/api/v1/l0/focus")
+            {
+                string viewerId = GetString(root, "viewerId");
+                string targetName = GetString(root, "targetName").Trim();
+                int targetNpcId = GetInt(root, "targetNpcId", -1);
+                if (targetName.Length > 24)
+                    targetName = targetName[..24];
+                if (string.IsNullOrWhiteSpace(viewerId) || (string.IsNullOrWhiteSpace(targetName) && targetNpcId < 0))
+                {
+                    await WriteJsonAsync(res, 400, "{\"ok\":false,\"error\":\"invalid_focus_payload\"}").ConfigureAwait(false);
+                    return;
+                }
+
+                _queue.Enqueue(new LiveGatewayQueuedCommand(
+                    LiveGatewayCommandKind.L0Focus,
+                    viewerId,
+                    GetString(root, "nickname"),
+                    "focus",
+                    targetName,
+                    targetNpcId));
+                await WriteJsonAsync(res, 202, "{\"ok\":true,\"queued\":true,\"kind\":\"l0_focus\"}").ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/api/v1/admin/command")
+            {
+                string action = GetString(root, "action").Trim().ToLowerInvariant();
+                string value = GetString(root, "value").Trim();
+                if (value.Length > 80)
+                    value = value[..80];
+
+                bool validAction = action switch
+                {
+                    "cam" => value.ToLowerInvariant() is "overview" or "resume" or "pause" or "pov" or "helipad",
+                    "say" => !string.IsNullOrWhiteSpace(value),
+                    "next" => string.IsNullOrEmpty(value) || value.ToLowerInvariant() is "mixed" or "natural" or "kaiju" or "other",
+                    "disaster" => value.ToLowerInvariant() is "mixed" or "natural" or "kaiju" or "other",
+                    _ => false
+                };
+
+                if (!validAction)
+                {
+                    await WriteJsonAsync(res, 400, "{\"ok\":false,\"error\":\"invalid_admin_payload\"}").ConfigureAwait(false);
+                    return;
+                }
+
+                _queue.Enqueue(new LiveGatewayQueuedCommand(
+                    LiveGatewayCommandKind.AdminCommand,
+                    GetString(root, "viewerId"),
+                    GetString(root, "nickname"),
+                    action,
+                    value,
+                    GetInt(root, "targetNpcId", -1),
+                    GetString(root, "eventId")));
+                await WriteJsonAsync(res, 202, "{\"ok\":true,\"queued\":true,\"kind\":\"admin_command\"}").ConfigureAwait(false);
+                return;
+            }
+
             await WriteJsonAsync(res, 404, "{\"ok\":false,\"error\":\"not_found\"}").ConfigureAwait(false);
         }
         catch (Exception)
@@ -278,6 +351,15 @@ public sealed class LocalLiveEventGateway : IDisposable
                 return val;
         }
         return fallback;
+    }
+
+    private static bool VerifyTokenConstantTime(string? provided, string expected)
+    {
+        if (string.IsNullOrEmpty(provided) || string.IsNullOrEmpty(expected))
+            return false;
+        byte[] a = Encoding.UTF8.GetBytes(provided.Trim());
+        byte[] b = Encoding.UTF8.GetBytes(expected);
+        return CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static async Task WriteJsonAsync(HttpListenerResponse res, int statusCode, string json)

@@ -177,6 +177,7 @@ public partial class MainSandboxController : Node3D
 	private readonly RoundPredictionBook _predictionBook = new();
 	private readonly L1EnvironmentEventEngine _l1EventEngine = new();
 	private LocalLiveEventGateway? _localLiveEventGateway;
+	private string? _adminNextDisasterCategory;
 	private float _liveStatePushAccum;
 	private ColorRect _loadingBackdrop = null!;
 	private Label _lblLoadingTitle = null!;
@@ -1397,6 +1398,12 @@ public partial class MainSandboxController : Node3D
 								"Env", "L1", l1Res.Code, "观众互动", gCmd.TargetNpcId, l1Res.Message);
 						}
 						break;
+					case LiveGatewayCommandKind.L0Focus:
+						HandleViewerLowPriorityFocus(gCmd.TargetNpcId, gCmd.ValueOrTip);
+						break;
+					case LiveGatewayCommandKind.AdminCommand:
+						HandleLocalAdminCommand(gCmd.CategoryOrType, gCmd.ValueOrTip);
+						break;
 				}
 			}
 		}
@@ -1446,6 +1453,12 @@ public partial class MainSandboxController : Node3D
 	private string BuildLocalLiveGatewayHealthJson()
 	{
 		var l1 = _l1EventEngine.GetStatusSnapshot();
+		var livingAgents = _engine == null
+			? Array.Empty<object>()
+			: _engine.Agents
+				.Where(a => a.IsAlive)
+				.Select(a => (object)new { id = a.Id, name = a.Name })
+				.ToArray();
 		return System.Text.Json.JsonSerializer.Serialize(new
 		{
 			ok = true,
@@ -1455,8 +1468,92 @@ public partial class MainSandboxController : Node3D
 			l0Predictions = _predictionBook.ParticipantCount,
 			l1RemainingQuota = l1.RemainingQuota,
 			l1GlobalCooldownRemainSec = MathF.Ceiling(l1.GlobalCooldownRemainSec),
-			l1CategoryCooldownRemainSec = l1.CategoryCooldownRemainSec
+			l1CategoryCooldownRemainSec = l1.CategoryCooldownRemainSec,
+			alive = _engine?.AliveCount ?? 0,
+			total = _engine?.Agents.Count ?? 0,
+			disaster = _activeDisasterTitle,
+			countdownHours = _engine != null ? MathF.Round(_engine.RemainingCountdownHours, 1) : 0f,
+			povEnabled = _engine?.Torch.IsActive ?? false,
+			agents = livingAgents
 		});
+	}
+
+	private void HandleViewerLowPriorityFocus(int targetNpcId, string targetName)
+	{
+		if (_engine == null) return;
+		NPCAgent? target = null;
+		if (targetNpcId >= 0 && targetNpcId < _engine.Agents.Count && _engine.Agents[targetNpcId].IsAlive)
+		{
+			target = _engine.Agents[targetNpcId];
+		}
+		else if (!string.IsNullOrWhiteSpace(targetName))
+		{
+			string q = _contentGuard.SanitizeBroadcastText(targetName, string.Empty).Trim();
+			if (!string.IsNullOrWhiteSpace(q))
+			{
+				target = _engine.Agents.FirstOrDefault(a => a.IsAlive && string.Equals(a.Name, q, StringComparison.OrdinalIgnoreCase))
+					?? _engine.Agents.FirstOrDefault(a => a.IsAlive && a.Name.Contains(q, StringComparison.OrdinalIgnoreCase));
+			}
+		}
+
+		if (target == null) return;
+		_autoDirector.RequestViewerLowPriorityFocus(target.Id, target.Name, target.X, target.Z);
+	}
+
+	private void HandleLocalAdminCommand(string action, string rawValue)
+	{
+		if (_engine == null) return;
+		string act = (action ?? string.Empty).Trim().ToLowerInvariant();
+		string val = (rawValue ?? string.Empty).Trim();
+		switch (act)
+		{
+			case "cam":
+				switch (val.ToLowerInvariant())
+				{
+					case "overview":
+						_autoDirector.NotifyManualPanStarted();
+						_camera.ResetView(_engine.Config.MapSizeMeters);
+						break;
+					case "resume":
+						_autoDirector.ResumeImmediately();
+						break;
+					case "pause":
+						_autoDirector.NotifyManualPanStarted();
+						break;
+					case "pov":
+						_autoDirector.TogglePovFollowMode();
+						break;
+					case "helipad":
+						_autoDirector.TriggerStoryCueShot(_engine.Helipad.X, _engine.Helipad.Z, 128f, 4.0f, "房主切镜·停机坪");
+						break;
+				}
+				break;
+			case "say":
+				// 仅作为顶部合规公告展示，严禁注入 LLM Prompt 或改动任何仿真状态
+				string safeMsg = _contentGuard.SanitizeBroadcastText(val, string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+				if (safeMsg.Length > 60) safeMsg = safeMsg[..60];
+				if (!string.IsNullOrWhiteSpace(safeMsg))
+				{
+					_broadcastHud?.ShowStoryAlertBanner("房主公告", safeMsg, isPositive: true, durationSec: 4.0f);
+					_broadcastBus.Publish(new BroadcastEvent(
+						BroadcastEventTier.B_Milestone, 70, "admin_say", safeMsg, -1, 0f, 0f, false, _broadcastClockSec));
+				}
+				break;
+			case "disaster":
+				string normCat = val.ToLowerInvariant();
+				if (normCat is "mixed" or "natural" or "kaiju" or "other")
+				{
+					_adminNextDisasterCategory = normCat;
+					_broadcastHud?.ShowStoryAlertBanner("下局灾种预设", $"已设定下局分类：{normCat}", isPositive: true, durationSec: 2.8f);
+				}
+				break;
+			case "next":
+				string nextCat = val.ToLowerInvariant();
+				if (nextCat is "mixed" or "natural" or "kaiju" or "other")
+					_adminNextDisasterCategory = nextCat;
+				StartNewSimulation(GetSelectedPureAiPopulation(), _optDisaster?.Selected ?? 0);
+				break;
+		}
 	}
 
 	private void HandleLiveActionSideEffects(LiveActionResult res)
@@ -1901,6 +1998,8 @@ public partial class MainSandboxController : Node3D
 
 		bool useAiOriginalDisaster = disasterIdx == 0 && !ballot.HasCategoryVote;
 		IDisasterModule[] modules;
+		string? adminCat = _adminNextDisasterCategory;
+		_adminNextDisasterCategory = null;
 		// 若 .bat 指定了 DISASTER_TYPE 具体灾种（如 tsunami / blizzard / nuke / kaiju_duo），启动首局直接精确锁定该灾种
 		if (!_envDisasterTypeUsed && !string.IsNullOrWhiteSpace(_envDisasterTypeKey)
 			&& RandomDisasterFactory.TryCreateBySpecificTypeKey(_envDisasterTypeKey, seed, intensityPreset, out var specificMods))
@@ -1909,10 +2008,11 @@ public partial class MainSandboxController : Node3D
 			useAiOriginalDisaster = false;
 			modules = specificMods;
 		}
-		else if (ballot.HasCategoryVote)
+		else if (!string.IsNullOrWhiteSpace(adminCat) || ballot.HasCategoryVote)
 		{
 			useAiOriginalDisaster = false;
-			modules = ballot.DisasterCategory switch
+			string chosenCategory = !string.IsNullOrWhiteSpace(adminCat) ? adminCat : ballot.DisasterCategory;
+			modules = chosenCategory switch
 			{
 				"natural" => RandomDisasterFactory.CreateRandomDisasterSetByCategory(seed, intensityPreset, DisasterCategoryPreset.Natural, includeClassicDisasters: true),
 				"kaiju" => new IDisasterModule[] { new KaijuInvasionModule(seed, dualMode: intensityPreset == DisasterIntensityPreset.AbyssTier4) },

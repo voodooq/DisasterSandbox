@@ -86,7 +86,7 @@ while kill -0 "${GODOT_PID}" 2>/dev/null; do
     -thread_queue_size 512 -f x11grab -framerate "${FPS}" -video_size "${RES}" -i "${DISPLAY}.0" \
     -thread_queue_size 512 -f pulse -i virtual_speaker.monitor \
     -c:v libx264 -preset "${FFMPEG_PRESET:-superfast}" -tune zerolatency \
-    -threads "${FFMPEG_THREADS:-2}" -fps_mode cfr -r "${FPS}" \
+    -threads "${FFMPEG_THREADS:-2}" -vsync cfr -r "${FPS}" \
     -b:v "${BITRATE}" -maxrate "${BITRATE}" -bufsize "${BUFSIZE}" \
     -pix_fmt yuv420p -g "${GOP}" \
     -c:a aac -b:a 128k -ar 44100 -ac 2 \

@@ -328,6 +328,45 @@ public sealed class AutoDirector
     }
 
     /// <summary>
+    /// 响应观众免费 #看 弹幕的低优先级聚焦请求（P3_Ambient，绝不抢占 P0/P1/P2 或人工接管窗，严格遵循 15s 同目标冷却）。
+    /// </summary>
+    public bool RequestViewerLowPriorityFocus(int npcId, string npcName, float x, float z)
+    {
+        if (npcId < 0 || IsYieldedToManual) return false;
+        var req = new DirectorFocusRequest(
+            DirectorFocusPriority.P3_Ambient,
+            $"viewer_npc:{npcId}",
+            npcId,
+            x,
+            z,
+            DirectorFocusScheduler.P3HoldSec,
+            string.IsNullOrWhiteSpace(npcName) ? $"关注市民#{npcId}" : $"观众关注·{npcName}",
+            IsPovProtagonist: false,
+            ShotKind: DirectorShotKind.NpcCloseup,
+            ZoomMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+            EndZoomMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters * 1.06f,
+            PitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+            EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd);
+        bool accepted = _focusScheduler.Submit(req, out bool switchedNow);
+        if (switchedNow)
+        {
+            ApplyShot(new DirectorShotCommand(
+                DirectorShotKind.NpcCloseup,
+                npcId,
+                x,
+                z,
+                MiniatureBattlefieldConfig.SoloPortraitZoomMeters,
+                MiniatureBattlefieldConfig.SoloPortraitPitchStart,
+                HoldDurationSec: DirectorFocusScheduler.P3HoldSec,
+                ReasonLabel: req.ReasonLabel,
+                OrbitSpeedRadPerSec: 0f,
+                EndZoomDistanceMeters: MiniatureBattlefieldConfig.SoloPortraitZoomMeters * 1.06f,
+                EndPitchRad: MiniatureBattlefieldConfig.SoloPortraitPitchEnd));
+        }
+        return accepted;
+    }
+
+    /// <summary>
     /// 响应方案 B 剧情建筑临时高光镜头（断电全景 / 工坊锻造推近 / 雷达锁定前兆方向），结束后自动平滑回归
     /// </summary>
     public bool TriggerStoryCueShot(float x, float z, float zoomMeters, float holdDurationSec, string reasonLabel)

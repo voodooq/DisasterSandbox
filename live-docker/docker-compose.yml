@@ -26,3 +26,21 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
+
+  yt-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    container_name: disaster-sandbox-yt-bridge
+    profiles: ["bridge"]
+    restart: unless-stopped
+    network_mode: host                  # 直连本机 18765(/health) 与 18766(LocalLiveEventGateway)，面板默认监听 18767 防冲突
+    cpus: "0.3"
+    mem_limit: 256m
+    env_file:
+      - .env
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

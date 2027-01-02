@@ -1,0 +1,20 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ADMIN_CONSOLE_BIND=127.0.0.1 \
+    ADMIN_CONSOLE_PORT=18767
+
+RUN groupadd --system bridgegroup && useradd --system --gid bridgegroup --create-home bridgeuser
+
+WORKDIR /app
+COPY requirements-bridge.txt /app/requirements-bridge.txt
+RUN pip install --no-cache-dir -r /app/requirements-bridge.txt
+
+COPY yt_chat_bridge.py /app/yt_chat_bridge.py
+RUN chown -R bridgeuser:bridgegroup /app
+
+USER bridgeuser
+EXPOSE 18767
+
+CMD ["python3", "/app/yt_chat_bridge.py"]

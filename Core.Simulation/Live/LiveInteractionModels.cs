@@ -480,7 +480,9 @@ public enum LiveGatewayCommandKind : byte
 {
     L0Vote = 0,
     L0Predict = 1,
-    L1Event = 2
+    L1Event = 2,
+    L0Focus = 3,
+    AdminCommand = 4
 }
 
 public sealed record LiveGatewayQueuedCommand(
