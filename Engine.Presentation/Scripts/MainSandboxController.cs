@@ -2004,6 +2004,10 @@ public partial class MainSandboxController : Node3D
 		var cfg = WorldScaleConfig.CreatePureAiTown(pureAiPopulation, seed, maxKols, intensityPreset, saboteurMode);
 		cfg.PovArchetype = resolvedPovArchetype;
 		cfg.EnableIdlePerformance = _chkIdlePerformance == null || _chkIdlePerformance.ButtonPressed;
+		cfg.LiveBroadcastMode = _isBroadcastMode;
+		cfg.PreDisasterTimeScale = WorldScaleConfig.ResolvePreDisasterTimeScale(
+			isLiveMode: _isBroadcastMode,
+			rawOverride: System.Environment.GetEnvironmentVariable("LIVE_PRE_DISASTER_TIME_SCALE"));
 
 		bool useAiOriginalDisaster = disasterIdx == 0 && !ballot.HasCategoryVote;
 		IDisasterModule[] modules;

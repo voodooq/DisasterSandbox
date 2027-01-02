@@ -648,6 +648,8 @@ class TestYtChatBridge(unittest.TestCase):
         ]
 
         def fake_get(url: str, headers: Dict[str, str], timeout_sec: float) -> str:
+            self.assertIn("https://www.youtube.com/live_chat?is_popout=1&v=", url)
+            self.assertIn("cUYmd_dS0BA", url)
             self.assertIn("User-Agent", headers)
             self.assertEqual(headers.get("Accept-Language"), "zh-CN,en;q=0.9")
             self.assertEqual(timeout_sec, 10.0)
@@ -721,11 +723,18 @@ class TestYtChatBridge(unittest.TestCase):
             '<script>var ytInitialData = {"liveChatRenderer":{"continuations":['
             '{"reloadContinuationData":{"continuation":"cont_0"}}]}};</script></html>'
         )
+        requested_urls: List[str] = []
+
+        def fake_popout_get(u: str, h: Dict[str, str], t: float) -> str:
+            requested_urls.append(u)
+            return watch_html
+
         reader = bridge.InnertubeLiveChatReader(
             "cUYmd_dS0BA",
-            http_get=lambda u, h, t: watch_html,
+            http_get=fake_popout_get,
             http_post=lambda u, b, h, t: {"continuationContents": {"liveChatContinuation": {"actions": []}}},
         )
+        self.assertEqual(requested_urls, ["https://www.youtube.com/live_chat?is_popout=1&v=cUYmd_dS0BA"])
         self.assertTrue(reader.is_alive())
         self.assertEqual(reader.get(), [])
         self.assertFalse(reader.is_alive())

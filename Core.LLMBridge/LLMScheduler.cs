@@ -585,25 +585,39 @@ public sealed class LLMScheduler : IDisposable
             }
         }
 
-        // 0.4 消费危机破解尝试的客观裁决结果；一旦攻克任意阶段且尚未全破，立刻高优唤醒 2 位持有线索的存活同伴接力推进下一阶段！
+        // 0.4 消费危机破解尝试的客观裁决结果；一旦推进/攻克步骤或启动最终部署，立刻高优唤醒 2 位协作同伴接力！
         while (_completedCrisisEvals.TryDequeue(out var evalItem))
         {
             if (evalItem.ActorId >= 0 && evalItem.ActorId < engine.Agents.Count)
             {
                 int prevAnnounced = engine.CrisisPlan?.Steps.Count(s => s.BottleneckMeetingAnnounced) ?? 0;
+                int prevSolved = engine.CrisisPlan?.SolvedStepCount ?? 0;
+                bool prevDeploy = engine.CrisisPlan?.FinalDeploymentActive ?? false;
+                int prevStartedSteps = engine.CrisisPlan?.Steps.Count(s => s.ProgressPercent > 0) ?? 0;
                 bool advancedStage = engine.ApplyCrisisAttemptEvaluation(engine.Agents[evalItem.ActorId], evalItem.Approach, evalItem.Eval);
                 int nowAnnounced = engine.CrisisPlan?.Steps.Count(s => s.BottleneckMeetingAnnounced) ?? 0;
+                int nowSolved = engine.CrisisPlan?.SolvedStepCount ?? 0;
+                bool nowDeploy = engine.CrisisPlan?.FinalDeploymentActive ?? false;
+                int nowStartedSteps = engine.CrisisPlan?.Steps.Count(s => s.ProgressPercent > 0) ?? 0;
+                bool triggeredCoopRelay = advancedStage
+                    && (nowSolved > prevSolved || (!prevDeploy && nowDeploy) || (engine.Config.LiveBroadcastMode && nowStartedSteps > prevStartedSteps));
 
-                if (advancedStage && engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+                if (triggeredCoopRelay && engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
                 {
+                    string relayReason = nowDeploy && !prevDeploy
+                        ? "最终部署已启动，立即携装备协同加速完工"
+                        : (nowSolved > prevSolved ? "前序难题已突破，立即接力推演下一阶段" : "多人协作步骤已启动，立即前往现场接力");
                     int woke = 0;
                     for (int i = 0; i < engine.Agents.Count && woke < 2; i++)
                     {
                         var peer = engine.Agents[i];
-                        if (!peer.IsAlive || peer.HasEscapedRegion || peer.Id == evalItem.ActorId || peer.KnownClues.Count == 0) continue;
-                        if (Gate.Enqueue(peer.Id, TriggerPriority.P1_KeyRole, "前序难题已突破，立即接力推演下一阶段", _clockSec, bypassCooldown: true))
+                        if (!peer.IsAlive || peer.HasEscapedRegion || peer.Id == evalItem.ActorId) continue;
+                        bool eligible = peer.KnownClues.Count > 0
+                            || (engine.Config.LiveBroadcastMode && (peer.EquippedTool != null || peer.IsKol || CrisisSolutionPlan.IsSpecialistOccupation(peer.Occupation)));
+                        if (!eligible) continue;
+                        if (Gate.Enqueue(peer.Id, TriggerPriority.P1_KeyRole, relayReason, _clockSec, bypassCooldown: true))
                         {
-                            peer.PushMemory(engine.ElapsedSimHours, $"获悉前序危机难题已突破（当前进度 {engine.CrisisPlan.SolvedStepCount}/{engine.CrisisPlan.TotalStepCount}），需立即结合已有线索推进剩余未解阶段！", 0.92f);
+                            peer.PushMemory(engine.ElapsedSimHours, $"获悉危机协作新进展（当前进度 {engine.CrisisPlan.SolvedStepCount}/{engine.CrisisPlan.TotalStepCount}），需立即结合已有线索/装备协同推进！", 0.92f);
                             woke++;
                         }
                     }
@@ -1672,6 +1686,13 @@ public sealed class LLMScheduler : IDisposable
 
         string? kaijuThreat = engine.ActiveKaijuModule?.BuildCompactThreatBriefForAi(me);
         string? cityInfra = engine.StoryBuildings.BuildCompactInfraHint(me);
+        if (engine.Config.LiveBroadcastMode && engine.RemainingCountdownHours > 0f && me.SuppliesDays >= SimulationEngine.LiveHoardSuppressFoodDays && me.SuppliesDays < 2.5f)
+        {
+            string foodTip = $"粮足({me.SuppliesDays:F1}天),勿再囤粮请赴解谜/工坊/资料馆";
+            cityInfra = string.IsNullOrEmpty(cityInfra) ? foodTip : $"{cityInfra}/{foodTip}";
+            if (cityInfra.Length > 64) cityInfra = cityInfra[..64];
+        }
+        string? crisisBottleneck = BuildCrisisBottleneckForNpc(engine, me);
 
         return new
         {
@@ -1681,6 +1702,7 @@ public sealed class LLMScheduler : IDisposable
             evacHub = showEvacHub ? engine.Helipad.BuildBriefForAi(engine.RemainingCountdownHours, me, crisisStillActive, crisisProgress) : null,
             supermarketStock,
             cityInfra,
+            crisisBottleneck,
             kaijuThreat,
             nearbyCars,
             coLocatedPeers = coLocatedPeers.Count > 0 ? coLocatedPeers : null,
@@ -1787,6 +1809,57 @@ public sealed class LLMScheduler : IDisposable
         var arr = new string[take];
         for (int i = 0; i < take; i++) arr[i] = list[i].Text;
         return arr;
+    }
+
+    /// <summary>
+    /// 在动态 user JSON 中向专家/KOL/协作市民紧凑暴露当前活跃危机瓶颈坐标与推进者（零改动静态 System Prompt）。
+    /// 非灾前、已解完或低利他独行路人返回 null 以节省 Token。
+    /// </summary>
+    public static string? BuildCrisisBottleneckForNpc(SimulationEngine engine, NPCAgent me)
+    {
+        if (engine.RemainingCountdownHours <= 0f || engine.CrisisPlan == null || engine.CrisisPlan.IsFullySolved)
+            return null;
+
+        bool isRelevant = me.IsKol
+            || me.IsPovProtagonist
+            || me.FollowingKolId.HasValue
+            || CrisisSolutionPlan.IsSpecialistOccupation(me.Occupation)
+            || me.Traits.Altruism >= 0.50f;
+        if (!isRelevant) return null;
+
+        var active = engine.CrisisPlan.GetCurrentActiveStep();
+        if (active == null) return null;
+
+        var layout = engine.Layout;
+        int cityTools = 0;
+        for (int i = 0; i < engine.Agents.Count; i++)
+            if (engine.Agents[i].IsAlive && engine.Agents[i].EquippedTool != null)
+                cityTools++;
+
+        bool needsTool = active.RequiresToolOrResearch || cityTools < engine.CrisisPlan.DifficultySpec.RequiredFinalTools;
+        bool needsClues = engine.CrisisPlan.ValidPublicClueCount < engine.CrisisPlan.GetRequiredPublicCluesForStep(active.StepIndex);
+        string venue = needsTool
+            ? $"工坊workshop({layout.WorkshopPoint.X:F0},{layout.WorkshopPoint.Z:F0})"
+            : $"资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0})";
+        if (needsClues && needsTool)
+            venue += $"·资料馆library({layout.LibraryPoint.X:F0},{layout.LibraryPoint.Z:F0})";
+        if (engine.RemainingCountdownHours <= 12f && !engine.StoryBuildings.RadarOmenLocked)
+            venue += $"·雷达radar_station({layout.RadarStationPoint.X:F0},{layout.RadarStationPoint.Z:F0})";
+
+        NPCAgent? lead = null;
+        if (engine.Torch.IsActive && engine.Torch.CurrentBearerNpcId >= 0 && engine.Torch.CurrentBearerNpcId < engine.Agents.Count)
+            lead = engine.Agents[engine.Torch.CurrentBearerNpcId];
+        if ((lead == null || !lead.IsAlive) && active.LastContributorNpcId >= 0 && active.LastContributorNpcId < engine.Agents.Count)
+            lead = engine.Agents[active.LastContributorNpcId];
+        if (lead == null || !lead.IsAlive)
+            lead = engine.Agents.FirstOrDefault(a => a.IsAlive && a.IsKol);
+
+        string leadTag = (lead != null && lead.IsAlive && lead.Id != me.Id)
+            ? $"·主导:{lead.Name}({lead.X:F0},{lead.Z:F0})"
+            : string.Empty;
+
+        string summary = $"步{active.StepIndex}[{active.GoalTitle}]{active.ProgressPercent}%→赴{venue}{leadTag}";
+        return summary.Length > 92 ? summary[..92] : summary;
     }
 
     /// <summary>
@@ -1908,8 +1981,8 @@ public sealed class LLMScheduler : IDisposable
                 npc.PushMemory(engine.ElapsedSimHours, $"[目击] {item.Directive.VisualObservation}", 0.78f);
 
             // 0. 纯 AI 直接行动执行：完全由该 NPC 自己的大模型亲口拍板动作、自由路线规划与去向；
-            //    仅当随身口粮已远超近期/灾前时间范围时，拦截惯性“再跑超市囤粮”的物理扎堆指令（不篡改真实台词）
-            bool hasAbundantFood = engine.HasAbundantFood(npc);
+            //    仅当随身口粮已充足（直播紧凑模式灾前 >= 1.5 天，非直播沿用 HasAbundantFood）时，拦截惯性“再跑超市囤粮”的物理扎堆指令
+            bool hasAbundantFood = engine.ShouldSuppressRedundantHoarding(npc);
             AutonomousMovePlan? effectiveMovePlan = item.Directive.MovePlan;
             string effectiveIntent = item.Directive.TargetIntent;
             if (hasAbundantFood)
@@ -2056,6 +2129,8 @@ public sealed class LLMScheduler : IDisposable
                 if (!string.IsNullOrWhiteSpace(item.Directive.SharedClue)
                     && engine.CrisisPlan.TryAddPublicClue(item.Directive.SharedClue))
                 {
+                    if (engine.Config.LiveBroadcastMode)
+                        engine.BroadcastOrganicClueToNearbyAndTeam(npc, item.Directive.SharedClue);
                     engine.PushWorldFeedEvent(
                         WorldFeedKind.Milestone,
                         "craft_idea",
@@ -2255,8 +2330,30 @@ public sealed class LLMScheduler : IDisposable
                     MobilityUtility = rawTool.MobilityUtility,
                     Durability = 1.0f
                 };
-                engine.EquipAndBroadcastTool(npc, boundTool);
-                npc.TriggerTaskPerformance(NpcTaskKind.Repair, 24.0f);
+                if (engine.EquipAndBroadcastTool(npc, boundTool))
+                {
+                    npc.TriggerTaskPerformance(NpcTaskKind.Repair, 24.0f * engine.CrisisDurationMultiplier);
+                    if (engine.RemainingCountdownHours > 0f && engine.CrisisPlan != null && !engine.CrisisPlan.IsFullySolved)
+                    {
+                        int wokePeers = 0;
+                        int? creatorKol = npc.IsKol ? npc.Id : npc.FollowingKolId;
+                        for (int wi = 0; wi < agents.Count && wokePeers < 2; wi++)
+                        {
+                            var wp = agents[wi];
+                            if (!wp.IsAlive || wp.HasEscapedRegion || wp.Id == npc.Id) continue;
+                            float wdx = wp.X - npc.X;
+                            float wdz = wp.Z - npc.Z;
+                            bool nearOrTeam = (wdx * wdx + wdz * wdz) <= 60f * 60f
+                                || (creatorKol.HasValue && (wp.Id == creatorKol.Value || wp.FollowingKolId == creatorKol.Value));
+                            if (!nearOrTeam && !wp.IsKol && !CrisisSolutionPlan.IsSpecialistOccupation(wp.Occupation)) continue;
+                            if (Gate.Enqueue(wp.Id, TriggerPriority.P1_KeyRole, $"响应{npc.Name}制成【{boundTool.Name}】，立即汇合协同破局", _clockSec, bypassCooldown: true))
+                            {
+                                wp.PushMemory(engine.ElapsedSimHours, $"{npc.Occupation}{npc.Name} 已制成工具【{boundTool.Name}】({npc.X:F0},{npc.Z:F0})，可立即汇合推进危机攻坚！", 0.90f);
+                                wokePeers++;
+                            }
+                        }
+                    }
+                }
             }
 
             // 3. 大模型驱动 KOL 自主外交与权谋暗算
@@ -2799,15 +2896,17 @@ public sealed class LLMScheduler : IDisposable
                     cityTools++;
             int qualifiedKols = CrisisSolutionPlan.CountQualifiedKols(agents);
 
+            int minGainedClues = engine.Config.LiveBroadcastMode ? 1 : 2;
+            double clueWakeCooldown = engine.Config.LiveBroadcastMode ? 15.0 : 25.0;
             NPCAgent? bestClueHolder = null;
             int bestScore = 0;
             for (int i = 0; i < count; i++)
             {
                 var a = agents[i];
-                if (!a.IsAlive || a.HasEscapedRegion || a.KnownClues.Count < 2) continue;
+                if (!a.IsAlive || a.HasEscapedRegion || a.KnownClues.Count < minGainedClues) continue;
                 int gained = a.KnownClues.Count - a.LastThoughtClueCount;
-                if (gained < 2) continue;
-                if (_clockSec - a.LastClueWakeupClockSec < 25.0) continue;
+                if (gained < minGainedClues) continue;
+                if (_clockSec - a.LastClueWakeupClockSec < clueWakeCooldown) continue;
 
                 bool isSpec = CrisisSolutionPlan.IsSpecialistOccupation(a.Occupation);
                 bool hasTool = a.EquippedTool != null;

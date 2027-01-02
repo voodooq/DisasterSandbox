@@ -59,6 +59,35 @@ public sealed class WorldScaleConfig
     /// </summary>
     public Narrative.ProtagonistArchetype PovArchetype { get; set; } = Narrative.ProtagonistArchetype.None;
     /// <summary>
+    /// 直播观演模式开关（默认 false，确保无头/科研基准局完全不受影响；开启后启用紧凑 20 分钟节奏与协作提速）
+    /// </summary>
+    public bool LiveBroadcastMode { get; set; } = false;
+    /// <summary>
+    /// 灾前倒计时时间倍率（默认 1.0；直播模式下通过 ResolvePreDisasterTimeScale 解析 LIVE_PRE_DISASTER_TIME_SCALE，默认 2.5，钳位 [0.5, 5.0]）
+    /// </summary>
+    public float PreDisasterTimeScale { get; set; } = 1.0f;
+
+    public const float DefaultLivePreDisasterTimeScale = 2.5f;
+    public const float MinPreDisasterTimeScale = 0.5f;
+    public const float MaxPreDisasterTimeScale = 5.0f;
+
+    /// <summary>
+    /// 解析 LIVE_PRE_DISASTER_TIME_SCALE 环境变量：
+    /// 直播模式默认 2.5，非直播无头/科研模式默认 1.0，有效数值严格钳位 [0.5, 5.0]。
+    /// </summary>
+    public static float ResolvePreDisasterTimeScale(bool isLiveMode, string? rawOverride = null)
+    {
+        float fallback = isLiveMode ? DefaultLivePreDisasterTimeScale : 1.0f;
+        if (string.IsNullOrWhiteSpace(rawOverride))
+            return fallback;
+        if (!float.TryParse(rawOverride.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+            || float.IsNaN(parsed) || float.IsInfinity(parsed))
+        {
+            return fallback;
+        }
+        return Math.Clamp(parsed, MinPreDisasterTimeScale, MaxPreDisasterTimeScale);
+    }
+    /// <summary>
     /// P1 B 层空档表演开关（默认开启）：仅写 VisualOffset/VisualHeading/VisualPose，严禁修改逻辑坐标与世界状态；
     /// 科研基准局可设为 false 一键关闭。
     /// </summary>

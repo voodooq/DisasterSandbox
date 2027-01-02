@@ -205,7 +205,8 @@ public sealed class StoryBuildingsState
         CraftedTool tool,
         CityLayout layout,
         float elapsedSimHours,
-        Action<StoryBuildingEvent>? emit)
+        Action<StoryBuildingEvent>? emit,
+        bool compactLivePacing = false)
     {
         if (WorkshopParts <= 0) return tool;
         float dx = inventor.X - layout.WorkshopPoint.X;
@@ -213,7 +214,7 @@ public sealed class StoryBuildingsState
         if (dx * dx + dz * dz > 18f * 18f) return tool;
 
         WorkshopParts = Math.Max(0, WorkshopParts - 1);
-        WorkshopCraftPulseSec = 4.0f;
+        WorkshopCraftPulseSec = compactLivePacing ? 2.5f : 4.0f;
         WorkshopCraftProgressRatio = 1.0f;
         WorkshopLastCrafterId = inventor.Id;
 
@@ -231,7 +232,7 @@ public sealed class StoryBuildingsState
             Durability = 1.0f
         };
 
-        inventor.TriggerTaskPerformance(NpcTaskKind.Repair, 14.0f);
+        inventor.TriggerTaskPerformance(NpcTaskKind.Repair, compactLivePacing ? 8.5f : 14.0f);
         inventor.PushMemory(elapsedSimHours, $"在五金工坊消耗 1 份备件强化【{upgraded.Name}】（余备件 {WorkshopParts} 份）", 0.88f);
         emit?.Invoke(new StoryBuildingEvent(
             StoryBuildingEventKind.WorkshopCrafted,
@@ -274,8 +275,15 @@ public sealed class StoryBuildingsState
         string omenSummary,
         float omenFocusX,
         float omenFocusZ,
-        Action<StoryBuildingEvent>? emit)
+        Action<StoryBuildingEvent>? emit,
+        bool compactLivePacing = false)
     {
+        // 直播紧凑模式下各类建筑动作时长与冷却统一缩短约 40%，非直播模式保持 1.0x 原样
+        float durationMul = compactLivePacing ? 0.60f : 1.0f;
+        float pharmacyCooldown = 0.8f * durationMul;
+        float radarCooldown = 1.0f * durationMul;
+        float carRepairCooldown = 1.5f * durationMul;
+
         if (WorkshopCraftPulseSec > 0f)
         {
             WorkshopCraftPulseSec = MathF.Max(0f, WorkshopCraftPulseSec - dtSec);
@@ -300,7 +308,7 @@ public sealed class StoryBuildingsState
                 if (pdx * pdx + pdz * pdz <= interactR2)
                 {
                     bool needsMed = a.IsBleeding || a.Health < 0.85f || a.Panic > 0.45f;
-                    if (needsMed && (!_lastPharmacyUseSimHour.TryGetValue(a.Id, out float lastMed) || elapsedSimHours - lastMed >= 0.8f))
+                    if (needsMed && (!_lastPharmacyUseSimHour.TryGetValue(a.Id, out float lastMed) || elapsedSimHours - lastMed >= pharmacyCooldown))
                     {
                         PharmacyStock = Math.Max(0, PharmacyStock - 1);
                         _lastPharmacyUseSimHour[a.Id] = elapsedSimHours;
@@ -309,7 +317,7 @@ public sealed class StoryBuildingsState
                         a.BleedingSeverity = 0f;
                         a.Health = MathF.Min(1f, a.Health + 0.22f);
                         a.Panic = MathF.Max(0f, a.Panic - 0.25f);
-                        a.TriggerTaskPerformance(NpcTaskKind.Medical, 12.0f);
+                        a.TriggerTaskPerformance(NpcTaskKind.Medical, 12.0f * durationMul);
                         a.PushMemory(elapsedSimHours, $"在社区药店领到应急药品并完成包扎（余药 {PharmacyStock} 份）", 0.84f);
 
                         if (PharmacyStock <= 0 && !PharmacyDepletedAnnounced)
@@ -341,9 +349,11 @@ public sealed class StoryBuildingsState
                         || a.Occupation.Contains("工程", StringComparison.Ordinal)
                         || a.Occupation.Contains("通信", StringComparison.Ordinal)
                         || a.Occupation.Contains("汽修", StringComparison.Ordinal);
-                    float repairRate = isTech ? 14.0f : 5.0f;
+                    float repairRate = isTech
+                        ? (compactLivePacing ? 23.0f : 14.0f)
+                        : (compactLivePacing ? 8.5f : 5.0f);
                     PowerIntegrity = MathF.Min(100f, PowerIntegrity + repairRate * dtSec);
-                    a.TriggerTaskPerformance(NpcTaskKind.Repair, 8.0f);
+                    a.TriggerTaskPerformance(NpcTaskKind.Repair, 8.0f * durationMul);
                     if (PowerIntegrity >= 100f)
                     {
                         PowerOnline = true;
@@ -366,18 +376,18 @@ public sealed class StoryBuildingsState
             float rdx = a.X - layout.RadarStationPoint.X;
             float rdz = a.Z - layout.RadarStationPoint.Z;
             if (rdx * rdx + rdz * rdz <= interactR2
-                && (!_lastRadarScanSimHour.TryGetValue(a.Id, out float lastScan) || elapsedSimHours - lastScan >= 1.0f))
+                && (!_lastRadarScanSimHour.TryGetValue(a.Id, out float lastScan) || elapsedSimHours - lastScan >= radarCooldown))
             {
                 bool omenReady = hasActiveOmen || (remainingCountdownHours > 0f && remainingCountdownHours <= 12.0f);
                 if (omenReady && !RadarOmenLocked)
                 {
                     RadarOmenLocked = true;
-                    RadarPulseSec = 8.0f;
+                    RadarPulseSec = compactLivePacing ? 5.0f : 8.0f;
                     RadarOmenSummary = string.IsNullOrWhiteSpace(omenSummary)
                         ? "海岸雷达锁定外围异常波动，请高度戒备"
                         : omenSummary;
                     _lastRadarScanSimHour[a.Id] = elapsedSimHours;
-                    a.TriggerTaskPerformance(NpcTaskKind.Research, 12.0f);
+                    a.TriggerTaskPerformance(NpcTaskKind.Research, 12.0f * durationMul);
                     string modeNote = PowerOnline ? "雷达远程确认" : "断电降级目视核查";
                     a.PushMemory(elapsedSimHours, $"在海岸观潮哨({modeNote})锁定前兆：{RadarOmenSummary}", 0.92f);
                     emit?.Invoke(new StoryBuildingEvent(
@@ -395,8 +405,8 @@ public sealed class StoryBuildingsState
                 if (PowerOnline && crisisPlan != null && TryDebunkOnePoisonedClue(crisisPlan, out string debunked))
                 {
                     _lastRadarScanSimHour[a.Id] = elapsedSimHours;
-                    RadarPulseSec = MathF.Max(RadarPulseSec, 4.5f);
-                    a.TriggerTaskPerformance(NpcTaskKind.Research, 10.0f);
+                    RadarPulseSec = MathF.Max(RadarPulseSec, compactLivePacing ? 3.0f : 4.5f);
+                    a.TriggerTaskPerformance(NpcTaskKind.Research, 10.0f * durationMul);
                     a.PushMemory(elapsedSimHours, $"海岸雷达比对实测数据，证伪假线索：{debunked}", 0.88f);
                     emit?.Invoke(new StoryBuildingEvent(
                         StoryBuildingEventKind.RadarClueDebunked,
@@ -422,7 +432,7 @@ public sealed class StoryBuildingsState
                 float vdx = v.X - layout.WorkshopPoint.X;
                 float vdz = v.Z - layout.WorkshopPoint.Z;
                 if (vdx * vdx + vdz * vdz > carRepairR2) continue;
-                if (_lastVehicleRepairSimHour.TryGetValue(v.Id, out float lastRep) && elapsedSimHours - lastRep < 1.5f)
+                if (_lastVehicleRepairSimHour.TryGetValue(v.Id, out float lastRep) && elapsedSimHours - lastRep < carRepairCooldown)
                     continue;
 
                 WorkshopParts = Math.Max(0, WorkshopParts - 1);

@@ -1116,7 +1116,7 @@ class InnertubeLiveChatReader:
         self._bootstrap()
 
     def _bootstrap(self) -> None:
-        url = f"https://www.youtube.com/watch?v={self.video_id}"
+        url = f"https://www.youtube.com/live_chat?is_popout=1&v={self.video_id}"
         headers = {
             "User-Agent": DESKTOP_USER_AGENT,
             "Accept-Language": INNERTUBE_ACCEPT_LANGUAGE,

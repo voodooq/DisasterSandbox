@@ -197,8 +197,24 @@ public sealed class SimulationEngine
     public int TotalAiDecisionsCount { get; set; }
     public int CrisisEvalCallsCount { get; set; }
     public int CrisisEvalSkippedCount { get; set; }
+    /// <summary>
+    /// 有效灾前倒计时时间倍率（钳位 [0.5, 5.0]；非直播默认 1.0，直播默认 2.5，仅作用于灾前 T &gt; 0）
+    /// </summary>
+    public float EffectivePreDisasterTimeScale =>
+        Math.Clamp(Config.PreDisasterTimeScale, WorldScaleConfig.MinPreDisasterTimeScale, WorldScaleConfig.MaxPreDisasterTimeScale);
+
+    /// <summary>
+    /// 协作物理时长与冷却倍率：直播紧凑模式统一缩短 40%（0.60x），非直播保持 1.0x 原样
+    /// </summary>
+    public float CrisisDurationMultiplier => Config.LiveBroadcastMode ? 0.60f : 1.0f;
+
+    /// <summary>
+    /// 有机线索广播半径（米）：直播模式扩大至 48m 并自动共享给同阵营 KOL/追随者
+    /// </summary>
+    public float OrganicClueBroadcastRadiusMeters => Config.LiveBroadcastMode ? 48f : 18f;
+
     public float ThoughtDeltaHours => PreDisasterThoughtBudget > 0
-        ? MathF.Max(0.01f, Config.CountdownHours / PreDisasterThoughtBudget)
+        ? MathF.Max(0.01f, (Config.CountdownHours / PreDisasterThoughtBudget) * EffectivePreDisasterTimeScale)
         : 0.1f;
 
     /// <summary>
@@ -207,6 +223,7 @@ public sealed class SimulationEngine
     /// <summary>单人随身口粮硬上限（天）与“已充足无需再挤超市”基础阈值（天）</summary>
     public const float MaxCarryFoodDays = 5.0f;
     public const float AbundantFoodDaysThreshold = 3.5f;
+    public const float LiveHoardSuppressFoodDays = 1.5f;
 
     /// <summary>
     /// 判定市民当前随身口粮是否已远超近期/灾前时间范围，避免满粮市民继续拥堵超市门口领粮分粮。
@@ -220,6 +237,55 @@ public sealed class SimulationEngine
             return npc.SuppliesDays >= MathF.Max(2.5f, remainDays * 2.0f);
         }
         return false;
+    }
+
+    /// <summary>
+    /// 调度层冗余囤粮抑制：直播紧凑模式下灾前随身口粮 &gt;= 1.5 天即抑制惯性跑超市囤粮，把更多思考回合用于解谜协作；
+    /// 非直播科研/基准模式严格沿用 HasAbundantFood。
+    /// </summary>
+    public bool ShouldSuppressRedundantHoarding(NPCAgent npc)
+    {
+        if (HasAbundantFood(npc)) return true;
+        return Config.LiveBroadcastMode && RemainingCountdownHours > 0f && npc.SuppliesDays >= LiveHoardSuppressFoodDays;
+    }
+
+    /// <summary>
+    /// 有机线索共享：将已获取的有效线索（剔除 [已证伪]）扩散给指定半径内的存活同伴及同阵营 KOL/追随者，
+    /// 严格遵守单人 16 条上限与物理存活约束（不瞬移、不作弊、不伪造隐藏线索）。
+    /// </summary>
+    public int BroadcastOrganicClueToNearbyAndTeam(NPCAgent source, string clue)
+    {
+        if (!source.IsAlive || string.IsNullOrWhiteSpace(clue)) return 0;
+        if (clue.StartsWith("[已证伪]", StringComparison.Ordinal)) return 0;
+
+        int shared = 0;
+        float radius = OrganicClueBroadcastRadiusMeters;
+        float r2 = radius * radius;
+        int? teamKolId = source.IsKol ? source.Id : source.FollowingKolId;
+
+        for (int i = 0; i < Agents.Count; i++)
+        {
+            var peer = Agents[i];
+            if (!peer.IsAlive || peer.Id == source.Id || peer.HasEscapedRegion || peer.KnownClues.Count >= 16)
+                continue;
+            if (peer.KnownClues.Contains(clue)) continue;
+
+            float dx = peer.X - source.X;
+            float dz = peer.Z - source.Z;
+            bool inRange = (dx * dx + dz * dz) <= r2 && peer.ShelteredInId == source.ShelteredInId;
+            bool sameTeam = teamKolId.HasValue && (peer.Id == teamKolId.Value || peer.FollowingKolId == teamKolId.Value);
+            if (!inRange && !sameTeam) continue;
+
+            peer.KnownClues.Add(clue);
+            peer.PushMemory(
+                ElapsedSimHours,
+                sameTeam && !inRange
+                    ? $"收到同阵营同伴 {source.Name} 同步的关键线索：{clue}"
+                    : $"听到身旁 {source.Name} 共享的关键线索：{clue}",
+                0.86f);
+            shared++;
+        }
+        return shared;
     }
 
     public float SupermarketInitialStockDays { get; private set; }
@@ -867,7 +933,7 @@ public sealed class SimulationEngine
             closingRescueTriggered = true;
         }
 
-        float cooldownHours = MathF.Max(0f, CrisisPlan.DifficultySpec.StepCooldownHours);
+        float cooldownHours = MathF.Max(0f, CrisisPlan.DifficultySpec.StepCooldownHours) * CrisisDurationMultiplier;
         string frictionNote = string.Empty;
         if (delta > 0 && step.ProgressPercent > 0)
         {
@@ -1022,7 +1088,7 @@ public sealed class SimulationEngine
             }
 
             step.ProgressPercent = projectedProgress;
-            actor.TriggerTaskPerformance(InferCrisisTaskKind(step, actor), 22.0f);
+            actor.TriggerTaskPerformance(InferCrisisTaskKind(step, actor), 22.0f * CrisisDurationMultiplier);
             if (delta > 0 || recordedNewRelayContributor)
             {
                 step.ContributorNpcIds.Add(actor.Id);
@@ -1040,11 +1106,11 @@ public sealed class SimulationEngine
             {
                 if (isFinalExecStep && CrisisPlan.DifficultySpec.FinalDeploymentHours > 0.01f)
                 {
-                    // 物理执行摩擦 2：最终全城执行步不再 0 秒瞬间胜利，而是进入真实的物理部署倒计时（2.0~3.8 模拟小时）！
+                    // 物理执行摩擦 2：最终全城执行步不再 0 秒瞬间胜利，而是进入真实的物理部署倒计时（直播紧凑模式缩短 40%）！
                     if (!CrisisPlan.FinalDeploymentActive)
                     {
                         CrisisPlan.FinalDeploymentActive = true;
-                        CrisisPlan.FinalDeploymentRequiredHours = CrisisPlan.DifficultySpec.FinalDeploymentHours;
+                        CrisisPlan.FinalDeploymentRequiredHours = CrisisPlan.DifficultySpec.FinalDeploymentHours * CrisisDurationMultiplier;
                         CrisisPlan.FinalDeploymentElapsedHours = 0f;
                         CrisisPlan.FinalDeploymentLeadSummary = $"{actor.Occupation}{actor.Name}";
                         startedDeploymentNow = true;
@@ -1136,8 +1202,10 @@ public sealed class SimulationEngine
                 if (!actor.KnownClues.Contains(unlocked))
                 {
                     actor.KnownClues.Add(unlocked);
-                    if (actor.KnownClues.Count > 6) actor.KnownClues.RemoveAt(0);
+                    if (actor.KnownClues.Count > 16) actor.KnownClues.RemoveAt(0);
                 }
+                if (Config.LiveBroadcastMode)
+                    BroadcastOrganicClueToNearbyAndTeam(actor, unlocked);
             }
         }
 
@@ -1462,7 +1530,9 @@ public sealed class SimulationEngine
         else if (inventor.SuppliesDays >= 0.65f)
             inventor.SuppliesDays -= 0.35f;
 
-        tool = StoryBuildings.TryApplyWorkshopCraftBonus(inventor, tool, Layout, ElapsedSimHours, EmitStoryBuildingEvent);
+        tool = StoryBuildings.TryApplyWorkshopCraftBonus(
+            inventor, tool, Layout, ElapsedSimHours, EmitStoryBuildingEvent,
+            compactLivePacing: Config.LiveBroadcastMode);
         inventor.EquippedTool = tool;
         inventor.ToolsCraftedCount++;
         Kols.RecordInvention(tool);
@@ -1656,6 +1726,15 @@ public sealed class SimulationEngine
                         auth = Math.Clamp(auth + 0.08f, 0f, 1f);
                         conf = Math.Clamp(conf - 0.08f, 0f, 1f);
                         break;
+                }
+
+                // 直播紧凑模式下适度提升基础协作倾向（不额外消耗随机数流），仍保留约 20% 低利他/高怀疑市民维持真实戏剧冲突
+                if (cfg.LiveBroadcastMode)
+                {
+                    if (role is AgentRole.Doctor or AgentRole.CommunityLeader)
+                        altr = MathF.Max(altr, 0.65f);
+                    else if (altr >= 0.25f && skep < 0.72f)
+                        altr = Math.Clamp(altr + 0.16f, 0.35f, 1.0f);
                 }
 
                 traits = new AgentTraits
@@ -1852,6 +1931,20 @@ public sealed class SimulationEngine
         float dtHours = quotaClockHoldingPreDisaster ? 0f : (dtSec * simHoursPerSec);
         if (dtHours > 0f)
         {
+            if (RemainingCountdownHours > 0f)
+            {
+                float scaledPre = dtHours * EffectivePreDisasterTimeScale;
+                // 仅对灾前 T>0 区间应用时间倍率；跨过零点后的灾后区间严格按 1.0x 原速推进，且保留负数灾后时钟
+                if (scaledPre <= RemainingCountdownHours)
+                {
+                    dtHours = scaledPre;
+                }
+                else
+                {
+                    float preFraction = RemainingCountdownHours / scaledPre;
+                    dtHours = RemainingCountdownHours + dtHours * (1f - preFraction);
+                }
+            }
             ElapsedSimHours += dtHours;
             RemainingCountdownHours -= dtHours;
         }
@@ -2074,7 +2167,8 @@ public sealed class SimulationEngine
             Layout, Agents, Vehicles, CrisisPlan,
             RemainingCountdownHours, ElapsedSimHours, dtSec,
             hasActiveOmen, omenSummary, omenFx, omenFz,
-            EmitStoryBuildingEvent);
+            EmitStoryBuildingEvent,
+            compactLivePacing: Config.LiveBroadcastMode);
         StepSheltersAndRegionalEscape(dtSec, dtHours);
 
         // 5.5 结算 NPC 自制武器与工具的 5 维物理抗灾效果（灭火 / 抗疫救治 / 反杀僵尸 / 抛锚车现场加油）
@@ -4700,7 +4794,8 @@ public sealed class SimulationEngine
             {
                 if (RemainingCountdownHours > 0f && CrisisPlan != null && CrisisPlan.DiscoveredClues.Count > 0 && a.KnownClues.Count < 16)
                 {
-                    if (!_lastLibraryBriefSimHour.TryGetValue(a.Id, out float lastHr) || (ElapsedSimHours - lastHr) >= 1.2f)
+                    float libCooldown = 1.2f * CrisisDurationMultiplier;
+                    if (!_lastLibraryBriefSimHour.TryGetValue(a.Id, out float lastHr) || (ElapsedSimHours - lastHr) >= libCooldown)
                     {
                         string? unread = null;
                         for (int c = 0; c < CrisisPlan.DiscoveredClues.Count; c++)
@@ -4716,8 +4811,10 @@ public sealed class SimulationEngine
                         {
                             a.KnownClues.Add(unread);
                             _lastLibraryBriefSimHour[a.Id] = ElapsedSimHours;
-                            a.TriggerTaskPerformance(NpcTaskKind.Research, 10.0f);
+                            a.TriggerTaskPerformance(NpcTaskKind.Research, 10.0f * CrisisDurationMultiplier);
                             a.PushMemory(ElapsedSimHours, $"在抗灾资料馆核对公开简报：{unread}", 0.80f);
+                            if (Config.LiveBroadcastMode)
+                                BroadcastOrganicClueToNearbyAndTeam(a, unread);
                         }
                     }
                 }
@@ -5514,7 +5611,7 @@ public sealed class SimulationEngine
                                      && (a.Traits.Altruism >= 0.42f || a.Role is AgentRole.Doctor or AgentRole.Police or AgentRole.CommunityLeader);
             if (!hasClue && !canTeachInsight && !canOfferMutualAid) continue;
 
-            _spatial.QueryRadius(a, 18f, _neighborBuf);
+            _spatial.QueryRadius(a, Config.LiveBroadcastMode ? 32f : 18f, _neighborBuf);
             bool exchangedClueThisNpc = false;
             bool taughtInsightThisNpc = false;
             bool helpedDistressedThisNpc = false;
@@ -5526,12 +5623,12 @@ public sealed class SimulationEngine
                 // 物理隔离：密封地堡内外不可隔墙塞粮或街头换线索（仅允许同处地堡内或同处室外互动）
                 if (a.ShelteredInId != b.ShelteredInId) continue;
 
-                // 1) 面对面交换危机碎片线索（每对市民冷却 >= 1.0h 且容量 16 条，防止满 6 条丢旧捡回导致同小时无限乒乓互刷）
+                // 1) 面对面交换危机碎片线索（每对市民冷却 >= 1.0h，直播紧凑模式缩短至 0.60h，容量 16 条）
                 if (hasClue && !exchangedClueThisNpc)
                 {
                     var pairKey = a.Id < b.Id ? (a.Id, b.Id) : (b.Id, a.Id);
                     if (_pairClueExchangeSimHour.TryGetValue(pairKey, out float lastExHour)
-                        && ElapsedSimHours - lastExHour < 1.0f)
+                        && ElapsedSimHours - lastExHour < 1.0f * CrisisDurationMultiplier)
                     {
                         continue;
                     }
@@ -5553,6 +5650,8 @@ public sealed class SimulationEngine
                         a.LastMetNpcId = b.Id; a.LastMetSimHour = ElapsedSimHours;
                         b.LastMetNpcId = a.Id; b.LastMetSimHour = ElapsedSimHours;
                         CrisisPlan!.TryAddPublicClue(newClue);
+                        if (Config.LiveBroadcastMode)
+                            BroadcastOrganicClueToNearbyAndTeam(b, newClue);
 
                         a.PushMemory(ElapsedSimHours, $"与 {b.Occupation}{b.Name} 街头会面，分享了关键灾难线索", 0.85f);
                         b.PushMemory(ElapsedSimHours, $"与 {a.Occupation}{a.Name} 会面得知线索：{newClue}", 0.90f);
@@ -6554,7 +6653,7 @@ public sealed class SimulationEngine
         npc.RequestedStudyCaseCode = string.Empty;
         npc.ArchiveStudyCount++;
         npc.ArchiveStudyPendingAiDigest = true;
-        npc.TriggerTaskPerformance(NpcTaskKind.Research, 24.0f);
+        npc.TriggerTaskPerformance(NpcTaskKind.Research, 24.0f * CrisisDurationMultiplier);
         ArchiveStudiesThisRun++;
 
         // 仅在记忆栏写极简借阅记录，绝不把整卷原文复制进 Memories 防止二次撑大上下文！
