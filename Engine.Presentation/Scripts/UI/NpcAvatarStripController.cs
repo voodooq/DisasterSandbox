@@ -82,6 +82,13 @@ public sealed partial class NpcAvatarStripController
 			}
 		}
 
+		private static readonly StyleBoxFlat NamePillStyle = new()
+		{
+			BgColor = new Color(0.03f, 0.05f, 0.08f, 0.86f),
+			CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4,
+			CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4
+		};
+
 		private static Color ToGrayscale(Color c, float scale = 1f, float alpha = 1f)
 		{
 			float lum = Math.Clamp((c.R * 0.299f + c.G * 0.587f + c.B * 0.114f) * scale, 0f, 1f);
@@ -210,16 +217,20 @@ public sealed partial class NpcAvatarStripController
 			if (DeviceKind != 0)
 				DrawDeviceBadge(c + new Vector2(-14.4f, 10.6f), DeviceKind, ActiveTaskKind, desaturated: !IsAlive);
 
-			// 恢复原生像素缩放绘制姓名标签，保证任何自适应尺寸下字体都锐利清晰
+			// 恢复原生像素缩放绘制高对比姓名底条与纯白锐利文字（确保 720p + H.264 压缩下依然一眼可读）
 			DrawSetTransform(Vector2.Zero, 0f, Vector2.One);
 			if (ThemeDB.FallbackFont != null && !string.IsNullOrEmpty(ShortName))
 			{
-				int fontSize = Math.Clamp((int)MathF.Round(10f * s), 8, 10);
-				Vector2 textPos = new(0f, Size.Y - 2.5f * s);
+				int fontSize = Math.Clamp((int)MathF.Round(12f * s), 10, 12);
+				float pillH = fontSize + 3.0f;
+				float pillY = Size.Y - pillH;
+				DrawStyleBox(NamePillStyle, new Rect2(1f, pillY, MathF.Max(12f, Size.X - 2f), pillH));
+
+				Vector2 textPos = new(0f, Size.Y - 2.5f);
 				Color nameCol = !IsAlive
-					? new Color(0.55f, 0.57f, 0.60f, 0.82f)
-					: (IsSelected ? new Color(0.55f, 0.94f, 1.0f, 1f) : new Color(0.94f, 0.96f, 1.0f, 0.92f));
-				DrawStringOutline(ThemeDB.FallbackFont, textPos, ShortName, HorizontalAlignment.Center, Size.X, fontSize, 2, new Color(0.02f, 0.04f, 0.08f, 0.95f));
+					? new Color(0.66f, 0.68f, 0.72f, 0.90f)
+					: (IsSelected ? new Color(0.62f, 0.96f, 1.0f, 1f) : new Color(0.98f, 0.99f, 1.0f, 0.98f));
+				DrawStringOutline(ThemeDB.FallbackFont, textPos, ShortName, HorizontalAlignment.Center, Size.X, fontSize, 2, new Color(0.01f, 0.02f, 0.04f, 0.95f));
 				DrawString(ThemeDB.FallbackFont, textPos, ShortName, HorizontalAlignment.Center, Size.X, fontSize, nameCol);
 			}
 		}
@@ -506,31 +517,35 @@ public sealed partial class NpcAvatarStripController
 			};
 			var bStyle = new StyleBoxFlat
 			{
-				BgColor = new Color(0.05f, 0.08f, 0.14f, 0.86f),
-				BorderColor = new Color(0.32f, 0.82f, 1.0f, 0.72f),
+				BgColor = new Color(0.04f, 0.06f, 0.11f, 0.90f),
+				BorderColor = new Color(0.36f, 0.84f, 1.0f, 0.78f),
 				BorderWidthLeft = 1, BorderWidthRight = 2, BorderWidthTop = 1, BorderWidthBottom = 1,
 				CornerRadiusTopLeft = 12, CornerRadiusTopRight = 4,
 				CornerRadiusBottomLeft = 12, CornerRadiusBottomRight = 12,
-				ContentMarginLeft = 10, ContentMarginRight = 10, ContentMarginTop = 6, ContentMarginBottom = 6
+				ContentMarginLeft = 12, ContentMarginRight = 12, ContentMarginTop = 8, ContentMarginBottom = 8
 			};
 			panel.AddThemeStyleboxOverride("panel", bStyle);
 			var vbox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-			vbox.AddThemeConstantOverride("separation", 2);
+			vbox.AddThemeConstantOverride("separation", 3);
 			panel.AddChild(vbox);
 
 			var spk = new Label { MouseFilter = Control.MouseFilterEnum.Ignore };
-			spk.AddThemeFontSizeOverride("font_size", 11);
-			spk.AddThemeColorOverride("font_color", new Color(0.56f, 0.90f, 1.0f));
+			spk.AddThemeFontSizeOverride("font_size", 13);
+			spk.AddThemeColorOverride("font_color", new Color(0.60f, 0.92f, 1.0f));
+			spk.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.03f, 0.06f, 0.92f));
+			spk.AddThemeConstantOverride("outline_size", 2);
 			vbox.AddChild(spk);
 
 			var body = new Label
 			{
 				AutowrapMode = TextServer.AutowrapMode.WordSmart,
-				CustomMinimumSize = new Vector2(215f, 0f),
+				CustomMinimumSize = new Vector2(226f, 0f),
 				MouseFilter = Control.MouseFilterEnum.Ignore
 			};
-			body.AddThemeFontSizeOverride("font_size", 13);
-			body.AddThemeColorOverride("font_color", new Color(0.97f, 0.98f, 1.0f));
+			body.AddThemeFontSizeOverride("font_size", 15);
+			body.AddThemeColorOverride("font_color", new Color(0.99f, 0.99f, 1.0f));
+			body.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.03f, 0.06f, 0.82f));
+			body.AddThemeConstantOverride("outline_size", 1);
 			vbox.AddChild(body);
 
 			_bubbleLayer.AddChild(panel);
@@ -685,9 +700,9 @@ public sealed partial class NpcAvatarStripController
 			cell.QueueRedraw();
 		}
 
-		// 4. 将气泡精准停靠在头像列左旁（最新气泡优先对齐说话者头像高度，防重叠自上而下排开）
+		// 4. 将气泡精准停靠在头像列左旁（底端留 >= 190px 避开底部居中字幕，防重叠自上而下排开）
 		float usedBottomY = 0f;
-		float maxH = MathF.Max(220f, _bubbleLayer.Size.Y - 76f);
+		float maxH = MathF.Max(220f, _bubbleLayer.Size.Y - 196f);
 		for (int i = 0; i < _bubblePanels.Count; i++)
 		{
 			var p = _bubblePanels[i];
@@ -734,9 +749,9 @@ public sealed partial class NpcAvatarStripController
 			float anchorY = Math.Clamp(row * (_activeCellSize + VSep), 4f, maxH);
 			float y = i == 0 ? anchorY : MathF.Max(anchorY, usedBottomY + 8f);
 			if (y > maxH) y = MathF.Max(4f, usedBottomY - 82f);
-			float bubbleW = _compact720 ? 196f : 244f;
+			float bubbleW = _compact720 ? 228f : 264f;
 			p.Position = new Vector2(MathF.Max(0f, _bubbleLayer.Size.X - bubbleW), y);
-			usedBottomY = y + MathF.Max(58f, p.Size.Y);
+			usedBottomY = y + MathF.Max(66f, p.Size.Y);
 		}
 	}
 
@@ -780,13 +795,13 @@ public sealed partial class NpcAvatarStripController
 			_cells[i].ApplyCellSize(chosenCell);
 
 		float stripW = chosenCols * chosenCell + Math.Max(0, chosenCols - 1) * HSep;
-		float bubbleBudget = _compact720 ? 204f : 278f;
+		float bubbleBudget = _compact720 ? 236f : 292f;
 		_grid.OffsetLeft = -stripW;
 		_grid.OffsetRight = 0f;
 		_bubbleLayer.OffsetRight = -(stripW + (_compact720 ? 8f : 14f));
 		_root.OffsetLeft = -(stripW + bubbleBudget);
 		for (int i = 0; i < _bubbleBodies.Count; i++)
-			_bubbleBodies[i].CustomMinimumSize = new Vector2(_compact720 ? 172f : 215f, 0f);
+			_bubbleBodies[i].CustomMinimumSize = new Vector2(_compact720 ? 200f : 234f, 0f);
 	}
 
 	private static byte ResolveToolBadgeKind(CraftedTool tool)

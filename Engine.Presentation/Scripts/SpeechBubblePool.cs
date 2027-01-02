@@ -44,20 +44,20 @@ public partial class SpeechBubblePool : Control
 		{
 			var style = new StyleBoxFlat
 			{
-				BgColor = new Color(0.05f, 0.08f, 0.14f, 0.88f),
-				BorderColor = new Color(0.62f, 0.72f, 0.85f, 0.85f),
+				BgColor = new Color(0.04f, 0.06f, 0.11f, 0.90f),
+				BorderColor = new Color(0.62f, 0.72f, 0.85f, 0.88f),
 				BorderWidthLeft = 2,
 				BorderWidthRight = 2,
 				BorderWidthTop = 2,
 				BorderWidthBottom = 2,
-				CornerRadiusTopLeft = 8,
-				CornerRadiusTopRight = 8,
-				CornerRadiusBottomLeft = 8,
-				CornerRadiusBottomRight = 8,
-				ContentMarginLeft = 8,
-				ContentMarginRight = 8,
-				ContentMarginTop = 5,
-				ContentMarginBottom = 5
+				CornerRadiusTopLeft = 9,
+				CornerRadiusTopRight = 9,
+				CornerRadiusBottomLeft = 9,
+				CornerRadiusBottomRight = 9,
+				ContentMarginLeft = 10,
+				ContentMarginRight = 10,
+				ContentMarginTop = 7,
+				ContentMarginBottom = 7
 			};
 
 			var panel = new PanelContainer
@@ -91,8 +91,8 @@ public partial class SpeechBubblePool : Control
 			{
 				MouseFilter = MouseFilterEnum.Ignore
 			};
-			roleLbl.AddThemeFontSizeOverride("font_size", 13);
-			roleLbl.AddThemeColorOverride("font_color", new Color(0.75f, 0.90f, 1.0f));
+			roleLbl.AddThemeFontSizeOverride("font_size", 14);
+			roleLbl.AddThemeColorOverride("font_color", new Color(0.76f, 0.92f, 1.0f));
 			vbox.AddChild(roleLbl);
 
 			var replyLbl = new Label
@@ -100,7 +100,7 @@ public partial class SpeechBubblePool : Control
 				MouseFilter = MouseFilterEnum.Ignore,
 				Visible = false
 			};
-			replyLbl.AddThemeFontSizeOverride("font_size", 12);
+			replyLbl.AddThemeFontSizeOverride("font_size", 13);
 			replyLbl.AddThemeColorOverride("font_color", new Color(0.56f, 0.96f, 0.80f));
 			vbox.AddChild(replyLbl);
 
@@ -108,10 +108,10 @@ public partial class SpeechBubblePool : Control
 			{
 				MouseFilter = MouseFilterEnum.Ignore,
 				AutowrapMode = TextServer.AutowrapMode.WordSmart,
-				CustomMinimumSize = new Vector2(185, 0)
+				CustomMinimumSize = new Vector2(204, 0)
 			};
-			speechLbl.AddThemeFontSizeOverride("font_size", 15);
-			speechLbl.AddThemeColorOverride("font_color", new Color(0.98f, 0.99f, 1.0f));
+			speechLbl.AddThemeFontSizeOverride("font_size", 16);
+			speechLbl.AddThemeColorOverride("font_color", new Color(0.99f, 0.99f, 1.0f));
 			vbox.AddChild(speechLbl);
 
 			AddChild(panel);

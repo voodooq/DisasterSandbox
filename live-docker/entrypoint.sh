@@ -31,6 +31,7 @@ XVFB_PID=$!
 sleep 2
 
 echo "[2/4] Cleaning stale PulseAudio locks & starting virtual sink..."
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-250}"
 rm -rf /tmp/pulse-* "${HOME}/.config/pulse/"*-runtime 2>/dev/null || true
 pulseaudio --start --exit-idle-time=-1 --log-target=stderr
 pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description=VirtualSpeaker >/dev/null
@@ -83,12 +84,13 @@ fi
 echo "[4/4] Starting FFmpeg RTMP push loop (bitrate=${BITRATE}, bufsize=${BUFSIZE})..."
 while kill -0 "${GODOT_PID}" 2>/dev/null; do
   ffmpeg -hide_banner -loglevel warning \
-    -thread_queue_size 512 -f x11grab -framerate "${FPS}" -video_size "${RES}" -i "${DISPLAY}.0" \
-    -thread_queue_size 512 -f pulse -i virtual_speaker.monitor \
+    -thread_queue_size 32 -f x11grab -framerate "${FPS}" -video_size "${RES}" -i "${DISPLAY}.0" \
+    -thread_queue_size 2048 -f pulse -i virtual_speaker.monitor \
     -c:v libx264 -preset "${FFMPEG_PRESET:-superfast}" -tune zerolatency \
     -threads "${FFMPEG_THREADS:-2}" -vsync cfr -r "${FPS}" \
     -b:v "${BITRATE}" -maxrate "${BITRATE}" -bufsize "${BUFSIZE}" \
     -pix_fmt yuv420p -g "${GOP}" \
+    -af aresample=async=1:min_hard_comp=0.100000:first_pts=0 \
     -c:a aac -b:a 128k -ar 44100 -ac 2 \
     -f flv "${RTMP_TARGET}" &
   FFMPEG_PID=$!

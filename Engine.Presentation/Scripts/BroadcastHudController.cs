@@ -65,9 +65,11 @@ public sealed class BroadcastHudController
 	private float _povOpeningRemainSec;
 	private const float PovOpeningDurationSec = 4.5f;
 	private readonly VBoxContainer _povDualSubAnchor;
+	private readonly PanelContainer _povDualSubPanel;
 	private readonly Label _lblPovDualMono;
 	private readonly Label _lblPovDualSpeech;
 	private readonly Label _lblPovDualExchange;
+	private readonly PanelContainer _narrationPanel;
 	private float _povDualSubRemainSec;
 	private float _povSpeechSubRemainSec;
 	private float _povExchangeRemainSec;
@@ -198,16 +200,16 @@ public sealed class BroadcastHudController
 		_topStatusStrip = new CenterContainer
 		{
 			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 0f, AnchorBottom = 0f,
-			OffsetTop = 8f, OffsetBottom = 48f,
+			OffsetTop = 6f, OffsetBottom = 52f,
 			Visible = _statusStripEnabled,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_root.AddChild(_topStatusStrip);
 
-		_scorePanelStyle = MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.80f), new Color(0.27f, 0.78f, 0.91f, 0.55f), 14, 14, 4);
+		_scorePanelStyle = MakeGlassStyle(new Color(0.04f, 0.07f, 0.12f, 0.88f), new Color(0.32f, 0.82f, 0.96f, 0.72f), 14, 16, 5);
 		_scorePanel = new PanelContainer
 		{
-			CustomMinimumSize = new Vector2(0f, 32f),
+			CustomMinimumSize = new Vector2(0f, 36f),
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_scorePanel.AddThemeStyleboxOverride("panel", _scorePanelStyle);
@@ -222,21 +224,21 @@ public sealed class BroadcastHudController
 		scoreVBox.AddChild(scoreRow);
 		_scoreRow = scoreRow;
 
-		_lblDisaster = MakeHudLabel("第1代 · 灾难推演", 13, new Color(0.95f, 0.97f, 1.0f));
+		_lblDisaster = MakeHudLabel("第1代 · 灾难推演", 15, new Color(0.97f, 0.98f, 1.0f), outlineSize: 3);
 		_lblDisaster.ClipText = false;
 		scoreRow.AddChild(_lblDisaster);
 
-		_lblCountdown = MakeHudLabel("T-28:00", 14, new Color(1.0f, 0.82f, 0.34f));
+		_lblCountdown = MakeHudLabel("T-28:00", 17, new Color(1.0f, 0.86f, 0.36f), outlineSize: 3);
 		scoreRow.AddChild(_lblCountdown);
 
-		_lblAlive = MakeHudLabel("存活 24/24", 12, new Color(0.56f, 0.96f, 0.78f));
+		_lblAlive = MakeHudLabel("存活 24/24", 14, new Color(0.58f, 0.98f, 0.78f), outlineSize: 3);
 		scoreRow.AddChild(_lblAlive);
 
 		var clueRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
 		clueRow.AddThemeConstantOverride("separation", 4);
 		scoreRow.AddChild(clueRow);
 
-		_lblClueLabel = MakeHudLabel("解谜 0/3", 12, new Color(0.56f, 0.88f, 1.0f));
+		_lblClueLabel = MakeHudLabel("解谜 0/3", 14, new Color(0.62f, 0.92f, 1.0f), outlineSize: 3);
 		clueRow.AddChild(_lblClueLabel);
 
 		_cluePipOnStyle = MakeSolidBar(new Color(0.22f, 0.90f, 0.68f, 0.96f), 3);
@@ -261,7 +263,7 @@ public sealed class BroadcastHudController
 			_cluePips[i] = pip;
 		}
 
-		_lblHelipad = MakeHudLabel("撤离 0/8", 12, new Color(1.0f, 0.74f, 0.42f));
+		_lblHelipad = MakeHudLabel("撤离 0/8", 14, new Color(1.0f, 0.78f, 0.44f), outlineSize: 3);
 		_lblHelipad.Visible = false;
 		scoreRow.AddChild(_lblHelipad);
 
@@ -328,7 +330,7 @@ public sealed class BroadcastHudController
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_dirPanel = dirPanel;
-		dirPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.09f, 0.16f, 0.72f), new Color(0.26f, 0.80f, 1.0f, 0.48f), 8, 10, 5));
+		dirPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.04f, 0.07f, 0.13f, 0.84f), new Color(0.32f, 0.84f, 1.0f, 0.64f), 8, 10, 5));
 		leftTopAnchor.AddChild(dirPanel);
 
 		var dirVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -339,13 +341,13 @@ public sealed class BroadcastHudController
 		dirTopRow.AddThemeConstantOverride("separation", 6);
 		dirVBox.AddChild(dirTopRow);
 
-		_lblDirectorReason = MakeHudLabel("自动", 11, new Color(0.46f, 0.88f, 1.0f));
+		_lblDirectorReason = MakeHudLabel("自动", 12, new Color(0.54f, 0.92f, 1.0f), outlineSize: 2);
 		dirTopRow.AddChild(_lblDirectorReason);
 
-		_lblDirectorName = MakeHudLabel("巡游", 12, Colors.White);
+		_lblDirectorName = MakeHudLabel("巡游", 13, Colors.White, outlineSize: 2);
 		dirTopRow.AddChild(_lblDirectorName);
 
-		_lblFocusIntentChip = MakeHudLabel("", 10, new Color(0.98f, 0.86f, 0.42f));
+		_lblFocusIntentChip = MakeHudLabel("", 11, new Color(1.0f, 0.88f, 0.44f));
 		_lblFocusIntentChip.Visible = false;
 		dirTopRow.AddChild(_lblFocusIntentChip);
 
@@ -410,35 +412,35 @@ public sealed class BroadcastHudController
 		};
 		toggleRow.AddChild(_btnStayForReview);
 
-		// 左上极简「火种主角卡」（仅 POV 模式激活时显现，紧凑两行不遮挡顶部记分牌与左下水印）
+		// 左上极简「火种主角卡」（高对比深底 >=0.88，字号 13~15px，保证明亮地面清晰可读）
 		_torchCardPanel = new PanelContainer
 		{
 			Visible = false,
-			CustomMinimumSize = new Vector2(228f, 0f),
+			CustomMinimumSize = new Vector2(248f, 0f),
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_torchCardPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.14f, 0.08f, 0.03f, 0.80f), new Color(1.0f, 0.62f, 0.16f, 0.82f), 8, 10, 4));
+		_torchCardPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.08f, 0.05f, 0.02f, 0.88f), new Color(1.0f, 0.68f, 0.22f, 0.90f), 9, 12, 6));
 		leftTopAnchor.AddChild(_torchCardPanel);
 
 		var torchBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		torchBox.AddThemeConstantOverride("separation", 1);
+		torchBox.AddThemeConstantOverride("separation", 3);
 		_torchCardPanel.AddChild(torchBox);
 
-		_lblTorchHeader = MakeHudLabel("第1代火种", 11, new Color(1.0f, 0.80f, 0.34f));
+		_lblTorchHeader = MakeHudLabel("第1代火种", 15, new Color(1.0f, 0.84f, 0.38f), outlineSize: 3);
 		torchBox.AddChild(_lblTorchHeader);
 
-		_lblTorchMeta = MakeHudLabel("血100% · 粮2.0天", 10, new Color(0.95f, 0.92f, 0.84f));
+		_lblTorchMeta = MakeHudLabel("血100% · 粮2.0天", 13, new Color(0.98f, 0.96f, 0.90f), outlineSize: 2);
 		torchBox.AddChild(_lblTorchMeta);
 
-		_lblTorchGoal = MakeHudLabel("目标：观察局势", 10, new Color(0.48f, 0.92f, 1.0f));
-		_lblTorchGoal.AutowrapMode = TextServer.AutowrapMode.Off;
+		_lblTorchGoal = MakeHudLabel("目标：观察局势", 13, new Color(0.56f, 0.94f, 1.0f), outlineSize: 2);
+		_lblTorchGoal.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 		torchBox.AddChild(_lblTorchGoal);
 
-		_lblTorchArcTrack = MakeHudLabel("初临 ○—○ 触动 —○ 蜕变 —○ 终局", 10, new Color(1.0f, 0.84f, 0.42f));
+		_lblTorchArcTrack = MakeHudLabel("初临 ○—○ 触动 —○ 蜕变 —○ 终局", 12, new Color(1.0f, 0.86f, 0.46f), outlineSize: 2);
 		torchBox.AddChild(_lblTorchArcTrack);
 
-		_lblTorchBonds = MakeHudLabel("", 10, new Color(0.76f, 0.90f, 1.0f));
+		_lblTorchBonds = MakeHudLabel("", 12, new Color(0.82f, 0.93f, 1.0f), outlineSize: 2);
 		_lblTorchBonds.Visible = false;
 		torchBox.AddChild(_lblTorchBonds);
 
@@ -470,32 +472,45 @@ public sealed class BroadcastHudController
 		// 右侧 NPC 圆形头像状态栏 + 三环(血/粮/恐) + 皇冠(KOL)/笑面虎面具(内奸) + 左侧弹出不重复对话气泡
 		_avatarStrip = new NpcAvatarStripController(_root, id => _onSelectNpc?.Invoke(id));
 
-		// ==================== 4. 底部仅保留极细单行无框警报提示（彻底拆除笨重大字幕文本框！） ====================
+		// ==================== 4. 底部高对比圆角警报字幕条（底边留 >= 72px 避开 YouTube 进度条） ====================
 		var subAnchor = new VBoxContainer
 		{
 			AnchorLeft = 0.22f, AnchorRight = 0.78f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetTop = -56f, OffsetBottom = -16f,
+			OffsetTop = -132f, OffsetBottom = -74f,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_root.AddChild(subAnchor);
 
-		_lblNarration = MakeOutlinedSubtitleLabel(15, new Color(1.0f, 0.82f, 0.36f), outlineSize: 4);
-		subAnchor.AddChild(_lblNarration);
+		_narrationPanel = new PanelContainer
+		{
+			Visible = false,
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_narrationPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.08f, 0.86f), new Color(1.0f, 0.82f, 0.36f, 0.65f), 10, 16, 7));
+		subAnchor.AddChild(_narrationPanel);
 
-		_lblSubtitleMain = MakeOutlinedSubtitleLabel(16, Colors.White, outlineSize: 4);
+		var narVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		narVBox.AddThemeConstantOverride("separation", 2);
+		_narrationPanel.AddChild(narVBox);
+
+		_lblNarration = MakeOutlinedSubtitleLabel(18, new Color(1.0f, 0.86f, 0.40f), outlineSize: 4);
+		narVBox.AddChild(_lblNarration);
+
+		_lblSubtitleMain = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 4);
 		_lblSubtitleMain.Visible = false;
-		subAnchor.AddChild(_lblSubtitleMain);
+		narVBox.AddChild(_lblSubtitleMain);
 
-		_lblSubtitleSubEn = MakeOutlinedSubtitleLabel(12, new Color(0.86f, 0.90f, 0.96f, 0.88f), outlineSize: 3);
+		_lblSubtitleSubEn = MakeOutlinedSubtitleLabel(13, new Color(0.90f, 0.93f, 0.98f, 0.92f), outlineSize: 3);
 		_lblSubtitleSubEn.Visible = false;
-		subAnchor.AddChild(_lblSubtitleSubEn);
+		narVBox.AddChild(_lblSubtitleSubEn);
 
-		// ==================== 5. 左下紧凑投票小徽章 + 迷你互动翻面卡（整体上抬避开底角合规水印行） ====================
+		// ==================== 5. 左下紧凑投票小徽章 + 高对比互动口令卡（底边上抬 72px 避开 YouTube 左下播放/音量按钮） ====================
 		var leftBottom = new VBoxContainer
 		{
 			AnchorLeft = 0f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetLeft = 18f, OffsetTop = -258f, OffsetRight = 460f, OffsetBottom = -42f,
+			OffsetLeft = 14f, OffsetTop = -310f, OffsetRight = 320f, OffsetBottom = -72f,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
@@ -510,43 +525,43 @@ public sealed class BroadcastHudController
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_voteStatsPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.74f), new Color(0.46f, 0.68f, 0.92f, 0.45f), 8, 10, 5));
+		_voteStatsPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.09f, 0.86f), new Color(0.46f, 0.72f, 0.96f, 0.65f), 8, 11, 6));
 		leftBottom.AddChild(_voteStatsPanel);
 
 		var voteVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
 		voteVBox.AddThemeConstantOverride("separation", 2);
 		_voteStatsPanel.AddChild(voteVBox);
 
-		_lblVoteTug = MakeHudLabel("[战] 蓝0 : 红0", 11, new Color(0.90f, 0.95f, 1.0f));
+		_lblVoteTug = MakeHudLabel("[战] 蓝0 : 红0", 12, new Color(0.92f, 0.96f, 1.0f));
 		voteVBox.AddChild(_lblVoteTug);
-		_lblVoteCam = MakeHudLabel("[镜] 坪0/3 · 领0/3 · 疑0/3", 11, new Color(0.76f, 0.88f, 1.0f));
+		_lblVoteCam = MakeHudLabel("[镜] 坪0/3 · 领0/3 · 疑0/3", 12, new Color(0.80f, 0.90f, 1.0f));
 		voteVBox.AddChild(_lblVoteCam);
-		_lblVoteTitle = MakeHudLabel("[冠] 蓝0/4 · 红0/4", 11, new Color(1.0f, 0.84f, 0.46f));
+		_lblVoteTitle = MakeHudLabel("[冠] 蓝0/4 · 红0/4", 12, new Color(1.0f, 0.86f, 0.48f));
 		voteVBox.AddChild(_lblVoteTitle);
-		_lblVoteSuspect = MakeHudLabel("", 11, new Color(0.96f, 0.78f, 0.68f));
+		_lblVoteSuspect = MakeHudLabel("", 12, new Color(0.98f, 0.80f, 0.70f));
 		_lblVoteSuspect.Visible = false;
 		voteVBox.AddChild(_lblVoteSuspect);
 
 		var flipPanel = new PanelContainer
 		{
-			CustomMinimumSize = new Vector2(260f, 0f),
+			CustomMinimumSize = new Vector2(268f, 0f),
 			SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
 		_flipPanel = flipPanel;
-		flipPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.05f, 0.08f, 0.14f, 0.70f), new Color(0.96f, 0.74f, 0.28f, 0.48f), 8, 10, 5));
+		flipPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.09f, 0.88f), new Color(1.0f, 0.76f, 0.30f, 0.78f), 9, 12, 7));
 		leftBottom.AddChild(flipPanel);
 
 		var flipVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-		flipVBox.AddThemeConstantOverride("separation", 2);
+		flipVBox.AddThemeConstantOverride("separation", 3);
 		flipPanel.AddChild(flipVBox);
 
-		_lblFlipTitle = MakeHudLabel(BroadcastStateBuilder.PullCardTitle, 11, new Color(1.0f, 0.82f, 0.36f));
+		_lblFlipTitle = MakeHudLabel(BroadcastStateBuilder.PullCardTitle, 14, new Color(1.0f, 0.86f, 0.40f), outlineSize: 2);
 		flipVBox.AddChild(_lblFlipTitle);
-		_lblFlipLine1 = MakeHudLabel("助威: 发 #蓝 护城 / #红 暗流", 11, new Color(0.94f, 0.96f, 1.0f));
+		_lblFlipLine1 = MakeHudLabel("口令: #投票 / #预测 / #看 姓名", 13, new Color(0.98f, 0.98f, 1.0f), outlineSize: 2);
 		_lblFlipLine1.ClipText = false;
 		flipVBox.AddChild(_lblFlipLine1);
-		_lblFlipLine2 = MakeHudLabel("切镜: 7机坪 · 8领袖 · 9焦点", 11, new Color(0.76f, 0.86f, 0.96f));
+		_lblFlipLine2 = MakeHudLabel("切镜: 7机坪 · 8领袖 · 9焦点", 13, new Color(0.84f, 0.92f, 1.0f), outlineSize: 2);
 		_lblFlipLine2.ClipText = false;
 		flipVBox.AddChild(_lblFlipLine2);
 
@@ -724,28 +739,43 @@ public sealed class BroadcastHudController
 		_lblPovOpeningInherit.Visible = false;
 		openBox.AddChild(_lblPovOpeningInherit);
 
-		// ==================== 10. 主角专属「内心 OS × 开口发言」双轨特写字幕（按分辨率精准锁定中路净空区） ====================
+		// ==================== 10. 主角专属「内心 OS × 开口发言」高对比深底双轨字幕（底边留出 >=72px 安全区避开 YouTube 进度条） ====================
 		_povDualSubAnchor = new VBoxContainer
 		{
 			Name = "PovDualSubtitle",
 			Visible = false,
 			AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 1f, AnchorBottom = 1f,
-			OffsetLeft = 448f, OffsetRight = -408f, OffsetTop = -126f, OffsetBottom = -42f,
+			OffsetLeft = 440f, OffsetRight = -408f, OffsetTop = -190f, OffsetBottom = -72f,
 			Alignment = BoxContainer.AlignmentMode.End,
 			MouseFilter = Control.MouseFilterEnum.Ignore
 		};
-		_povDualSubAnchor.AddThemeConstantOverride("separation", 3);
 		_root.AddChild(_povDualSubAnchor);
 
-		_lblPovDualMono = MakeOutlinedSubtitleLabel(14, new Color(1.0f, 0.86f, 0.56f, 0.95f), outlineSize: 3);
-		_povDualSubAnchor.AddChild(_lblPovDualMono);
-		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 5);
-		_povDualSubAnchor.AddChild(_lblPovDualSpeech);
-		_lblPovDualExchange = MakeOutlinedSubtitleLabel(13, new Color(1.0f, 0.72f, 0.42f, 0.94f), outlineSize: 3);
+		_povDualSubPanel = new PanelContainer
+		{
+			SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		_povDualSubPanel.AddThemeStyleboxOverride("panel", MakeGlassStyle(new Color(0.03f, 0.05f, 0.08f, 0.88f), new Color(0.45f, 0.72f, 0.96f, 0.58f), 10, 16, 8));
+		_povDualSubAnchor.AddChild(_povDualSubPanel);
+
+		var povSubVBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+		povSubVBox.AddThemeConstantOverride("separation", 3);
+		_povDualSubPanel.AddChild(povSubVBox);
+
+		_lblPovDualMono = MakeOutlinedSubtitleLabel(18, new Color(1.0f, 0.88f, 0.50f, 0.98f), outlineSize: 4);
+		_lblPovDualMono.MaxLinesVisible = 2;
+		_lblPovDualMono.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+		povSubVBox.AddChild(_lblPovDualMono);
+		_lblPovDualSpeech = MakeOutlinedSubtitleLabel(20, Colors.White, outlineSize: 4);
+		_lblPovDualSpeech.MaxLinesVisible = 2;
+		_lblPovDualSpeech.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+		povSubVBox.AddChild(_lblPovDualSpeech);
+		_lblPovDualExchange = MakeOutlinedSubtitleLabel(14, new Color(1.0f, 0.76f, 0.44f, 0.98f), outlineSize: 3);
 		_lblPovDualExchange.Visible = false;
 		_lblPovDualExchange.AutowrapMode = TextServer.AutowrapMode.Off;
 		_lblPovDualExchange.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-		_povDualSubAnchor.AddChild(_lblPovDualExchange);
+		povSubVBox.AddChild(_lblPovDualExchange);
 
 		ApplyResponsiveLayout(1920f);
 	}
@@ -762,48 +792,49 @@ public sealed class BroadcastHudController
 
 		if (compact)
 		{
-			// 顶部居中记分牌紧凑收窄至 <= 550px（居中 X=365..915, Y=10..70）
-			_pkTugBar.CustomMinimumSize = new Vector2(320f, 6f);
-			_scoreRow.AddThemeConstantOverride("separation", 7);
-			_lblDisaster.AddThemeFontSizeOverride("font_size", 12);
-			_lblCountdown.AddThemeFontSizeOverride("font_size", 14);
-			_lblAlive.AddThemeFontSizeOverride("font_size", 11);
-			_lblClueLabel.AddThemeFontSizeOverride("font_size", 11);
-			_lblHelipad.AddThemeFontSizeOverride("font_size", 11);
+			// 顶部居中记分牌高对比大字紧凑布局（720p 下 14~17px 清晰不换行不裁切，高度 46px）
+			_pkTugBar.CustomMinimumSize = new Vector2(360f, 5f);
+			_scoreRow.AddThemeConstantOverride("separation", 9);
+			_lblDisaster.AddThemeFontSizeOverride("font_size", 15);
+			_lblCountdown.AddThemeFontSizeOverride("font_size", 17);
+			_lblAlive.AddThemeFontSizeOverride("font_size", 14);
+			_lblClueLabel.AddThemeFontSizeOverride("font_size", 14);
+			_lblHelipad.AddThemeFontSizeOverride("font_size", 14);
 
-			// 左上火种档案卡（X=14..334, Y=10..222）与顶部记分牌留出 >= 31px 净空
+			// 左上火种档案卡（X=14..326, Y=10..258），与顶部居中状态条保持净空
 			_leftTopAnchorRef.OffsetLeft = 14f;
-			_leftTopAnchorRef.OffsetRight = 334f;
-			_leftTopAnchorRef.OffsetBottom = 222f;
+			_leftTopAnchorRef.OffsetRight = 326f;
+			_leftTopAnchorRef.OffsetBottom = 258f;
 			_dirPanel.CustomMinimumSize = new Vector2(204f, 0f);
-			_torchCardPanel.CustomMinimumSize = new Vector2(220f, 0f);
+			_torchCardPanel.CustomMinimumSize = new Vector2(240f, 0f);
 
-			// 左中 Killfeed（X=14..334），位于左上档案卡与左下口令卡（Y=468）之间
+			// 左中 Killfeed（X=14..326），位于左上档案卡与左下口令卡（Y=410）之间
 			_feedVBox.OffsetLeft = 14f;
-			_feedVBox.OffsetRight = 334f;
-			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 232f : 92f;
-			_feedVBox.OffsetBottom = 420f;
+			_feedVBox.OffsetRight = 326f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 266f : 96f;
+			_feedVBox.OffsetBottom = 404f;
 
-			// 左下口令卡与底部水印（X=14..304, Y=468..678 & Y=692..710）
+			// 左下口令卡上移至 Y=410..648（底边留出 72px 安全区避开 YouTube 左下控制栏）
 			_leftBottomRef.OffsetLeft = 14f;
-			_leftBottomRef.OffsetRight = 304f;
-			_leftBottomRef.OffsetTop = -252f;
-			_leftBottomRef.OffsetBottom = -42f;
-			_flipPanel.CustomMinimumSize = new Vector2(236f, 0f);
+			_leftBottomRef.OffsetRight = 320f;
+			_leftBottomRef.OffsetTop = -310f;
+			_leftBottomRef.OffsetBottom = -72f;
+			_flipPanel.CustomMinimumSize = new Vector2(256f, 0f);
 			_lblComplianceClockRef.OffsetLeft = 14f;
 			_lblComplianceClockRef.OffsetRight = 304f;
 
-			// 三行特写字幕锁定中路净空区（1280 宽下 X=324..1044，宽 720px，Y=574..682 高 108px，避开左下口令卡/水印与右侧头像墙）
-			_povDualSubAnchor.OffsetLeft = 324f;
+			// 底部高对比双轨字幕（1280 宽下 X=336..1044，宽 708px，底边上移 72px 避开 YouTube 进度条）
+			_povDualSubAnchor.OffsetLeft = 336f;
 			_povDualSubAnchor.OffsetRight = -236f;
-			_povDualSubAnchor.OffsetTop = -146f;
-			_povDualSubAnchor.OffsetBottom = -38f;
-			_povDualSubAnchor.AddThemeConstantOverride("separation", 2);
-			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 12);
-			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 16);
-			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 12);
+			_povDualSubAnchor.OffsetTop = -176f;
+			_povDualSubAnchor.OffsetBottom = -72f;
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 18);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 20);
+			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 14);
+			_lblPovDualMono.CustomMinimumSize = new Vector2(0f, 0f);
+			_lblPovDualSpeech.CustomMinimumSize = new Vector2(0f, 0f);
 
-			// 中路横幅与开局定妆卡（X=348..1040，避开左上档案卡与 50 人右侧头像列）
+			// 中路横幅与开局定妆卡（X=348..1040，避开左上档案卡与右侧头像列）
 			_onsetCenter.OffsetLeft = 348f;
 			_onsetCenter.OffsetRight = -240f;
 			_onsetCenter.OffsetTop = 82f;
@@ -824,42 +855,41 @@ public sealed class BroadcastHudController
 		}
 		else
 		{
-			_pkTugBar.CustomMinimumSize = new Vector2(460f, 6f);
+			_pkTugBar.CustomMinimumSize = new Vector2(460f, 5f);
 			_scoreRow.AddThemeConstantOverride("separation", 12);
-			_lblDisaster.AddThemeFontSizeOverride("font_size", 14);
-			_lblCountdown.AddThemeFontSizeOverride("font_size", 17);
-			_lblAlive.AddThemeFontSizeOverride("font_size", 13);
-			_lblClueLabel.AddThemeFontSizeOverride("font_size", 13);
-			_lblHelipad.AddThemeFontSizeOverride("font_size", 13);
+			_lblDisaster.AddThemeFontSizeOverride("font_size", 16);
+			_lblCountdown.AddThemeFontSizeOverride("font_size", 19);
+			_lblAlive.AddThemeFontSizeOverride("font_size", 15);
+			_lblClueLabel.AddThemeFontSizeOverride("font_size", 15);
+			_lblHelipad.AddThemeFontSizeOverride("font_size", 15);
 
 			_leftTopAnchorRef.OffsetLeft = 14f;
-			_leftTopAnchorRef.OffsetRight = 420f;
-			_leftTopAnchorRef.OffsetBottom = 240f;
-			_dirPanel.CustomMinimumSize = new Vector2(216f, 0f);
-			_torchCardPanel.CustomMinimumSize = new Vector2(248f, 0f);
+			_leftTopAnchorRef.OffsetRight = 400f;
+			_leftTopAnchorRef.OffsetBottom = 276f;
+			_dirPanel.CustomMinimumSize = new Vector2(224f, 0f);
+			_torchCardPanel.CustomMinimumSize = new Vector2(268f, 0f);
 
 			_feedVBox.OffsetLeft = 14f;
 			_feedVBox.OffsetRight = 560f;
-			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 248f : 94f;
-			_feedVBox.OffsetBottom = 440f;
+			_feedVBox.OffsetTop = _torchCardPanel.Visible ? 284f : 96f;
+			_feedVBox.OffsetBottom = 460f;
 
 			_leftBottomRef.OffsetLeft = 18f;
-			_leftBottomRef.OffsetRight = 420f;
-			_leftBottomRef.OffsetTop = -258f;
-			_leftBottomRef.OffsetBottom = -42f;
-			_flipPanel.CustomMinimumSize = new Vector2(260f, 0f);
+			_leftBottomRef.OffsetRight = 400f;
+			_leftBottomRef.OffsetTop = -316f;
+			_leftBottomRef.OffsetBottom = -72f;
+			_flipPanel.CustomMinimumSize = new Vector2(276f, 0f);
 			_lblComplianceClockRef.OffsetLeft = 18f;
-			_lblComplianceClockRef.OffsetRight = 420f;
+			_lblComplianceClockRef.OffsetRight = 400f;
 
-			// 1920 宽下 X=448..1512（宽 1064px，Y=934..1038 高 104px），零碰擦
-			_povDualSubAnchor.OffsetLeft = 448f;
+			// 1920 宽下底边同样留出 72px 安全区，X=440..1512
+			_povDualSubAnchor.OffsetLeft = 440f;
 			_povDualSubAnchor.OffsetRight = -408f;
-			_povDualSubAnchor.OffsetTop = -146f;
-			_povDualSubAnchor.OffsetBottom = -42f;
-			_povDualSubAnchor.AddThemeConstantOverride("separation", 3);
-			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 14);
-			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 20);
-			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 13);
+			_povDualSubAnchor.OffsetTop = -190f;
+			_povDualSubAnchor.OffsetBottom = -72f;
+			_lblPovDualMono.AddThemeFontSizeOverride("font_size", 18);
+			_lblPovDualSpeech.AddThemeFontSizeOverride("font_size", 22);
+			_lblPovDualExchange.AddThemeFontSizeOverride("font_size", 15);
 
 			_onsetCenter.OffsetLeft = 460f;
 			_onsetCenter.OffsetRight = -420f;
@@ -896,7 +926,7 @@ public sealed class BroadcastHudController
 	{
 		_torchCardPanel.Visible = visible;
 		// 动态下移左中 Killfeed，彻底杜绝与档案卡/Toast 发生重叠（任何分辨率 0 像素重合）
-		_feedVBox.OffsetTop = visible ? (_lastCompact720 ? 232f : 248f) : (_lastCompact720 ? 92f : 94f);
+		_feedVBox.OffsetTop = visible ? (_lastCompact720 ? 266f : 284f) : (_lastCompact720 ? 96f : 96f);
 		if (!visible) return;
 		string safeIntent = string.IsNullOrWhiteSpace(intentTag) ? string.Empty : $" [{intentTag}]";
 		_lblTorchHeader.Text = CleanUnsupportedGlyphs($"第{Math.Max(1, generation)}代·{archetypeTag} {name}{safeIntent}");
@@ -1050,6 +1080,7 @@ public sealed class BroadcastHudController
 		_lblSubtitleMain.AddThemeFontSizeOverride("font_size", 34);
 		_lblSubtitleMain.Text = $"{speakerName}：{line}";
 		_lblSubtitleMain.Visible = true;
+		_narrationPanel.Visible = true;
 	}
 
 	public void UpdateOnsetOverlay(float dtSec, bool inOnsetCinematic)
@@ -1074,7 +1105,8 @@ public sealed class BroadcastHudController
 			if (_witnessSubtitleRemainSec <= 0.01f)
 			{
 				_lblSubtitleMain.Visible = false;
-				_lblSubtitleMain.AddThemeFontSizeOverride("font_size", 16);
+				_lblSubtitleMain.AddThemeFontSizeOverride("font_size", 20);
+				_narrationPanel.Visible = _lblNarration.Visible;
 			}
 		}
 	}
@@ -1088,6 +1120,7 @@ public sealed class BroadcastHudController
 		_lblNarration.Text = string.Empty;
 		_lblSubtitleMain.Text = string.Empty;
 		_lblSubtitleSubEn.Visible = false;
+		_narrationPanel.Visible = false;
 		_milestoneRemainSec = 0f;
 		_milestoneTotalSec = 0f;
 		_milestoneIsGrand = false;
@@ -1575,18 +1608,21 @@ public sealed class BroadcastHudController
 		_lblDirectorName.Text = focusTitle;
 		_lblDirectorMeta.Text = focusMeta;
 
-		// 5. 底部极简警报提示（彻底拆除大字幕复读框：人物发言只在右侧头像旁以气泡形式呈现！）
+		// 5. 底部高对比警报提示（无内容时完全隐藏深色底板）
 		if (liveSnap != null && liveSnap.ActiveClash != Core.Simulation.Live.LiveClashKind.None && !string.IsNullOrWhiteSpace(liveSnap.ActiveClashBanner))
 		{
 			_lblNarration.Text = $"{CleanUnsupportedGlyphs(liveSnap.ActiveClashBanner)}（余 {MathF.Ceiling(liveSnap.ActiveClashRemainSec):0}s）";
 			_lblNarration.Visible = true;
+			_narrationPanel.Visible = true;
 		}
 		else
 		{
 			_lblNarration.Text = string.Empty;
 			_lblNarration.Visible = false;
+			_narrationPanel.Visible = _witnessSubtitleRemainSec > 0.01f;
 		}
-		_lblSubtitleMain.Visible = false;
+		if (_witnessSubtitleRemainSec <= 0.01f)
+			_lblSubtitleMain.Visible = false;
 		_lblSubtitleSubEn.Visible = false;
 
 		// 6. 左下互动翻面小卡 + 常驻合规标识与实时秒级时钟（剥离部分 Windows 字体易异常显示的彩色 Emoji）
@@ -1625,6 +1661,12 @@ public sealed class BroadcastHudController
 		else if (liveSnap != null && (liveSnap.TugBlueVotes + liveSnap.TugRedVotes) > 0)
 		{
 			line1 = $"拔河 蓝{liveSnap.TugBlueVotes} : 红{liveSnap.TugRedVotes}（{MathF.Ceiling(liveSnap.TugRemainSec):0}s结算）";
+		}
+		else if (FlipPageIndex % 2 == 1)
+		{
+			// 精简高对比 2 行核心互动口令（适配 720p 直播秒读）
+			line1 = "口令: #投票 / #预测 / #看 姓名";
+			line2 = "切镜: 7机坪 · 8领袖 · 9焦点";
 		}
 		_lblFlipTitle.Text = cardTitle;
 		_lblFlipLine1.Text = line1;
@@ -1703,13 +1745,13 @@ public sealed class BroadcastHudController
 		}
 	}
 
-	private static Label MakeHudLabel(string text, int fontSize, Color color)
+	private static Label MakeHudLabel(string text, int fontSize, Color color, int outlineSize = 2)
 	{
 		var lbl = new Label { Text = text, MouseFilter = Control.MouseFilterEnum.Ignore };
 		lbl.AddThemeFontSizeOverride("font_size", fontSize);
 		lbl.AddThemeColorOverride("font_color", color);
-		lbl.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.04f, 0.08f, 0.88f));
-		lbl.AddThemeConstantOverride("outline_size", 2);
+		lbl.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.04f, 0.08f, 0.92f));
+		lbl.AddThemeConstantOverride("outline_size", outlineSize);
 		return lbl;
 	}
 
