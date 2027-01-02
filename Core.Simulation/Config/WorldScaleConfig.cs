@@ -66,10 +66,17 @@ public sealed class WorldScaleConfig
     /// 灾前倒计时时间倍率（默认 1.0；直播模式下通过 ResolvePreDisasterTimeScale 解析 LIVE_PRE_DISASTER_TIME_SCALE，默认 2.5，钳位 [0.5, 5.0]）
     /// </summary>
     public float PreDisasterTimeScale { get; set; } = 1.0f;
+    /// <summary>
+    /// 灾爆后高潮阶段目标现实分钟数（默认 0=禁用，保持无头/科研基准局原样；直播模式下默认 5.0，钳位 [2.0, 15.0]）
+    /// </summary>
+    public float PostDisasterTargetMinutes { get; set; } = 0f;
 
     public const float DefaultLivePreDisasterTimeScale = 2.5f;
     public const float MinPreDisasterTimeScale = 0.5f;
     public const float MaxPreDisasterTimeScale = 5.0f;
+    public const float DefaultLivePostDisasterTargetMinutes = 5.0f;
+    public const float MinPostDisasterTargetMinutes = 2.0f;
+    public const float MaxPostDisasterTargetMinutes = 15.0f;
 
     /// <summary>
     /// 解析 LIVE_PRE_DISASTER_TIME_SCALE 环境变量：
@@ -86,6 +93,23 @@ public sealed class WorldScaleConfig
             return fallback;
         }
         return Math.Clamp(parsed, MinPreDisasterTimeScale, MaxPreDisasterTimeScale);
+    }
+
+    /// <summary>
+    /// 解析 LIVE_POST_DISASTER_TARGET_MINUTES 环境变量：
+    /// 直播模式默认 5.0（钳位 [2.0, 15.0]）；非直播无头/科研模式默认 0（禁用，保持原有基准行为）。
+    /// </summary>
+    public static float ResolvePostDisasterTargetMinutes(bool isLiveMode, string? rawOverride = null)
+    {
+        float fallback = isLiveMode ? DefaultLivePostDisasterTargetMinutes : 0f;
+        if (string.IsNullOrWhiteSpace(rawOverride))
+            return fallback;
+        if (!float.TryParse(rawOverride.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+            || float.IsNaN(parsed) || float.IsInfinity(parsed) || parsed <= 0f)
+        {
+            return fallback;
+        }
+        return Math.Clamp(parsed, MinPostDisasterTargetMinutes, MaxPostDisasterTargetMinutes);
     }
     /// <summary>
     /// P1 B 层空档表演开关（默认开启）：仅写 VisualOffset/VisualHeading/VisualPose，严禁修改逻辑坐标与世界状态；

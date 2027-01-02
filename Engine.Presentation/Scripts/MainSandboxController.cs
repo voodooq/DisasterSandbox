@@ -92,6 +92,8 @@ public partial class MainSandboxController : Node3D
 	private List<BroadcastSuspectSlot> _broadcastSuspectSlots = new();
 	private bool _isBroadcastMode = true;
 	private float _broadcastClockSec;
+	private long _lastWallClockTicks;
+	private float _postDisasterWallClockDebtSec;
 	private float _commentaryTimerSec = 2.0f;
 	private bool _commentaryInFlight;
 	private int _lastFocalSpeakerId = -1;
@@ -315,8 +317,8 @@ public partial class MainSandboxController : Node3D
 			MaxRequestsPerSecond = Math.Max(3, maxParallel * 2),
 			MinIntervalBetweenRequestsSeconds = initIntervalSec,
 			CooldownP0Seconds = 3.0,
-			CooldownP1Seconds = 10.0,
-			CooldownP2Seconds = 14.0
+			CooldownP1Seconds = _isBroadcastMode ? 5.0 : 10.0,
+			CooldownP2Seconds = _isBroadcastMode ? 7.0 : 14.0
 		})
 		{
 			EnableVision = false,
@@ -664,6 +666,11 @@ public partial class MainSandboxController : Node3D
 
 	public override void _Process(double delta)
 	{
+		long nowWallTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		float wallDt = _lastWallClockTicks > 0
+			? Math.Clamp((float)((nowWallTicks - _lastWallClockTicks) / (double)System.Diagnostics.Stopwatch.Frequency), 0f, 1.5f)
+			: Mathf.Min((float)delta, 0.05f);
+		_lastWallClockTicks = nowWallTicks;
 		float dt = Mathf.Min((float)delta, 0.05f);
 
 		// 开局三阶段预热阶段：冻结模拟时钟（T-28.0h 不扣倒计时、不耗口粮），只全速推进 LLM 生成灾难、3步线索与首批核心 AI 觉醒！
@@ -716,10 +723,13 @@ public partial class MainSandboxController : Node3D
 				if (_btnSpeed != null) _btnSpeed.Text = "1x";
 			}
 
+			float targetPostHoursPerSec = _engine.ComputeTargetPostDisasterHoursPerSec();
 			float hoursPerSec;
 			if (inPostDisaster)
 			{
-				hoursPerSec = LlmRuntimeOptionResolver.ComputePostDisasterSimHoursPerSec();
+				hoursPerSec = targetPostHoursPerSec > 0f
+					? targetPostHoursPerSec
+					: LlmRuntimeOptionResolver.ComputePostDisasterSimHoursPerSec();
 			}
 			else if (realPureAi)
 			{
@@ -738,15 +748,31 @@ public partial class MainSandboxController : Node3D
 			float effectiveSpeedMul = inPostDisaster ? MathF.Min(_speedMultiplier, 1.0f) : _speedMultiplier;
 			_simAccum += dt * effectiveSpeedMul * visualMoveScale;
 			int maxSubSteps = 24;
+			float steppedPostSimSec = 0f;
 			while (_simAccum >= fixedStep && maxSubSteps-- > 0 && !_engine.IsCompleted)
 			{
 				// 步进前记录上一物理帧位置快照，供渲染帧做满帧率（60/120/144Hz）线性插值，彻底消除 20Hz 车辆抖动！
 				_worldRenderer.CapturePrevVisualSnapshot(_engine);
 				_crowdRenderer.CapturePrevVisualSnapshot(_engine.Agents);
+				bool wasPost = _engine.RemainingCountdownHours <= 0f;
 				_engine.Step(fixedStep, simHoursPerSec: hoursPerSec);
+				if (wasPost) steppedPostSimSec += fixedStep;
 				_simAccum -= fixedStep;
 			}
+			// 云端低 FPS 有符号挂钟欠账补偿：仅在累计欠账 >= 0.10s 时冲销逻辑倒计时，杜绝 60/120 FPS 双计加速
+			if (!inPostDisaster || targetPostHoursPerSec <= 0f || _engine.IsCompleted)
+			{
+				_postDisasterWallClockDebtSec = 0f;
+			}
+			else
+			{
+				_engine.AdvancePostDisasterByDebt(ref _postDisasterWallClockDebtSec, wallDt, steppedPostSimSec);
+			}
 			renderAlpha = Mathf.Clamp(_simAccum / fixedStep, 0f, 1f);
+		}
+		else
+		{
+			_postDisasterWallClockDebtSec = 0f;
 		}
 
 		// 消费灾难随机黑天鹅与 KOL 结盟/陷害快讯 + 底部广场实时死讯与争斗事件 + 线索突破/大捷庆典演出事件 + 怪兽广播事件 + 全灾种登场演出
@@ -1120,6 +1146,11 @@ public partial class MainSandboxController : Node3D
 			CamSuspectVotes = _autoDirector.GetVoteCount(ViewerCameraVoteTopic.Suspect)
 		};
 		var statusSnapshot = _engine.GetBroadcastStatusSnapshot(_activeDisasterTitle);
+		statusSnapshot = statusSnapshot with
+		{
+			DisasterTitle = _contentGuard.SanitizeBroadcastText(statusSnapshot.DisasterTitle),
+			TimeStatusText = _contentGuard.SanitizeBroadcastText(statusSnapshot.TimeStatusText)
+		};
 		_broadcastHud.Tick(dt, snapshot, _autoDirector.CurrentShot, _autoDirector.ShotProgressRatio, focusTitle, focusMeta, _subtitleQueue.ActiveSubtitle, _autoDirector.ManualYieldRemainingSec, liveHudSnap, statusSnapshot);
 		bool showSaboteurMaskNow = (_chkObserverRevealSaboteur?.ButtonPressed == true) || _livePkEngine.IsSkyEyeActive;
 		_broadcastHud.TickAvatars(_engine, _genes, _selectedNpcId, showSaboteurMaskNow, dt);
@@ -2008,6 +2039,9 @@ public partial class MainSandboxController : Node3D
 		cfg.PreDisasterTimeScale = WorldScaleConfig.ResolvePreDisasterTimeScale(
 			isLiveMode: _isBroadcastMode,
 			rawOverride: System.Environment.GetEnvironmentVariable("LIVE_PRE_DISASTER_TIME_SCALE"));
+		cfg.PostDisasterTargetMinutes = WorldScaleConfig.ResolvePostDisasterTargetMinutes(
+			isLiveMode: _isBroadcastMode,
+			rawOverride: System.Environment.GetEnvironmentVariable("LIVE_POST_DISASTER_TARGET_MINUTES"));
 
 		bool useAiOriginalDisaster = disasterIdx == 0 && !ballot.HasCategoryVote;
 		IDisasterModule[] modules;
@@ -2089,6 +2123,8 @@ public partial class MainSandboxController : Node3D
 		_endgameShown = false;
 		_paused = false;
 		_simAccum = 0f;
+		_lastWallClockTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		_postDisasterWallClockDebtSec = 0f;
 		_btnPause.Text = "⏸ 暂停";
 		_btnShowEndgame.Visible = false;
 		_endgameBackdrop.Visible = false;

@@ -719,15 +719,15 @@ public sealed class LLMScheduler : IDisposable
         }
 
         // 4. 定期同步成本治理器的观众感知 + 预算降级节拍（预热冻结期不干扰极速唤醒）
+        // 直播灾前解耦缩放：按 EffectivePreDisasterTimeScale 压缩发车间隔以跑满 85%~100% 思考配额，非直播与灾后严格保持原样
         if (!HoldPreDisasterClock && CostGovernor != null && Mode == LLMRunMode.CloudApi
             && (_clockSec - _lastCostIntervalSyncClockSec) >= 2.0)
         {
             _lastCostIntervalSyncClockSec = _clockSec;
             int localHour = DateTime.Now.Hour;
             bool isOffPeak = localHour is >= 2 and <= 7;
-            double scaledInterval = BaseMinRequestIntervalSec <= 0.0
-                ? (CostGovernor.CurrentLevel == CostDegradeLevel.Normal ? 0.0 : CostGovernor.ComputeEffectiveThoughtIntervalSec(1.5, ActiveViewersHint, isOffPeak))
-                : CostGovernor.ComputeEffectiveThoughtIntervalSec(BaseMinRequestIntervalSec, ActiveViewersHint, isOffPeak);
+            double scaledInterval = ComputeEffectiveLiveDispatchIntervalSec(
+                engine, CostGovernor, BaseMinRequestIntervalSec, ActiveViewersHint, isOffPeak);
             Gate.SetMinRequestInterval(scaledInterval);
         }
 
@@ -1809,6 +1809,37 @@ public sealed class LLMScheduler : IDisposable
         var arr = new string[take];
         for (int i = 0; i < take; i++) arr[i] = list[i].Text;
         return arr;
+    }
+
+    /// <summary>
+    /// 计算当前调度发车最小间隔：
+    /// - 直播模式灾前（T &gt; 0）且预算 Normal 时按 EffectivePreDisasterTimeScale 解耦压缩间隔，使 14–16 分钟内可跑满 ~85%–100% 思考配额（不被深夜/低观众 2.4x 拉死到 40%）；
+    /// - 触达 L1/L2/L3 成本降级警戒线时照常放大间隔守住预算红线；
+    /// - 非直播无头/科研模式与灾后阶段 100% 沿用既有 CostGovernor 逻辑。
+    /// </summary>
+    public static double ComputeEffectiveLiveDispatchIntervalSec(
+        SimulationEngine engine,
+        LLMCostGovernor costGovernor,
+        double baseMinIntervalSec,
+        int activeViewers,
+        bool isOffPeakHour)
+    {
+        bool livePreDisaster = engine.Config.LiveBroadcastMode && engine.RemainingCountdownHours > 0f;
+        if (!livePreDisaster)
+        {
+            return baseMinIntervalSec <= 0.0
+                ? (costGovernor.CurrentLevel == CostDegradeLevel.Normal ? 0.0 : costGovernor.ComputeEffectiveThoughtIntervalSec(1.5, activeViewers, isOffPeakHour))
+                : costGovernor.ComputeEffectiveThoughtIntervalSec(baseMinIntervalSec, activeViewers, isOffPeakHour);
+        }
+
+        double scale = Math.Max(1.0, engine.EffectivePreDisasterTimeScale);
+        double rawBase = baseMinIntervalSec <= 0.0 ? 1.5 : baseMinIntervalSec;
+        double scaledBase = Math.Max(0.25, rawBase / scale);
+        var level = costGovernor.CurrentLevel;
+        if (level == CostDegradeLevel.Normal)
+            return Math.Clamp(scaledBase, 0.25, 10.0);
+
+        return costGovernor.ComputeEffectiveThoughtIntervalSec(scaledBase, activeViewers, isOffPeakHour);
     }
 
     /// <summary>

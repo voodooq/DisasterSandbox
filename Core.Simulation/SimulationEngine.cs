@@ -213,9 +213,92 @@ public sealed class SimulationEngine
     /// </summary>
     public float OrganicClueBroadcastRadiusMeters => Config.LiveBroadcastMode ? 48f : 18f;
 
+    /// <summary>
+    /// 灾前配额时钟单次思考推进的模拟小时 Δh（严格与 PreDisasterThoughtBudget 对齐，确保 T=0 前 usedBudgetRatio 可达 0.85~1.0，绝不被 2.5x 提前截断到 0.40）。
+    /// 直播紧凑节奏改由调度层缩短发车间隔实现，物理时钟模式仍由 EffectivePreDisasterTimeScale 加速。
+    /// </summary>
     public float ThoughtDeltaHours => PreDisasterThoughtBudget > 0
-        ? MathF.Max(0.01f, (Config.CountdownHours / PreDisasterThoughtBudget) * EffectivePreDisasterTimeScale)
+        ? MathF.Max(0.01f, Config.CountdownHours / PreDisasterThoughtBudget)
         : 0.1f;
+
+    /// <summary>
+    /// 按 Config.PostDisasterHours 与 LIVE_POST_DISASTER_TARGET_MINUTES 计算灾爆后目标速率（模拟小时/真实秒）；
+    /// 返回 0 表示未启用目标分钟数（非直播无头/科研基准模式）。
+    /// </summary>
+    public float ComputeTargetPostDisasterHoursPerSec()
+    {
+        if (Config.PostDisasterTargetMinutes <= 0f || Config.PostDisasterHours <= 0f)
+            return 0f;
+        return MathF.Max(0.001f, Config.PostDisasterHours / (Config.PostDisasterTargetMinutes * 60f));
+    }
+
+    public const float PostDisasterDebtFlushThresholdSec = 0.10f;
+    public const float PostDisasterDebtMinSec = -0.25f;
+    public const float PostDisasterDebtMaxSec = 1.5f;
+
+    /// <summary>
+    /// 有符号灾后挂钟欠账累加与按阈值（>=0.10s）冲销：
+    /// 彻底消除 60/120 FPS 下 fixedStep=0.05s 尚未触发时的双计加速，同时在 4/15 FPS 低帧率云端准确补齐逻辑倒计时。
+    /// </summary>
+    public static float AccumulateAndFlushPostDisasterDebt(
+        ref float debtSec,
+        float wallDtSec,
+        float steppedPostSimSec)
+    {
+        float safeWall = Math.Clamp(wallDtSec, 0f, PostDisasterDebtMaxSec);
+        float safeStepped = MathF.Max(0f, steppedPostSimSec);
+        debtSec = Math.Clamp(debtSec + (safeWall - safeStepped), PostDisasterDebtMinSec, PostDisasterDebtMaxSec);
+        if (debtSec < PostDisasterDebtFlushThresholdSec)
+            return 0f;
+
+        float flushSec = debtSec;
+        debtSec = 0f;
+        return flushSec;
+    }
+
+    /// <summary>
+    /// 基于有符号欠账累加器按需补齐灾后逻辑倒计时，返回本帧实际冲销的模拟小时数。
+    /// </summary>
+    public float AdvancePostDisasterByDebt(ref float debtSec, float wallDtSec, float steppedPostSimSec)
+    {
+        float targetRate = ComputeTargetPostDisasterHoursPerSec();
+        if (IsCompleted || RemainingCountdownHours > 0f || targetRate <= 0f)
+        {
+            debtSec = 0f;
+            return 0f;
+        }
+        float flushSec = AccumulateAndFlushPostDisasterDebt(ref debtSec, wallDtSec, steppedPostSimSec);
+        return flushSec > 0f ? AdvancePostDisasterWallClock(flushSec * targetRate) : 0f;
+    }
+
+    /// <summary>
+    /// 云端低 FPS 挂钟灾后时间补偿：仅推进灾后逻辑倒计时并在归零（&lt;= -PostDisasterHours）时收口终局，
+    /// 绝不放大物理 dtSec 导致角色瞬移穿模或单帧团灭。
+    /// </summary>
+    public float AdvancePostDisasterWallClock(float extraSimHours)
+    {
+        if (IsCompleted || RemainingCountdownHours > 0f || extraSimHours <= 0f)
+            return 0f;
+
+        ElapsedSimHours += extraSimHours;
+        RemainingCountdownHours -= extraSimHours;
+        if (RemainingCountdownHours <= -Config.PostDisasterHours)
+            CompletePostDisasterTimeout();
+        return extraSimHours;
+    }
+
+    private void CompletePostDisasterTimeout()
+    {
+        if (IsCompleted) return;
+        EndState = SimulationEndState.SurvivorsVictory;
+        RecordTimelineStep("终局", $"灾后考验结束，{AliveCount}/{Agents.Count} ({AliveCount * 100f / Math.Max(1, Agents.Count):F1}%) 成功生还");
+        TryFinalizeArchive();
+        string archiveTag = LastArchiveOutcome is { Archived: true } ? "（高存活流程已收入抗灾资料馆！）" : "";
+        Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
+            NewsAlertSeverity.Info,
+            $"🏆 终局判定：灾后求生阶段结束，共有 {AliveCount} 名人类成功活到了最后！{archiveTag}",
+            0f, Layout.SafeZoneZ));
+    }
 
     /// <summary>
     /// 有限库存城市超市物资池（天粮）：按人口初始化，市民必须实地抵达超市 24m 内领取，抢空即止，杜绝凭空无限印粮！
@@ -2258,14 +2341,7 @@ public sealed class SimulationEngine
         }
         else if (RemainingCountdownHours <= -Config.PostDisasterHours)
         {
-            EndState = SimulationEndState.SurvivorsVictory;
-            RecordTimelineStep("终局", $"灾后考验结束，{aliveNow}/{Agents.Count} ({aliveNow * 100f / Math.Max(1, Agents.Count):F1}%) 成功生还");
-            TryFinalizeArchive();
-            string archiveTag = LastArchiveOutcome is { Archived: true } ? "（高存活流程已收入抗灾资料馆！）" : "";
-            Grid.PendingNewsAlerts.Add(new NewsAlertEvent(
-                NewsAlertSeverity.Info,
-                $"🏆 终局判定：灾后求生阶段结束，共有 {aliveNow} 名人类成功活到了最后！{archiveTag}",
-                0f, Layout.SafeZoneZ));
+            CompletePostDisasterTimeout();
         }
 
         _tickSw.Stop();

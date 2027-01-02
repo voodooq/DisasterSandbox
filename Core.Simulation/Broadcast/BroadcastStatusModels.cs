@@ -49,7 +49,7 @@ public sealed record BroadcastStatusSnapshot(
     }
 
     /// <summary>
-    /// 格式化灾前/灾后时间状态：灾前输出 T-XX:XX，灾后输出「灾变进行中」。
+    /// 格式化灾前/灾后时间状态：灾前输出 T-XX:XX，灾后默认输出「灾变进行中」（保留旧重载兼容既有单测）。
     /// </summary>
     public static string FormatTimeStatus(float remainingCountdownHours)
     {
@@ -59,6 +59,33 @@ public sealed record BroadcastStatusSnapshot(
         int hours = totalMinutes / 60;
         int minutes = totalMinutes % 60;
         return $"T-{hours:00}:{minutes:00}";
+    }
+
+    /// <summary>
+    /// 格式化灾前/灾后时间状态（带灾后进度/剩余现实时间）：
+    /// 直播模式有目标分钟数时输出「灾变进行中 · 剩 MM:SS」，否则输出「灾变进行中 XX%」。
+    /// </summary>
+    public static string FormatTimeStatus(
+        float remainingCountdownHours,
+        float totalPostDisasterHours,
+        float postDisasterTargetMinutes = 0f)
+    {
+        if (remainingCountdownHours > 0f)
+            return FormatTimeStatus(remainingCountdownHours);
+        if (totalPostDisasterHours <= 0f)
+            return "灾变进行中";
+
+        float elapsedPostHours = Math.Clamp(-remainingCountdownHours, 0f, totalPostDisasterHours);
+        float progressRatio = Math.Clamp(elapsedPostHours / totalPostDisasterHours, 0f, 1f);
+        if (postDisasterTargetMinutes > 0f)
+        {
+            float remainRatio = Math.Clamp(1f - progressRatio, 0f, 1f);
+            int remainSec = Math.Max(0, (int)MathF.Ceiling(remainRatio * postDisasterTargetMinutes * 60f));
+            return $"灾变进行中 · 剩 {remainSec / 60:00}:{remainSec % 60:00}";
+        }
+
+        int pct = Math.Clamp((int)MathF.Round(progressRatio * 100f), 0, 100);
+        return $"灾变进行中 {pct}%";
     }
 
     /// <summary>
@@ -94,7 +121,10 @@ public sealed record BroadcastStatusSnapshot(
             IsEvacuationPhase: isEvacPhase,
             AliveCount: Math.Max(0, engine.AliveCount),
             TotalPopulation: Math.Max(0, engine.Agents.Count),
-            TimeStatusText: FormatTimeStatus(engine.RemainingCountdownHours),
+            TimeStatusText: FormatTimeStatus(
+                engine.RemainingCountdownHours,
+                engine.Config.PostDisasterHours,
+                engine.Config.PostDisasterTargetMinutes),
             MoodStage: ResolveMoodStage(engine.RemainingCountdownHours));
     }
 }

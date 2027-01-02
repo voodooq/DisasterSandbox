@@ -43,9 +43,10 @@ public sealed class CompactLivePacingAndCoopTests
 
         Assert.Equal(1.0f, nonLive.EffectivePreDisasterTimeScale, precision: 3);
         Assert.Equal(2.5f, live.EffectivePreDisasterTimeScale, precision: 3);
-        Assert.Equal(nonLive.ThoughtDeltaHours * 2.5f, live.ThoughtDeltaHours, precision: 3);
+        // v1.6.6：ThoughtDeltaHours 严格对齐 PreDisasterThoughtBudget，避免 2.5x 提前截断到 usedBudgetRatio=0.40
+        Assert.Equal(nonLive.ThoughtDeltaHours, live.ThoughtDeltaHours, precision: 4);
 
-        // 配额时钟下：直播 2.5x 仅需 64 轮（160/2.5）即走完 T-28h -> 0
+        // 配额时钟下：直播模式同样跑满 160/160 完整思考配额（usedBudgetRatio=1.0），节奏加速改由调度器发车间隔实现
         live.UseThoughtQuotaClock = true;
         int ticks = 0;
         while (live.RemainingCountdownHours > 0f && ticks < 200)
@@ -54,7 +55,7 @@ public sealed class CompactLivePacingAndCoopTests
             ticks++;
         }
         Assert.Equal(0f, live.RemainingCountdownHours);
-        Assert.InRange(ticks, 60, 66);
+        Assert.Equal(live.PreDisasterThoughtBudget, ticks);
 
         // 物理时钟下：灾前 2.5x 加速，灾后 1.0x 原速
         var livePhysCfg = WorldScaleConfig.CreatePureAiTown(12, seed: 9102);

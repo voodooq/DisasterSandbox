@@ -828,14 +828,14 @@ public sealed class BroadcastHudController
 
 		if (compact)
 		{
-			// 顶部居中记分牌高对比大字紧凑布局（720p 下 14~17px 清晰不换行不裁切，高度 46px）
+			// 顶部居中记分牌高对比大字紧凑布局（720p 下容纳「灾变进行中 · 剩 MM:SS」仍与左右卡片零重叠，高度 46px）
 			_pkTugBar.CustomMinimumSize = new Vector2(360f, 5f);
-			_scoreRow.AddThemeConstantOverride("separation", 9);
-			_lblDisaster.AddThemeFontSizeOverride("font_size", 15);
-			_lblCountdown.AddThemeFontSizeOverride("font_size", 17);
-			_lblAlive.AddThemeFontSizeOverride("font_size", 14);
-			_lblClueLabel.AddThemeFontSizeOverride("font_size", 14);
-			_lblHelipad.AddThemeFontSizeOverride("font_size", 14);
+			_scoreRow.AddThemeConstantOverride("separation", 7);
+			_lblDisaster.AddThemeFontSizeOverride("font_size", 14);
+			_lblCountdown.AddThemeFontSizeOverride("font_size", 15);
+			_lblAlive.AddThemeFontSizeOverride("font_size", 13);
+			_lblClueLabel.AddThemeFontSizeOverride("font_size", 13);
+			_lblHelipad.AddThemeFontSizeOverride("font_size", 13);
 
 			// 左上火种档案卡（X=14..326, Y=10..258），与顶部居中状态条保持净空
 			_leftTopAnchorRef.OffsetLeft = 14f;
