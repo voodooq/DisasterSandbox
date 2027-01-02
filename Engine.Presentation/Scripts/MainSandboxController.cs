@@ -934,6 +934,14 @@ public partial class MainSandboxController : Node3D
 		if (_isBroadcastMode && !_paused && !_engine.IsCompleted && !_autoNextOutroActive)
 		{
 			bool switchedShot = _autoDirector.Tick(_engine, dt, _lastFocalSpeakerId, out var newShot) && newShot != null;
+			if (_autoDirector.ConsumePovBoardedYieldNotice())
+			{
+				string safeYield = _contentGuard.SanitizeBroadcastText("主角已率先登机待飞，切回城内求生现场");
+				_broadcastHud.ShowStoryAlertBanner("视角自动切换", safeYield, isPositive: true, durationSec: 3.5f);
+				_broadcastBus.Publish(new BroadcastEvent(
+					BroadcastEventTier.B_Milestone, 60, "pov_boarded_yield", safeYield, -1,
+					_engine.Helipad.X, _engine.Helipad.Z, false, _broadcastClockSec));
+			}
 			if (switchedShot && newShot != null)
 			{
 				if (newShot.TargetNpcId >= 0 && newShot.TargetNpcId < _engine.Agents.Count)
@@ -1738,6 +1746,7 @@ public partial class MainSandboxController : Node3D
 	{
 		bool isFocused = evt.NpcId == _selectedNpcId || evt.SourcePriority == TriggerPriority.P0_PlayerSelected;
 		_lastFocalSpeakerId = evt.NpcId;
+		_autoDirector.NotifyNpcSpoke(evt.NpcId);
 		if (!_isBroadcastMode)
 		{
 			_bubblePool.ShowBubble(

@@ -49,8 +49,15 @@ public sealed class AutoDirector
     public const float OverviewIntervalSec = 60.0f;
     public const float VoteWindowSec = 30.0f;
     public const int VoteThreshold = 3;
+    public const float PovBoardingHoldSec = 4.0f;
+    public const float HelipadBriefCutawaySec = 4.0f;
+    public const float HelipadAmbientCheckIntervalSec = 40.0f;
+    public const float AntiStallTimeoutSec = 12.0f;
+    public const float AntiStallDisplacementMeters = 0.5f;
+    public const float AntiStallCooldownSec = 20.0f;
 
     private readonly Dictionary<int, float> _npcLastFocusedSec = new();
+    private readonly Dictionary<int, float> _antiStallCooldownUntilSec = new();
     private readonly Dictionary<string, (ViewerCameraVoteTopic Topic, float TimeSec)> _viewerVotes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, int> _narrativeFocusWeights = new();
     private readonly DirectorFocusScheduler _focusScheduler = new();
@@ -64,10 +71,51 @@ public sealed class AutoDirector
     private bool _pendingPostOnsetNpcFocus;
     private float _shotElapsedSec;
     private float _shotPlannedHoldSec = 12f;
+    private bool _currentShotUsesExactHold;
     private DirectorShotCommand? _currentShot;
     private float _relayDeathX;
     private float _relayDeathZ;
     private int _relayHeirNpcId = -1;
+
+    // POV 主角登机让镜与机坪关键节点短暂回切状态（绝不永久修改 POV_ARCHETYPE，Reset 完整清零）
+    private int _povBoardedNpcId = -1;
+    private bool _povBoardedYieldActive;
+    private bool _povBoardedBannerPending;
+    private int _lastObservedBoardedCount;
+    private bool _povBoardedLaunchCutawayDone;
+    private bool _povSpeechCutawayPending;
+    private float _lastHelipadCheckClockSec = -99f;
+    private bool _currentShotIsBriefHelipadCutaway;
+
+    // 通用防静止切镜兜底状态（>12s 位移 <0.5m 且无新发言/危机推进时自动切走）
+    private int _lastTrackedNpcId = -1;
+    private float _lastTrackedX;
+    private float _lastTrackedZ;
+    private float _stallAccumSec;
+    private int _lastObservedCrisisSteps;
+
+    public bool IsPovBoardedYielded => _povBoardedYieldActive;
+    public bool IsPovBoardedHoldActive => _povBoardedNpcId >= 0 && !_povBoardedYieldActive;
+    public int LastStallCoordinatedNpcId { get; private set; } = -1;
+
+    public bool ConsumePovBoardedYieldNotice()
+    {
+        if (!_povBoardedBannerPending) return false;
+        _povBoardedBannerPending = false;
+        return true;
+    }
+
+    /// <summary>
+    /// 通知导播某位 NPC 发表了新台词（重置防静止计时；若为已登机让镜的 POV 主角则排队一次 4s 机坪回切）。
+    /// </summary>
+    public void NotifyNpcSpoke(int npcId)
+    {
+        if (npcId < 0) return;
+        if (npcId == _lastTrackedNpcId)
+            _stallAccumSec = 0f;
+        if (_povBoardedYieldActive && npcId == _povBoardedNpcId)
+            _povSpeechCutawayPending = true;
+    }
 
     /// <summary>
     /// POV 主角跟拍锁定模式（开启 POV 时默认开启，可按 F4 或 UI 随时切换为自由导播）
@@ -88,6 +136,7 @@ public sealed class AutoDirector
     public void Reset()
     {
         _npcLastFocusedSec.Clear();
+        _antiStallCooldownUntilSec.Clear();
         _viewerVotes.Clear();
         _narrativeFocusWeights.Clear();
         _focusScheduler.Reset();
@@ -99,7 +148,22 @@ public sealed class AutoDirector
         _relayHeirNpcId = -1;
         _shotElapsedSec = 0f;
         _shotPlannedHoldSec = 12f;
+        _currentShotUsesExactHold = false;
         _currentShot = null;
+        _povBoardedNpcId = -1;
+        _povBoardedYieldActive = false;
+        _povBoardedBannerPending = false;
+        _lastObservedBoardedCount = 0;
+        _povBoardedLaunchCutawayDone = false;
+        _povSpeechCutawayPending = false;
+        _lastHelipadCheckClockSec = -99f;
+        _currentShotIsBriefHelipadCutaway = false;
+        _lastTrackedNpcId = -1;
+        _lastTrackedX = 0f;
+        _lastTrackedZ = 0f;
+        _stallAccumSec = 0f;
+        _lastObservedCrisisSteps = 0;
+        LastStallCoordinatedNpcId = -1;
     }
 
     /// <summary>
@@ -479,10 +543,24 @@ public sealed class AutoDirector
             _shotElapsedSec = MathF.Max(_shotElapsedSec, _shotPlannedHoldSec); // 退让期一结束立刻无缝切向新镜头
         else
             _shotElapsedSec += dtSec;
-        if (_currentShot != null && _shotElapsedSec < MathF.Max(MinNonUrgentHoldSec, _shotPlannedHoldSec))
+
+        // 0.5 POV 主角登机状态机（先给 4.0s 登机特写，到期自动让镜回城内未登机活跃市民；关键节点仅短暂 4.0s 回切）
+        if (TryHandlePovBoardingAndCutaways(engine, dtSec, out var povCutShot, out bool forceExitYieldNow))
+        {
+            newShot = povCutShot;
+            return true;
+        }
+
+        // 0.8 通用防静止切镜兜底（非人工接管、非 P0 危机、非 4s 短暂机坪特写）
+        bool forceAntiStallSwitch = CheckAntiStallTimeout(engine, dtSec);
+
+        float requiredHold = _currentShotUsesExactHold
+            ? _shotPlannedHoldSec
+            : MathF.Max(MinNonUrgentHoldSec, _shotPlannedHoldSec);
+        if (!forceExitYieldNow && !forceAntiStallSwitch && _currentShot != null && _shotElapsedSec < requiredHold)
             return false;
 
-        // 1. 优先响应满 3 票的观众民意切镜投票（已过最短停留锁，绝不抢 S/P0 镜头）
+        // 1. 优先响应满 3 票的观众民意切镜投票（已过最短停留锁，绝不抢 S/P0 镜头；触发防静止切镜时也可优先响应民意切离）
         if (TryPickWinningVoteShot(engine, out var voteShot))
         {
             ApplyShot(voteShot!);
@@ -498,11 +576,15 @@ public sealed class AutoDirector
             _lastOverviewSec = _clockSec; // 刚看过全局广角，重置 60s 全景间隔防连播两次全景
         }
 
-        // 1.8 POV 主角锁定跟拍：平时平滑锚定当前现役火种主角（灾难登场/怪兽高能/直升机/传火演出期间自动让权，结束立刻回归）
-        if (PovFollowMode && engine.Torch.IsActive && engine.Torch.CurrentBearerNpcId >= 0 && engine.Torch.CurrentBearerNpcId < engine.Agents.Count)
+        // 1.8 POV 主角锁定跟拍：已登机让镜或处于防静止冷却期时自动让权给城内群像（绝不永久关闭 POV_ARCHETYPE）
+        if (PovFollowMode
+            && !_povBoardedYieldActive
+            && engine.Torch.IsActive
+            && engine.Torch.CurrentBearerNpcId >= 0
+            && engine.Torch.CurrentBearerNpcId < engine.Agents.Count)
         {
             var pov = engine.Agents[engine.Torch.CurrentBearerNpcId];
-            if (pov.IsAlive && !pov.HasEscapedRegion)
+            if (pov.IsAlive && !pov.HasEscapedRegion && !pov.IsBoardedEvacAircraft && !IsOnAntiStallCooldown(pov.Id))
             {
                 var povShot = new DirectorShotCommand(
                     DirectorShotKind.NpcCloseup,
@@ -523,7 +605,7 @@ public sealed class AutoDirector
         }
 
         // 2. 每隔 60s 插入 1 次 26° 长焦全景呼吸镜（305m~338m 俯瞰全城火海/雪原与车流）
-        if (!forcePostOnsetNpc && (_clockSec - _lastOverviewSec) >= OverviewIntervalSec)
+        if (!forcePostOnsetNpc && !forceExitYieldNow && !forceAntiStallSwitch && (_clockSec - _lastOverviewSec) >= OverviewIntervalSec)
         {
             _lastOverviewSec = _clockSec;
             var ov = new DirectorShotCommand(
@@ -542,9 +624,12 @@ public sealed class AutoDirector
             return true;
         }
 
-        // 3. 若停机坪已开放且正在登机/预热，受冷却节流（42s）切至停机坪中景（防止可登机期死锁在停机坪切不走！）
+        // 3. 若停机坪已开放且正在登机/预热，受冷却节流（42s）切至停机坪中景（POV 已登机让镜后由 4s 关键节点接管，禁止 12s 常驻抢镜）
         float crisisProg = engine.CrisisPlan?.ComputeOverallProgressRatio() ?? 0f;
         if (!forcePostOnsetNpc
+            && !forceExitYieldNow
+            && !forceAntiStallSwitch
+            && !_povBoardedYieldActive
             && _currentShot?.Kind != DirectorShotKind.HelipadFocus
             && (_clockSec - _lastHelipadFocusSec) >= HelipadCooldownSec
             && engine.Helipad.IsOperational
@@ -652,13 +737,241 @@ public sealed class AutoDirector
         return true;
     }
 
-    private void ApplyShot(DirectorShotCommand cmd, bool syncScheduler = true)
+    private bool IsCurrentPriorityP0() =>
+        _currentShot?.Kind is DirectorShotKind.OnsetCinematic or DirectorShotKind.HeliTakeoff or DirectorShotKind.KaijuFocus
+        || _focusScheduler.Current?.Priority == DirectorFocusPriority.P0_Emergency;
+
+    private bool IsOnAntiStallCooldown(int npcId) =>
+        _antiStallCooldownUntilSec.TryGetValue(npcId, out float untilSec) && _clockSec < untilSec;
+
+    private bool TryHandlePovBoardingAndCutaways(
+        SimulationEngine engine,
+        float dtSec,
+        out DirectorShotCommand? shot,
+        out bool forceExitYieldNow)
+    {
+        shot = null;
+        forceExitYieldNow = false;
+
+        int bearerId = engine.Torch.IsActive ? engine.Torch.CurrentBearerNpcId : -1;
+        NPCAgent? pov = (bearerId >= 0 && bearerId < engine.Agents.Count) ? engine.Agents[bearerId] : null;
+        if (pov == null || !pov.IsAlive || pov.HasEscapedRegion || !pov.IsBoardedEvacAircraft)
+        {
+            _povBoardedNpcId = -1;
+            _povBoardedYieldActive = false;
+            _povBoardedBannerPending = false;
+            _povBoardedLaunchCutawayDone = false;
+            _povSpeechCutawayPending = false;
+            return false;
+        }
+
+        int curBoarded = engine.Helipad.BoardedNpcIds.Count;
+        // 首次进入已登机待飞：立即给予 4.0s 登机特写（不抢占 P0 紧急镜）
+        if (_povBoardedNpcId != pov.Id)
+        {
+            _povBoardedNpcId = pov.Id;
+            _povBoardedYieldActive = false;
+            _povBoardedLaunchCutawayDone = false;
+            _povSpeechCutawayPending = false;
+            _lastObservedBoardedCount = curBoarded;
+            _lastHelipadCheckClockSec = _clockSec;
+
+            if (!IsCurrentPriorityP0())
+            {
+                shot = BuildBriefHelipadShot(engine, pov.Id, PovBoardingHoldSec, "主角登机待飞", DirectorFocusPriority.P1_Highlight);
+                ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+                return true;
+            }
+            return false;
+        }
+
+        // 4.0s 登机特写到期 -> 自动解除常驻锁定并通知顶部播报，立即切回城内未登机活跃居民
+        if (!_povBoardedYieldActive)
+        {
+            if (_currentShotIsBriefHelipadCutaway && _shotElapsedSec >= PovBoardingHoldSec)
+            {
+                _povBoardedYieldActive = true;
+                _povBoardedBannerPending = true;
+                _lastHelipadCheckClockSec = _clockSec;
+                _lastObservedBoardedCount = curBoarded;
+                _shotElapsedSec = _shotPlannedHoldSec;
+                forceExitYieldNow = true;
+                return false;
+            }
+            if (!_currentShotIsBriefHelipadCutaway && !IsCurrentPriorityP0())
+            {
+                shot = BuildBriefHelipadShot(engine, pov.Id, PovBoardingHoldSec, "主角登机待飞", DirectorFocusPriority.P1_Highlight);
+                ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+                return true;
+            }
+            return false;
+        }
+
+        // 已让镜回城内后：若当前正在播放 4s 短暂回切且已到期，立刻放行回城内主线
+        if (_currentShotIsBriefHelipadCutaway && _shotElapsedSec >= _shotPlannedHoldSec)
+        {
+            _shotElapsedSec = _shotPlannedHoldSec;
+            forceExitYieldNow = true;
+            return false;
+        }
+
+        // 仍在回切或正在播放 P0 紧急危机镜头时绝不抢镜
+        if (_currentShotIsBriefHelipadCutaway || IsCurrentPriorityP0())
+            return false;
+
+        // 关键节点 1：机坪登机人数增加（如 4/8 -> 5/8）
+        if (curBoarded > _lastObservedBoardedCount && engine.Helipad.State != Core.Simulation.World.EvacAircraftState.Departed)
+        {
+            _lastObservedBoardedCount = curBoarded;
+            _lastHelipadCheckClockSec = _clockSec;
+            shot = BuildBriefHelipadShot(engine, -1, HelipadBriefCutawaySec, "机坪登机进度", DirectorFocusPriority.P2_Progression);
+            ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+            return true;
+        }
+        _lastObservedBoardedCount = curBoarded;
+
+        // 关键节点 2：已登机主角发表新台词（不抢占 P0/P1 高光）
+        bool isP1Active = _focusScheduler.Current?.Priority == DirectorFocusPriority.P1_Highlight && _focusScheduler.CurrentElapsedSec < _focusScheduler.CurrentPlannedHoldSec;
+        if (_povSpeechCutawayPending && !isP1Active)
+        {
+            _povSpeechCutawayPending = false;
+            _lastHelipadCheckClockSec = _clockSec;
+            shot = BuildBriefHelipadShot(engine, pov.Id, HelipadBriefCutawaySec, "机坪主角发言", DirectorFocusPriority.P2_Progression);
+            ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+            return true;
+        }
+
+        // 关键节点 3：倒计时进入起飞临近阶段（仅触发一次 4s 对比回切）
+        if (!_povBoardedLaunchCutawayDone
+            && !isP1Active
+            && engine.RemainingCountdownHours <= Core.Simulation.World.EvacuationHelipad.EarlyLaunchCountdownThresholdHours
+            && engine.RemainingCountdownHours > 0f
+            && engine.Helipad.State != Core.Simulation.World.EvacAircraftState.Departed)
+        {
+            _povBoardedLaunchCutawayDone = true;
+            _lastHelipadCheckClockSec = _clockSec;
+            shot = BuildBriefHelipadShot(engine, -1, HelipadBriefCutawaySec, "机坪临近起飞", DirectorFocusPriority.P2_Progression);
+            ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+            return true;
+        }
+
+        // 关键节点 4：间隔 >= 40s 的低优先级 P3_Ambient 巡检回切（绝不抢占城内 P0/P1/P2）
+        var curPrio = _focusScheduler.Current?.Priority ?? DirectorFocusPriority.P3_Ambient;
+        if ((_clockSec - _lastHelipadCheckClockSec) >= HelipadAmbientCheckIntervalSec
+            && curPrio >= DirectorFocusPriority.P3_Ambient
+            && engine.Helipad.State != Core.Simulation.World.EvacAircraftState.Departed)
+        {
+            _lastHelipadCheckClockSec = _clockSec;
+            shot = BuildBriefHelipadShot(engine, -1, HelipadBriefCutawaySec, "机坪巡检回切", DirectorFocusPriority.P3_Ambient);
+            ApplyShot(shot, syncScheduler: false, exactHold: true, isBriefHelipadCutaway: true);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static DirectorShotCommand BuildBriefHelipadShot(
+        SimulationEngine engine,
+        int targetNpcId,
+        float durationSec,
+        string reasonLabel,
+        DirectorFocusPriority _) =>
+        new(
+            DirectorShotKind.HelipadFocus,
+            targetNpcId,
+            engine.Helipad.X,
+            engine.Helipad.Z,
+            132.0f,
+            MiniatureBattlefieldConfig.CameraPitchCloseup,
+            HoldDurationSec: durationSec,
+            ReasonLabel: reasonLabel,
+            OrbitSpeedRadPerSec: 0f,
+            EndZoomDistanceMeters: 112.0f);
+
+    private bool CheckAntiStallTimeout(SimulationEngine engine, float dtSec)
+    {
+        if (_currentShot == null || _currentShot.TargetNpcId < 0 || _currentShot.TargetNpcId >= engine.Agents.Count)
+        {
+            _lastTrackedNpcId = -1;
+            _stallAccumSec = 0f;
+            return false;
+        }
+        if (_currentShotIsBriefHelipadCutaway || IsCurrentPriorityP0())
+        {
+            _stallAccumSec = 0f;
+            return false;
+        }
+
+        int npcId = _currentShot.TargetNpcId;
+        var npc = engine.Agents[npcId];
+        int resolvedSteps = engine.CrisisPlan?.Steps.Count(s => s.IsSolved) ?? 0;
+
+        if (_lastTrackedNpcId != npcId)
+        {
+            _lastTrackedNpcId = npcId;
+            _lastTrackedX = npc.X;
+            _lastTrackedZ = npc.Z;
+            _stallAccumSec = 0f;
+            _lastObservedCrisisSteps = resolvedSteps;
+            return false;
+        }
+
+        float dx = npc.X - _lastTrackedX;
+        float dz = npc.Z - _lastTrackedZ;
+        float disp = MathF.Sqrt(dx * dx + dz * dz);
+        bool hasProgress = resolvedSteps > _lastObservedCrisisSteps
+            || npc.TaskWorkAnimTimerSec > 0f
+            || npc.CelebrationAnimTimerSec > 0f
+            || npc.VisualPose is NpcVisualPose.Working or NpcVisualPose.Cheering or NpcVisualPose.Celebrating;
+        _lastObservedCrisisSteps = resolvedSteps;
+
+        if (disp >= AntiStallDisplacementMeters || hasProgress)
+        {
+            _lastTrackedX = npc.X;
+            _lastTrackedZ = npc.Z;
+            _stallAccumSec = 0f;
+            return false;
+        }
+
+        _stallAccumSec += MathF.Max(0f, dtSec);
+        if (_stallAccumSec > AntiStallTimeoutSec)
+        {
+            _antiStallCooldownUntilSec[npcId] = _clockSec + AntiStallCooldownSec;
+            _npcLastFocusedSec[npcId] = _clockSec;
+            LastStallCoordinatedNpcId = npcId;
+            _lastTrackedNpcId = -1;
+            _stallAccumSec = 0f;
+            _shotElapsedSec = _shotPlannedHoldSec;
+            return true;
+        }
+
+        return false;
+    }
+
+    private void ApplyShot(DirectorShotCommand cmd, bool syncScheduler = true, bool exactHold = false, bool isBriefHelipadCutaway = false)
     {
         _currentShot = cmd;
         _shotElapsedSec = 0f;
         _shotPlannedHoldSec = cmd.HoldDurationSec;
+        _currentShotUsesExactHold = exactHold;
+        _currentShotIsBriefHelipadCutaway = isBriefHelipadCutaway;
         if (cmd.TargetNpcId >= 0)
+        {
             _npcLastFocusedSec[cmd.TargetNpcId] = _clockSec;
+            // 仅在真正切换到另一名目标时重置防静止计时，避免同一静止 POV 每 12s 重选时清零计时导致兜底失效
+            if (!isBriefHelipadCutaway && cmd.TargetNpcId != _lastTrackedNpcId)
+            {
+                _lastTrackedNpcId = cmd.TargetNpcId;
+                _lastTrackedX = cmd.TargetX;
+                _lastTrackedZ = cmd.TargetZ;
+                _stallAccumSec = 0f;
+            }
+        }
+        else if (!isBriefHelipadCutaway)
+        {
+            _lastTrackedNpcId = -1;
+            _stallAccumSec = 0f;
+        }
         if (cmd.Kind == DirectorShotKind.HelipadFocus)
             _lastHelipadFocusSec = _clockSec;
 
@@ -785,6 +1098,8 @@ public sealed class AutoDirector
     {
         NPCAgent? best = null;
         float bestScore = float.MinValue;
+        NPCAgent? fallbackUnboarded = null;
+        float fallbackScore = float.MinValue;
         var agents = engine.Agents;
         var lib = engine.Layout.LibraryPoint;
 
@@ -792,8 +1107,9 @@ public sealed class AutoDirector
         {
             var a = agents[i];
             if (!a.IsAlive || a.HasEscapedRegion) continue;
-            if (_npcLastFocusedSec.TryGetValue(a.Id, out float lastSec) && (_clockSec - lastSec) < SameNpcCooldownSec)
-                continue;
+            if (_povBoardedYieldActive && a.IsBoardedEvacAircraft) continue;
+            bool onStallCd = IsOnAntiStallCooldown(a.Id);
+            bool onNpcCd = _npcLastFocusedSec.TryGetValue(a.Id, out float lastSec) && (_clockSec - lastSec) < SameNpcCooldownSec;
 
             float speedSq = a.VelX * a.VelX + a.VelZ * a.VelZ;
             bool isWorking = a.VisualPose == NpcVisualPose.Working || a.TaskWorkAnimTimerSec > 0f;
@@ -827,6 +1143,14 @@ public sealed class AutoDirector
             if (!isWorking && !isCelebrating && !isDriving && !isMovingOnFoot && a.VisualPose == NpcVisualPose.Normal)
                 score -= 24f;
 
+            if (!a.IsBoardedEvacAircraft && !onStallCd && score > fallbackScore)
+            {
+                fallbackScore = score;
+                fallbackUnboarded = a;
+            }
+            if (onStallCd || onNpcCd)
+                continue;
+
             if (score > bestScore)
             {
                 bestScore = score;
@@ -834,11 +1158,18 @@ public sealed class AutoDirector
             }
         }
 
-        // 兜底选取当前存活者
-        if (best == null && preferredSpeakerNpcId >= 0 && preferredSpeakerNpcId < agents.Count && agents[preferredSpeakerNpcId].IsAlive)
-            return agents[preferredSpeakerNpcId];
+        if (best != null) return best;
+        if (fallbackUnboarded != null) return fallbackUnboarded;
 
-        return best;
+        // 兜底选取当前存活且未在防静止冷却/已让镜登机排除外的市民
+        if (preferredSpeakerNpcId >= 0 && preferredSpeakerNpcId < agents.Count)
+        {
+            var pref = agents[preferredSpeakerNpcId];
+            if (pref.IsAlive && !pref.HasEscapedRegion && !(_povBoardedYieldActive && pref.IsBoardedEvacAircraft))
+                return pref;
+        }
+
+        return null;
     }
 
     /// <summary>
